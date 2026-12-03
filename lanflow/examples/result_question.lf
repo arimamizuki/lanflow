@@ -1,0 +1,15 @@
+fn maybe(flag: Bool) -> Result<Int32, Text> {
+    if flag { return err("bad input") }
+    return ok(41)
+}
+
+fn add_one(flag: Bool) -> Result<Int32, Text> {
+    let value: Int32 = maybe(flag)?
+    return ok(value + 1)
+}
+
+fn main() -> Int32 {
+    let answer: Result<Int32, Text> = add_one(false)
+    if is_ok(answer) { return 0 }
+    return 1
+}

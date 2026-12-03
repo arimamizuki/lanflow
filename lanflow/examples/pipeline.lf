@@ -1,0 +1,15 @@
+stage parse(input: Channel<Text>) capacity 2 effects {cpu} {
+    return
+}
+
+stage sink(input: Channel<Text>) capacity 2 effects {cpu} {
+    return
+}
+
+pipeline ingest {
+    parse -> sink
+}
+
+fn main() -> Int32 {
+    return 0
+}

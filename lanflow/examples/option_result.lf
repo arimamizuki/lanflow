@@ -1,0 +1,10 @@
+fn main() -> Int32 {
+    let maybe: Option<Int32> = none()
+    try {
+        return unwrap(maybe)
+    } catch message {
+        print(message)
+        let fallback: Result<Int32, Text> = ok(9)
+        return unwrap(fallback)
+    }
+}

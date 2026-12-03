@@ -1,0 +1,11 @@
+fn main() -> Int32 {
+    let values: Array<Int32> = [1, 2, 3, 4]
+    var total: Int32 = 0
+    for value in values {
+        if value % 2 == 0 {
+            total = total + value
+        }
+    }
+    print(total)
+    return total
+}

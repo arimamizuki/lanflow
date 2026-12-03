@@ -1,0 +1,11 @@
+fn main() -> Int32 {
+    let q: Channel<Int32> = channel(2)
+    spawn {
+        let item: Int32 = 41
+        send(q, item)
+        close(q)
+    }
+    let result: Int32 = recv(q)
+    print(result)
+    return result + 1
+}

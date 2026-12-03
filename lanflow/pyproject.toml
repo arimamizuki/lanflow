@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lanflow"
+version = "0.1.0"
+description = "LanFlow language prototype with lexer, parser, type checker, ownership checks, and interpreter"
+requires-python = ">=3.10"
+
+[project.scripts]
+lanflow = "lanflow.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

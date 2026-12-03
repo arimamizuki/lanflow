@@ -1,0 +1,12 @@
+enum Status {
+    Ready,
+    Failed,
+}
+
+fn main() -> Int32 {
+    let status: Status = Status.Ready
+    match status {
+        Status.Ready => { print("ready") return 1 }
+        Status.Failed => { print("failed") return 0 }
+    }
+}

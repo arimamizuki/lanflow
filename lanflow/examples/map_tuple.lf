@@ -1,0 +1,6 @@
+fn main() -> Int32 {
+    let pair: Tuple<Int32, Text> = (40, "ok")
+    var values: Map<Text, Int32> = Map{"answer": pair[0]}
+    values["answer"] = values["answer"] + 2
+    return values["answer"]
+}

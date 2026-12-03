@@ -1,0 +1,18 @@
+record Point { x: Int32 }
+
+interface Tagged {
+    fn tag(self: Point) -> Int32
+}
+
+impl Tagged for Point {
+    fn tag(self: Point) -> Int32 { return self.x }
+}
+
+fn keep<T>(value: T) -> T where T: Tagged {
+    return value
+}
+
+fn main() -> Int32 {
+    let point: Point = Point { x: 7 }
+    return keep(point).x
+}

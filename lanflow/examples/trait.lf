@@ -1,0 +1,11 @@
+record Point { x: Int32, y: Int32 }
+interface Summable {
+    fn sum(self: Point) -> Int32
+}
+impl Summable for Point {
+    fn sum(self: Point) -> Int32 { return self.x + self.y }
+}
+fn main() -> Int32 {
+    let p: Point = Point { x: 2, y: 3 }
+    return p.sum()
+}

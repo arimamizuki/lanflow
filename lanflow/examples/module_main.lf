@@ -1,0 +1,3 @@
+module app
+import math
+fn main() -> Int32 { return inc(41) }

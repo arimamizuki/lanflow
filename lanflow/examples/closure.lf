@@ -1,0 +1,5 @@
+fn main() -> Int32 {
+    let base: Int32 = 40
+    let add = fn(x: Int32) -> Int32 { return base + x }
+    return add(2)
+}
