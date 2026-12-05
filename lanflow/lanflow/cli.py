@@ -82,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument("--target", default="x86_64-pc-windows-msvc", help="LLVM target triple for emit-llvm")
         parser.add_argument("--wasm", action="store_true", help="Shortcut for --target wasm32-unknown-unknown")
         parser.add_argument("--via-ssa", action="store_true", help="Emit or build through the SSA C11 backend")
+        parser.add_argument("-g", "--debug", dest="debug", action="store_true", help="Emit DWARF and source line mappings")
         parser.add_argument("--release", action="store_true", help="Enable release build (-O3 -DNDEBUG -s)")
         parser.add_argument("--cache", action="store_true", help="Enable content-addressed incremental build cache")
         parser.add_argument("--cache-dir", type=Path, default=None, help="Custom incremental cache directory")
@@ -96,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "emit-c":
             opt = 2 if args.opt is None else args.opt
-            print(emit_c11_file(args.file, via_ssa=args.via_ssa, optimize=opt), end="")
+            print(emit_c11_file(args.file, via_ssa=args.via_ssa, optimize=opt, debug_info=args.debug), end="")
             return 0
         if args.command == "emit-ir":
             opt = 0 if args.opt is None else args.opt
@@ -119,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
                 via_ssa=args.via_ssa,
                 release=args.release,
                 cache=cache,
+                debug_info=args.debug,
             )
             print(f"built: {out}")
             return 0

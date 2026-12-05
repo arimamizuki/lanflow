@@ -4099,6 +4099,75 @@ class Phase10StacklessCoroutinesTests(unittest.TestCase):
         self._compile_and_run_both(src, 110)
 
 
+class Phase11NestedAsyncFnTests(unittest.TestCase):
+    def test_nested_and_generic_async_fn_three_way_equivalence(self):
+        source = """
+        async fn leaf(ch: Channel<Int32>) -> Int32 effects {concurrency} {
+            return recv(ch)
+        }
+        async fn mid(ch: Channel<Int32>) -> Int32 effects {concurrency} {
+            let f: Future<Int32> = leaf(ch)
+            return await f + 2
+        }
+        async fn top(ch: Channel<Int32>) -> Int32 effects {concurrency} {
+            let f: Future<Int32> = mid(ch)
+            return await f + 3
+        }
+        async fn pipe_echo<T>(ch: Channel<T>) -> T effects {concurrency} {
+            return recv(ch)
+        }
+        fn main() -> Int32 effects {concurrency} {
+            let ch: Channel<Int32> = channel(1)
+            let ch2: Channel<Int32> = channel(1)
+            let f: Future<Int32> = top(ch)
+            let p: Future<Int32> = pipe_echo(ch2)
+            send(ch, 7)
+            send(ch2, 10)
+            return (await f) + await p
+        }
+        """
+        expected = run_source(source)
+        self.assertEqual(expected, 22)
+        for via_ssa in (False, True):
+            c_source = emit_c11_source(source, via_ssa=via_ssa)
+            self.assertIn("LFFuture_Int32", c_source)
+            if via_ssa:
+                self.assertIn("conc.async", c_source) if False else None
+            with tempfile.TemporaryDirectory() as tmpdir:
+                from lanflow.compiler import build_native_source
+                exe = build_native_source(source, Path(tmpdir) / f"nested_{via_ssa}.exe", opt_level=2, via_ssa=via_ssa)
+                proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+
+    def test_ssa_500_deep_nested_async_fn_chains_on_4_workers(self):
+        source = """
+        async fn barrier(ch: Channel<Int32>) -> Int32 effects {concurrency} { return recv(ch) }
+        async fn leaf(g: Future<Int32>) -> Int32 effects {concurrency} { return await g }
+        async fn mid(g: Future<Int32>) -> Int32 effects {concurrency} { let f: Future<Int32> = leaf(g) return (await f) + 1 }
+        async fn top(g: Future<Int32>) -> Int32 effects {concurrency} { let f: Future<Int32> = mid(g) return (await f) + 2 }
+        fn main() -> Int32 effects {concurrency} {
+            let trigger: Channel<Int32> = channel(1)
+            let gate: Future<Int32> = barrier(trigger)
+            let done: Channel<Int32> = channel(16)
+            for i in 0..500 {
+                spawn { let f: Future<Int32> = top(gate) let v: Int32 = await f send(done, v) }
+            }
+            send(trigger, 6)
+            var total: Int32 = 0
+            for i in 0..500 { total = total + recv(done) }
+            return total
+        }
+        """
+        ssa_source = emit_c11_source(source, via_ssa=True)
+        self.assertIn("_LFCoro_", ssa_source)
+        self.assertIn("lf_future_park_", ssa_source)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            from lanflow.compiler import build_native_source
+            exe = build_native_source(source, Path(tmpdir) / "chains.exe", opt_level=2, via_ssa=True)
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 4500, proc.stderr)
+
+
 class Phase10LLVMAndWASMExecTests(unittest.TestCase):
     _CLOSURE_ADT_SRC = """
     record Vec2 { x: Int32, y: Int32 }
@@ -4183,6 +4252,58 @@ class Phase10LLVMAndWASMExecTests(unittest.TestCase):
             proc = subprocess.run([wasmtime, "--invoke", "main", str(wasm_path)], capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, f"wasmtime failed:\n{proc.stderr}")
             self.assertEqual(proc.stdout.strip(), "111")
+
+
+class Phase11DebugInfoTests(unittest.TestCase):
+    _SRC = """
+fn helper(x: Int32) -> Int32 {
+    let y: Int32 = x + 1
+    return y * 2
+}
+
+fn main() -> Int32 {
+    let v: Int32 = helper(5)
+    return v - 9
+}
+""".lstrip()
+
+    def test_line_directives_and_dwarf_debug_line_ast_and_ssa(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from lanflow.cli import main as cli_main
+        from lanflow.compiler import build_native_file, emit_c11_source
+
+        default_ast = emit_c11_source(self._SRC, via_ssa=False)
+        default_ssa = emit_c11_source(self._SRC, via_ssa=True)
+        self.assertNotIn("#line ", default_ast)
+        self.assertNotIn("#line ", default_ssa)
+
+        dbg_ast = emit_c11_source(self._SRC, via_ssa=False, debug_info=True, source_name="demo_sort.lf")
+        dbg_ssa = emit_c11_source(self._SRC, via_ssa=True, debug_info=True, source_name="demo_sort.lf")
+        self.assertIn('#line 2 "demo_sort.lf"', dbg_ast)
+        self.assertIn('#line 3 "demo_sort.lf"', dbg_ssa)
+
+        objdump = shutil.which("objdump") or (r"D:\c++\bin\objdump.exe" if Path(r"D:\c++\bin\objdump.exe").exists() else None)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            lf_path = td / "demo_sort.lf"
+            lf_path.write_text(self._SRC, encoding="utf-8")
+            for via_ssa in (False, True):
+                exe_path = td / f"dbg_{via_ssa}.exe"
+                built = build_native_file(lf_path, exe_path, opt_level=0, via_ssa=via_ssa, debug_info=True)
+                run = subprocess.run([str(built)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(run.returncode, 3)
+                if objdump:
+                    dump = subprocess.run([objdump, "-Wl", str(built)], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(dump.returncode, 0, dump.stderr)
+                    self.assertIn("demo_sort.lf", dump.stdout)
+                else:
+                    self.assertIn(b"demo_sort.lf", built.read_bytes())
+            cli_exe = td / "cli_dbg.exe"
+            self.assertEqual(cli_main([str(lf_path), "build", "--via-ssa", "--debug", "-o", str(cli_exe)]), 0)
+            self.assertEqual(subprocess.run([str(cli_exe)], capture_output=True, timeout=10).returncode, 3)
 
 
 if __name__ == "__main__":

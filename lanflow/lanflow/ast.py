@@ -136,6 +136,7 @@ class FunctionDecl(Node):
     type_params: list[str] = field(default_factory=list)
     effects: list[str] = field(default_factory=list)
     constraints: list[tuple[str, str]] = field(default_factory=list)
+    is_async: bool = False
 
 
 @dataclass

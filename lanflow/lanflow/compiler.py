@@ -119,26 +119,27 @@ def run_file(path: str | Path) -> int:
     return Interpreter(check_file(path)).run()
 
 
-def emit_c11_ssa_source(source: str, optimize: int = 2) -> str:
+def emit_c11_ssa_source(source: str, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
     program = check_source(source)
     if program.stages or program.pipelines:
-        return emit_c11(program)
-    return emit_c11_from_ssa(program, optimize=optimize)
+        return emit_c11(program, debug_info=debug_info, source_name=source_name)
+    return emit_c11_from_ssa(program, optimize=optimize, debug_info=debug_info, source_name=source_name)
 
 
-def emit_c11_ssa_file(path: str | Path, optimize: int = 2) -> str:
+def emit_c11_ssa_file(path: str | Path, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
     program = check_file(path)
     if program.stages or program.pipelines:
-        return emit_c11(program)
-    return emit_c11_from_ssa(program, optimize=optimize)
+        return emit_c11(program, debug_info=debug_info, source_name=source_name)
+    return emit_c11_from_ssa(program, optimize=optimize, debug_info=debug_info, source_name=source_name)
 
 
-def emit_c11_source(source: str, via_ssa: bool = False, optimize: int = 2) -> str:
-    return emit_c11_ssa_source(source, optimize) if via_ssa else emit_c11(check_source(source))
+def emit_c11_source(source: str, via_ssa: bool = False, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
+    return emit_c11_ssa_source(source, optimize, debug_info, source_name) if via_ssa else emit_c11(check_source(source), debug_info=debug_info, source_name=source_name)
 
 
-def emit_c11_file(path: str | Path, via_ssa: bool = False, optimize: int = 2) -> str:
-    return emit_c11_ssa_file(path, optimize) if via_ssa else emit_c11(check_file(path))
+def emit_c11_file(path: str | Path, via_ssa: bool = False, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
+    dbg_name = source_name or (str(path) if debug_info else None)
+    return emit_c11_ssa_file(path, optimize, debug_info, dbg_name) if via_ssa else emit_c11(check_file(path), debug_info=debug_info, source_name=dbg_name)
 
 
 def emit_ssa_source(source: str, optimize: int = 0) -> str:
@@ -166,6 +167,7 @@ def _compile_c11_binary(
     extra_c_files: list[str | Path] | None = None,
     link_libs: list[str] | None = None,
     release: bool = False,
+    debug_info: bool = False,
 ) -> Path:
     import shutil
     import subprocess
@@ -183,7 +185,9 @@ def _compile_c11_binary(
         c_file.write_text(c_main, encoding="utf-8")
         cmd = [gcc, "-std=c11", f"-O{eff_opt}", "-Wall"]
         if release:
-            cmd.extend(["-DNDEBUG", "-s"])
+            cmd.extend(["-DNDEBUG"] + ([] if debug_info else ["-s"]))
+        if debug_info:
+            cmd.append("-g")
         if "#include <Python.h>" in c_code:
             import os, sys, sysconfig
             py_home_c = str(Path(sys.base_prefix)).replace("\\", "\\\\")
@@ -218,6 +222,8 @@ def build_native_source(
     via_ssa: bool = False,
     release: bool = False,
     cache=None,
+    debug_info: bool = False,
+    source_name: str | None = None,
 ) -> Path:
     eff_opt = 3 if release else opt_level
     out = Path(output_path)
@@ -231,11 +237,11 @@ def build_native_source(
         hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
         if hit is not None:
             return hit
-        c_code = emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt)
-        built = _compile_c11_binary(c_code, out, eff_opt, extra_c_files, link_libs, release=release)
+        c_code = emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt, debug_info=debug_info, source_name=source_name)
+        built = _compile_c11_binary(c_code, out, eff_opt, extra_c_files, link_libs, release=release, debug_info=debug_info)
         cache.put_binary(key, built, suffix=out.suffix or ".exe")
         return built
-    return _compile_c11_binary(emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)
+    return _compile_c11_binary(emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt, debug_info=debug_info, source_name=source_name), out, eff_opt, extra_c_files, link_libs, release=release, debug_info=debug_info)
 
 
 def build_native_file(
@@ -247,6 +253,8 @@ def build_native_file(
     via_ssa: bool = False,
     release: bool = False,
     cache=None,
+    debug_info: bool = False,
+    source_name: str | None = None,
 ) -> Path:
     src_path = Path(path)
     out = Path(output_path) if output_path else src_path.with_suffix(".exe")
@@ -261,7 +269,7 @@ def build_native_file(
         hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
         if hit is not None:
             return hit
-        built = _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)
+        built = _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt, debug_info=debug_info, source_name=source_name or (str(src_path) if debug_info else None)), out, eff_opt, extra_c_files, link_libs, release=release, debug_info=debug_info)
         cache.put_binary(key, built, suffix=out.suffix or ".exe")
         return built
-    return _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)
+    return _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt, debug_info=debug_info, source_name=source_name or (str(src_path) if debug_info else None)), out, eff_opt, extra_c_files, link_libs, release=release, debug_info=debug_info)

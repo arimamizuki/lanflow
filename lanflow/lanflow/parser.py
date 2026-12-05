@@ -275,6 +275,7 @@ class Parser:
         return EnumDecl(keyword.span, name.lexeme, variants, type_params)
 
     def _function(self) -> FunctionDecl:
+        is_async = self._match(TokenKind.ASYNC)
         keyword = self._expect(TokenKind.FN, "expected fn")
         name = self._expect(TokenKind.IDENT, "expected function name")
         type_params: list[str] = []
@@ -309,7 +310,7 @@ class Parser:
                 if not self._match(TokenKind.COMMA):
                     break
         body = self._block()
-        return FunctionDecl(keyword.span, name.lexeme, params, return_type, body, type_params, effects, constraints)
+        return FunctionDecl(keyword.span, name.lexeme, params, return_type, body, type_params, effects, constraints, is_async)
 
     def _type_name(self) -> TypeName:
         if self._match(TokenKind.AMP):

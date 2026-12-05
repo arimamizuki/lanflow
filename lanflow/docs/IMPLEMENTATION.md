@@ -303,3 +303,14 @@ Phase 9A 打通原生流水线语法到 C11 与 SSA 的完整可执行通路，�
   - 本地安装 `LLVM/Clang 23.1.7`（`llvm-mingw`）、`Zig 0.14.0` 与 `Wasmtime 48.0.11`，实现从 `.lf` → SSA → `.ll` → 原生 `.exe` 与 `.wasm` 的真实编译执行闭环验证。
 
 详细验证与基准结果见 `reports/lanflow/lanflow_phase9_update.md`。
+
+## Phase 11（Wave 1）：跨函数嵌套 `async fn` 协程链与 `#line` / DWARF 源码级调试映射
+
+- **跨函数任意深度嵌套 `async fn` 无栈协程链（Wave 1A）**：
+  - [ast.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ast.py)、[parser.py](file:///D:/autoCompileFuzz/lanflow/lanflow/parser.py)、[formatter.py](file:///D:/autoCompileFuzz/lanflow/lanflow/formatter.py) 新增 `async fn` 声明与 `impl` 异步方法支持（与 `async { ... }` 表达式共存）。
+  - [typesys.py](file:///D:/autoCompileFuzz/lanflow/lanflow/typesys.py)、[monomorph.py](file:///D:/autoCompileFuzz/lanflow/lanflow/monomorph.py)、[interpreter.py](file:///D:/autoCompileFuzz/lanflow/lanflow/interpreter.py)、[backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/backend.py) 对外导出 `Future<T>` 与 `{concurrency}` 效应并支持泛型 `async fn<T>` 单态化。
+  - [ir.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ir.py) 与 [ssa_backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ssa_backend.py) 将每个 `async fn` 拆解为同步入口 thunk（`conc.async`）与独立内部协程任务（`_LFCoro_*` + `lf_future_park_*`），使 `top -> mid -> leaf -> await/recv` 形成可组合挂起恢复链，实测 **500 条 3 层嵌套链**在固定 4 个 OS 工作线程上非阻塞完成。
+- **`#line` 指令与 DWARF `.debug_line` 源码级调试映射（Wave 1B）**：
+  - [ir.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ir.py) `IRInstruction` 新增可选 `span` 字段记录指令源码行号；[backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/backend.py)、[ssa_backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ssa_backend.py)、[compiler.py](file:///D:/autoCompileFuzz/lanflow/lanflow/compiler.py)、[cli.py](file:///D:/autoCompileFuzz/lanflow/lanflow/cli.py) 支持 `--debug` / `-g` 与 `debug_info=True`，按语句/指令去重发射 `#line <line> "<file>"` 并传递 `-g` 给 GCC，实测 `objdump -Wl` 校验 `.debug_line` 段包含原 `.lf` 源码文件名与行号（默认非 debug 模式保持零改动）。
+
+详细验证结果见 `reports/lanflow/lanflow_phase11_update.md`。

@@ -384,6 +384,8 @@ class TypeChecker:
         previous_loop_depth = self.loop_depth
         self.current_return = self._convert_type(fn.return_type)
         self.current_effects = set(fn.effects) if fn.effects else None
+        if getattr(fn, "is_async", False):
+            self.current_effects = set(self.current_effects or ()) | {"concurrency"}
         self.loop_depth = 0
         env = {param.name: Symbol(self._convert_type(param.type_name), mutable=False) for param in fn.params}
         env.update({alias: Symbol(PY_VALUE, mutable=False) for alias in self.py_imports})
@@ -1165,6 +1167,8 @@ class TypeChecker:
             return result
         if fn is None:
             raise LanFlowError(f"unknown function {name}", expression.span)
+        if getattr(fn, "is_async", False):
+            self._require_effect("concurrency", expression.span)
         for effect in fn.effects:
             self._require_effect(effect, expression.span)
         if len(expression.arguments) != len(fn.params):
@@ -1193,7 +1197,8 @@ class TypeChecker:
                 raise LanFlowError(f"cannot infer constrained generic parameter {parameter}", expression.span)
             if not self._implements(actual, interface):
                 raise LanFlowError(f"type {actual} does not implement {interface}", expression.span)
-        return self._substitute(self._convert_type(fn.return_type), substitutions)
+        result = self._substitute(self._convert_type(fn.return_type), substitutions)
+        return Type("Future", (result,)) if getattr(fn, "is_async", False) else result
 
     def _select_receive_type(self, operation: Expr, env: dict[str, Symbol]) -> Type:
         if not isinstance(operation, CallExpr) or not isinstance(operation.callee, NameExpr):

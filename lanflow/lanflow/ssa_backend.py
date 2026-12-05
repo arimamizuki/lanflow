@@ -77,10 +77,18 @@ def _is_ref_type(t: Type) -> bool:
 class _SSAC11Emitter:
     """Lower optimized SSA IRModule CFG directly into zero-warning ISO C11."""
 
-    def __init__(self, program, module: IRModule):
+    def __init__(self, program, module: IRModule, *, debug_info: bool = False, source_name: str | None = None):
         self.program = program
+        self.debug_info = debug_info
+        self.dbg_file = (source_name or "main.lf").replace("\\", "/").replace('"', '\\"')
         self.module = module
         self.ce = _CEmitter(program)
+        if any(getattr(fn, "is_async", False) for fn in getattr(program, "functions", [])) or any(
+            getattr(method, "is_async", False)
+            for impl in getattr(program, "impls", [])
+            for method in impl.methods
+        ):
+            self.ce.uses_concurrency = True
         self.fn_sigs: dict[str, tuple[list[Type], Type]] = {}
         self.task_map: dict[str, IRFunction] = {fn.name: fn for fn in module.functions if getattr(fn, "is_task", False)}
         self.extern_names: set[str] = {ext.name for ext in getattr(program, "externs", [])}
@@ -131,11 +139,13 @@ class _SSAC11Emitter:
         for impl in self.program.impls:
             for method in impl.methods:
                 ps = [self.ce._resolve_type(p.type_name) for p in method.params]
-                rt = self.ce._resolve_type(method.return_type)
+                inner = self.ce._resolve_type(method.return_type)
+                rt = Type("Future", (inner,)) if getattr(method, "is_async", False) else inner
                 self.fn_sigs[f"{impl.target_type.name}_{method.name}"] = (ps, rt)
         for fn in self.program.functions:
             ps = [self.ce._resolve_type(p.type_name) for p in fn.params]
-            rt = self.ce._resolve_type(fn.return_type)
+            inner = self.ce._resolve_type(fn.return_type)
+            rt = Type("Future", (inner,)) if getattr(fn, "is_async", False) else inner
             self.fn_sigs[fn.name] = (ps, rt)
 
     def _resolve(self, t: Type) -> Type:
@@ -947,10 +957,14 @@ class _SSAC11Emitter:
             if idx_cvar:
                 extra_decls.append(f"{ind}int32_t {idx_cvar} = 0;")
 
+        last_dbg_line = None
         for b in blocks:
             if b.name in jump_targets:
                 body_lines.append(f"_bb_{b.name}:;")
             for ins in b.instructions:
+                if self.debug_info and getattr(ins, "span", None) is not None and ins.span.line != last_dbg_line:
+                    body_lines.append(f'#line {ins.span.line} "{self.dbg_file}"')
+                    last_dbg_line = ins.span.line
                 op, res, args = ins.op, ins.result, ins.args
                 if op == "phi":
                     if res and res in active_regs and reg_types.get(res, INT) != UNIT:
@@ -1684,11 +1698,11 @@ class _SSAC11Emitter:
         return self.ce._assemble_c_unit(enum_lines, record_defs, extern_lines, proto_lines, body_lines)
 
 
-def emit_c11_from_ssa(program, optimize: int = 2) -> str:
+def emit_c11_from_ssa(program, optimize: int = 2, *, debug_info: bool = False, source_name: str | None = None) -> str:
     """Monomorphize, lower to SSA, optimize CFG, and emit ISO C11 directly from IRModule."""
     monomorphized = monomorphize_program(program)
     if monomorphized.stages or monomorphized.pipelines:
         from .backend import emit_c11
-        return emit_c11(monomorphized)
+        return emit_c11(monomorphized, debug_info=debug_info, source_name=source_name)
     module = optimize_ssa(lower_to_ssa(monomorphized), optimize)
-    return _SSAC11Emitter(monomorphized, module).emit()
+    return _SSAC11Emitter(monomorphized, module, debug_info=debug_info, source_name=source_name).emit()

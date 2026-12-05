@@ -351,7 +351,8 @@ class _AstFormatter:
                 grouped.setdefault(tp, []).append(iface)
             clauses = [f"{tp}: {' + '.join(ifaces)}" for tp, ifaces in grouped.items()]
             where = f" where {', '.join(clauses)}"
-        return f"fn {fn.name}{tparams}({self._params(fn.params)}) -> {self._type(fn.return_type)}{effects}{where}"
+        prefix = "async fn" if fn.is_async else "fn"
+        return f"{prefix} {fn.name}{tparams}({self._params(fn.params)}) -> {self._type(fn.return_type)}{effects}{where}"
 
     def format_program(self, program: Program) -> str:
         out: list[str] = []

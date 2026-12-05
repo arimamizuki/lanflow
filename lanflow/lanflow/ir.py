@@ -13,6 +13,7 @@ class IRInstruction:
     result: str | None = None
     args: tuple[str, ...] = ()
     moved: bool = False
+    span: object | None = None
 
     def render(self) -> str:
         prefix = f"{self.result} = " if self.result else ""
@@ -260,6 +261,31 @@ class Lowerer:
             ) = saved
 
     def _function(self, function: FunctionDecl, name: str | None = None) -> IRFunction:
+        if getattr(function, "is_async", False):
+            inner_ret = str(convert_type(function.return_type))
+            captured = [(p.name, convert_type(p.type_name)) for p in function.params]
+            # Seed the lowering environment before lifting so every declared
+            # parameter is retained as an internal task argument.
+            self.names = {p.name: f"%{p.name}" for p in function.params}
+            self.value_types = {f"%{p.name}": str(convert_type(p.type_name)) for p in function.params}
+            task_name, _ = self._lift_task("async", function.body, captured, inner_ret)
+            self.counter = 0
+            self.block_counter = 0
+            self.names = {p.name: f"%{p.name}" for p in function.params}
+            self.moved = {p.name: False for p in function.params}
+            self.loop_stack = []
+            self.value_types = {f"%{p.name}": str(convert_type(p.type_name)) for p in function.params}
+            entry = IRBlock("entry")
+            for p in function.params:
+                entry.instructions.append(IRInstruction("param", f"%{p.name}", (p.name,)))
+            result = "%async_result"
+            entry.instructions.append(IRInstruction("conc.async", result, (task_name, inner_ret, *(f"%{p.name}" for p in function.params))))
+            entry.instructions.append(IRInstruction("ret", None, (result,)))
+            self._active_blocks = [entry]
+            self._cur_block = entry
+            value_types = self._finalize_value_types([entry], dict(self.value_types))
+            params = [(p.name, str(convert_type(p.type_name))) for p in function.params]
+            return IRFunction(name or function.name, [entry], params=params, return_type=f"Future<{inner_ret}>", value_types=value_types)
         self.counter = 0
         self.block_counter = 0
         self.names = {parameter.name: f"%{parameter.name}" for parameter in function.params}
@@ -279,6 +305,8 @@ class Lowerer:
     def _statements(self, statements, block: IRBlock, blocks: list[IRBlock]) -> IRBlock:
         current = block
         for statement in statements:
+            tagged_blocks = list(blocks)
+            before = {id(ins) for b in tagged_blocks for ins in b.instructions}
             if isinstance(statement, LetStmt):
                 value, current = self._emit_expr(statement.initializer, current)
                 name = f"%{statement.name}"
@@ -360,6 +388,14 @@ class Lowerer:
                 blocks.extend(created)
             else:
                 raise LanFlowError(f"SSA lowering does not support {type(statement).__name__}", statement.span)
+            # Preserve source locations on every instruction emitted for this
+            # statement, including expression instructions in newly-created CFG
+            # blocks.  Existing callers can continue constructing instructions
+            # without a span because the field is optional.
+            for emitted_block in blocks:
+                for emitted in emitted_block.instructions:
+                    if id(emitted) not in before and emitted.span is None:
+                        emitted.span = getattr(statement, "span", None)
             if self._terminated(current):
                 break
         return current

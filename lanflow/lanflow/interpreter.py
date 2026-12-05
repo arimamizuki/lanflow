@@ -515,6 +515,13 @@ class Interpreter:
             if name in self.externs:
                 raise LanFlowError(f"extern function '{name}' requires native C11 build (use emit-c or build)")
             raise LanFlowError(f"unknown function {name}")
+        if fn.is_async:
+            if len(fn.params) != len(arguments):
+                raise LanFlowError(f"{name} expects {len(fn.params)} arguments")
+            env = Environment()
+            for parameter, argument in zip(fn.params, arguments):
+                env.define(parameter.name, argument)
+            return FutureValue(fn.body, env, self)
         compiled = self._compiled.get(name)
         if name not in self._compiled:
             compiled = try_compile_function(fn, self.enums)

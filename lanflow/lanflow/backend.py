@@ -62,8 +62,10 @@ def _is_arena_alloc_node(node) -> bool:
 
 
 class _CEmitter:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, *, debug_info: bool = False, source_name: str | None = None):
         self.program = program
+        self.debug_info = debug_info
+        self.dbg_file = (source_name or "main.lf").replace("\\", "/").replace('"', '\\"')
         self.stages = {stage.name: stage for stage in getattr(program, "stages", [])}
         self.pipelines = {pipeline.name: pipeline for pipeline in getattr(program, "pipelines", [])}
         self.used_pipelines: set[str] = set()
@@ -191,6 +193,8 @@ class _CEmitter:
     def _node_uses_concurrency(self, node) -> bool:
         if node is None:
             return False
+        if isinstance(node, FunctionDecl) and getattr(node, "is_async", False):
+            return True
         if isinstance(node, (SpawnStmt, SelectStmt, AsyncExpr, AwaitExpr)):
             return True
         if isinstance(node, CallExpr) and isinstance(node.callee, NameExpr):
@@ -215,11 +219,11 @@ class _CEmitter:
 
     def _program_uses_concurrency(self) -> bool:
         for fn in self.program.functions:
-            if self._node_uses_concurrency(fn.body):
+            if getattr(fn, "is_async", False) or self._node_uses_concurrency(fn.body):
                 return True
         for impl in self.program.impls:
             for m in impl.methods:
-                if self._node_uses_concurrency(m.body):
+                if getattr(m, "is_async", False) or self._node_uses_concurrency(m.body):
                     return True
         return False
 
@@ -1011,6 +1015,11 @@ class _CEmitter:
         try:
             for s in statements:
                 prelude: list[str] = []
+                if self.debug_info and getattr(s, "span", None) is not None:
+                    line = s.span.line
+                    if getattr(self, "_last_dbg_line", None) != line:
+                        out.append(f'{ind}#line {line} "{self.dbg_file}"')
+                        self._last_dbg_line = line
                 if isinstance(s, LetStmt):
                     target_type = s.type_name if s.type_name is not None else getattr(s.initializer, "inferred_type", None)
                     if target_type is None:
@@ -1494,9 +1503,12 @@ class _CEmitter:
                 tlines.append(f"    lf_future_complete_{fut_tag}(_fut, 0);")
             else:
                 tlines.append(f"    lf_future_complete_{fut_tag}(_fut, ({self._field_ctype(fut_elem)}){{0}});")
-        if task_arena_needed:
-            tlines.append("    lf_arena_free(&_arena);")
         tlines.extend(["}", ""])
+        if fut_var is not None and fut_tag is not None and task_arena_needed:
+            # The future value must be published after all arena-backed temporaries
+            # have been released.  Async function arguments/results cross the task
+            # boundary, so the arena lifetime ends before completion wakes waiters.
+            tlines.insert(-2, "    lf_arena_free(&_arena);")
         self.task_defs.extend(tlines)
 
         if not has_args:
@@ -3081,10 +3093,34 @@ class _CEmitter:
         body_lines: list[str] = []
         for c_name, fn in all_fns:
             params = ", ".join(f"{self._param_ctype(p.type_name)} {p.name}" for p in fn.params) or "void"
-            ret_ctype = self.ctype(fn.return_type)
+            inner_ret = self._resolve_type(fn.return_type)
+            outward_ret = Type("Future", (inner_ret,)) if getattr(fn, "is_async", False) else inner_ret
+            ret_ctype = self.ctype(outward_ret)
             sig_params = "int _lf_main_argc, char **_lf_main_argv" if (c_name == "main" and self.uses_program_args and not fn.params) else params
             proto_lines.append(f"{ret_ctype} {c_name}({sig_params});")
-            self.current_return = self._resolve_type(fn.return_type)
+            if getattr(fn, "is_async", False):
+                self.uses_concurrency = True
+                tag = self._mangle(inner_ret)
+                prelude: list[str] = []
+                spawn_expr = self._emit_task_helper(
+                    "async_fn",
+                    fn.body,
+                    [(p.name, self._resolve_type(p.type_name)) for p in fn.params],
+                    "_fut",
+                    tag,
+                    inner_ret,
+                    prelude,
+                )
+                body_lines.append(f"{ret_ctype} {c_name}({sig_params}) {{")
+                body_lines.append("    lf_runtime_init();")
+                body_lines.append(f"    {ret_ctype} _fut = lf_future_new_{tag}();")
+                body_lines.extend(f"    {line}" for line in prelude)
+                body_lines.append(f"    {spawn_expr};")
+                body_lines.append("    return _fut;")
+                body_lines.append("}")
+                body_lines.append("")
+                continue
+            self.current_return = inner_ret
             self.use_local_arena = self._fn_can_use_local_arena(fn)
             self.arena_needed = False
             self.in_main = (c_name == "main")
@@ -3120,7 +3156,7 @@ class _CEmitter:
         return self._assemble_c_unit(enum_lines, record_defs, extern_lines, proto_lines, body_lines)
 
 
-def emit_c11(program: Program) -> str:
+def emit_c11(program: Program, *, debug_info: bool = False, source_name: str | None = None) -> str:
     monomorphized = monomorphize_program(program)
-    return _CEmitter(monomorphized).emit()
+    return _CEmitter(monomorphized, debug_info=debug_info, source_name=source_name).emit()
 
