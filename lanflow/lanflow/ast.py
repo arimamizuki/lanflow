@@ -21,12 +21,31 @@ class Program(Node):
     impls: list["ImplDecl"] = field(default_factory=list)
     stages: list["StageDecl"] = field(default_factory=list)
     pipelines: list["PipelineDecl"] = field(default_factory=list)
+    externs: list["ExternDecl"] = field(default_factory=list)
+    py_imports: list["PyImportDecl"] = field(default_factory=list)
+
+
+@dataclass
+class ExternDecl(Node):
+    """Foreign function signature, written as ``extern "C" fn name(params) -> T``."""
+    name: str
+    params: list["Parameter"]
+    return_type: "TypeName"
+    abi: str = "C"
+    effects: list[str] = field(default_factory=lambda: ["ffi"])
+    type_params: list[str] = field(default_factory=list)
+    constraints: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass
 class ImportDecl(Node):
     module: str
     alias: str | None = None
+
+@dataclass
+class PyImportDecl(Node):
+    module: str
+    alias: str
 
 
 @dataclass
@@ -80,17 +99,20 @@ class RecordField(Node):
 class RecordDecl(Node):
     name: str
     fields: list[RecordField]
+    type_params: list[str] = field(default_factory=list)
 
 
 @dataclass
 class EnumVariant(Node):
     name: str
+    payload_types: list["TypeName"] = field(default_factory=list)
 
 
 @dataclass
 class EnumDecl(Node):
     name: str
     variants: list[EnumVariant]
+    type_params: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -102,7 +124,7 @@ class TypeName(Node):
 @dataclass
 class Parameter(Node):
     name: str
-    type_name: TypeName
+    type_name: TypeName | None
 
 
 @dataclass
@@ -140,6 +162,12 @@ class AssignStmt(Stmt):
 
 
 @dataclass
+class DerefAssignStmt(Stmt):
+    target: "Expr"
+    value: "Expr"
+
+
+@dataclass
 class FieldAssignStmt(Stmt):
     target: "FieldExpr"
     value: "Expr"
@@ -155,6 +183,7 @@ class IndexAssignStmt(Stmt):
 class MatchStmt(Stmt):
     subject: "Expr"
     arms: list[tuple[str, str, "Block"]]
+    arm_bindings: list[list[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -326,10 +355,22 @@ class FieldExpr(Expr):
 
 
 @dataclass
+class BorrowExpr(Expr):
+    operand: Expr
+    mutable: bool = False
+
+
+@dataclass
+class DerefExpr(Expr):
+    operand: Expr
+
+
+@dataclass
 class LambdaExpr(Expr):
     params: list[Parameter]
-    return_type: TypeName
+    return_type: TypeName | None
     body: Block
+    resolved_param_types: list[TypeName] | None = None
 
 
 @dataclass
@@ -355,6 +396,12 @@ class TryExpr(Expr):
 
 
 @dataclass
+class ComptimeExpr(Expr):
+    """Compile-time evaluated expression, written as ``comptime expr``."""
+    operand: Expr
+
+
+@dataclass
 class IfExpr(Expr):
     condition: Expr
     then_expr: Expr
@@ -365,3 +412,4 @@ class IfExpr(Expr):
 class MatchExpr(Expr):
     subject: Expr
     arms: list[tuple[str, str, Expr]]
+    arm_bindings: list[list[str]] = field(default_factory=list)

@@ -1,0 +1,375 @@
+"""A small, AST-level borrow checker for LanFlow references.
+
+The checker deliberately works on the already type-checked tree.  It keeps the
+ownership facts useful to diagnostics and to callers that want to inspect the
+borrow graph, while leaving ordinary programs untouched.
+"""
+from dataclasses import dataclass, fields, is_dataclass
+from .ast import (BorrowExpr, DerefExpr, DerefAssignStmt, NameExpr, FieldExpr,
+                  IndexExpr, LetStmt, AssignStmt, FieldAssignStmt,
+                  IndexAssignStmt, ReturnStmt, ExprStmt, CallExpr, Block,
+                  IfStmt, IfExpr, WhileStmt, DoWhileStmt, ForStmt, MatchStmt,
+                  MatchExpr, DeferStmt, TryCatchStmt, SelectStmt, SpawnStmt, Program)
+from .errors import LanFlowError
+
+
+@dataclass
+class OwnershipFacts:
+    function_borrows: dict[str, list[tuple[str, str, bool]]]
+    violations: list[LanFlowError]
+
+
+def _paths_overlap(p1: tuple[str, ...], p2: tuple[str, ...]) -> bool:
+    for seg1, seg2 in zip(p1, p2):
+        if seg1 != "*" and seg2 != "*" and seg1 != seg2:
+            return False
+    return True
+
+
+@dataclass
+class _Borrow:
+    ref: str
+    owner: str
+    mutable: bool
+    origin_local: bool
+    span: object
+    path: tuple[str, ...] = ()
+
+
+class Borrowck:
+    def check(self, program: Program) -> OwnershipFacts:
+        self._aliases = {a.name: a.target for a in getattr(program, "type_aliases", [])}
+        facts = OwnershipFacts({}, [])
+        for fn in program.functions:
+            self._function(fn, facts)
+        for impl in program.impls:
+            for fn in impl.methods:
+                self._function(fn, facts)
+        for stage in program.stages:
+            self._block(stage.body, {}, [], facts, stage.name, None)
+        return facts
+
+    def _resolve_type_name(self, type_name, seen: set[str] | None = None) -> str | None:
+        if type_name is None:
+            return None
+        seen = set() if seen is None else seen
+        if type_name.name in self._aliases and type_name.name not in seen:
+            return self._resolve_type_name(self._aliases[type_name.name], seen | {type_name.name})
+        return type_name.name
+
+    def _function(self, fn, facts):
+        active: dict[str, list[_Borrow]] = {}
+        facts.function_borrows[fn.name] = []
+        params = {p.name for p in fn.params}
+        ret_resolved = self._resolve_type_name(fn.return_type)
+        self._block(fn.body, active, facts.function_borrows[fn.name], facts,
+                    fn.name, ret_resolved, params)
+
+    def _block(self, block: Block, active, records, facts, fn_name,
+               return_name=None, params=None):
+        statements = block.statements
+        for index, stmt in enumerate(statements):
+            future = set()
+            for later in statements[index:]:
+                future.update(self._names(later))
+            for ref in list(active):
+                if ref not in future:
+                    del active[ref]
+            self._statement(stmt, active, records, facts, fn_name, return_name,
+                            params or set())
+
+    def _register_derived_borrows(self, ref_name: str, expr, params, active, records, facts, replace: bool = False) -> bool:
+        origins = self._extract_borrow_origins(expr, active, params)
+        if not origins:
+            return False
+        if replace:
+            active.pop(ref_name, None)
+        created: list[_Borrow] = []
+        for owner, path, mutable, origin_local, span in origins:
+            self._check_conflict(owner, path, mutable, span, active, facts)
+            created.append(_Borrow(ref_name, owner, mutable, origin_local, span, path))
+            records.append((ref_name, owner, mutable))
+        active.setdefault(ref_name, []).extend(created)
+        return True
+
+    def _extract_borrow_origins(self, expr, active, params) -> list[tuple[str, tuple[str, ...], bool, bool, object]]:
+        if isinstance(expr, BorrowExpr):
+            owner, path = self._place(expr.operand, active)
+            eff_owner = owner or f"<temp@{expr.span.line}:{expr.span.column}>"
+            return [(eff_owner, path if owner else (), expr.mutable, (owner is None) or (owner not in params), expr.span)]
+        if isinstance(expr, NameExpr) and expr.name in active:
+            return [(b.owner, b.path, b.mutable, b.origin_local, expr.span) for b in active[expr.name]]
+        if isinstance(expr, IfExpr):
+            return (
+                self._extract_borrow_origins(expr.then_expr, active, params)
+                + self._extract_borrow_origins(expr.else_expr, active, params)
+            )
+        if isinstance(expr, MatchExpr):
+            out: list[tuple[str, tuple[str, ...], bool, bool, object]] = []
+            for _, _, branch in expr.arms:
+                out.extend(self._extract_borrow_origins(branch, active, params))
+            return out
+        if isinstance(expr, CallExpr):
+            inf = getattr(expr, "inferred_type", None)
+            if inf is not None and inf.name in {"Ref", "MutRef"}:
+                out = []
+                for arg in expr.arguments:
+                    for owner, path, is_mut, origin_local, span in self._extract_borrow_origins(arg, active, params):
+                        out.append((owner, path, is_mut or (inf.name == "MutRef"), origin_local, span))
+                return out
+        return []
+
+    def _statement(self, stmt, active, records, facts, fn_name, return_name, params):
+        if isinstance(stmt, LetStmt):
+            self._check_expr(stmt.initializer, active, facts, allow_borrow=True)
+            self._register_derived_borrows(stmt.name, stmt.initializer, params, active, records, facts)
+            return
+        if isinstance(stmt, AssignStmt):
+            self._check_direct_place(stmt.name, (), active, stmt.span, facts, "write")
+            self._check_expr(stmt.value, active, facts, allow_borrow=isinstance(stmt.value, BorrowExpr))
+            self._register_derived_borrows(stmt.name, stmt.value, params, active, records, facts, replace=True)
+            return
+        if isinstance(stmt, DerefAssignStmt):
+            self._check_expr(stmt.target, active, facts)
+            if isinstance(stmt.target, NameExpr) and stmt.target.name in active:
+                if any(not b.mutable for b in active[stmt.target.name]):
+                    self._violate(facts, "cannot assign through immutable reference", stmt.span)
+            self._check_expr(stmt.value, active, facts)
+            return
+        if isinstance(stmt, FieldAssignStmt):
+            if isinstance(stmt.target.target, DerefExpr):
+                self._check_expr(stmt.target.target, active, facts)
+                self._check_expr(stmt.value, active, facts)
+                return
+            owner, path = self._place(stmt.target, active)
+            if owner:
+                self._check_direct_place(owner, path, active, stmt.span, facts, "write")
+            self._check_expr(stmt.value, active, facts)
+            return
+        if isinstance(stmt, IndexAssignStmt):
+            owner, path = self._place(stmt.target, active)
+            if owner:
+                self._check_direct_place(owner, path, active, stmt.span, facts, "write")
+            self._check_expr(stmt.value, active, facts)
+            return
+        if isinstance(stmt, ReturnStmt):
+            if stmt.value is not None:
+                self._check_return_escape(stmt.value, active, params, return_name, facts)
+                self._check_expr(stmt.value, active, facts)
+            return
+        if isinstance(stmt, ExprStmt):
+            self._check_expr(stmt.expression, active, facts)
+            self._check_call_stmt_effects(stmt.expression, active, facts)
+            return
+        if isinstance(stmt, CallExpr):
+            self._check_expr(stmt, active, facts)
+            self._check_call_stmt_effects(stmt, active, facts)
+            return
+        for cond_expr in self._stmt_header_exprs(stmt):
+            self._check_expr(cond_expr, active, facts)
+        for child in self._child_blocks(stmt):
+            snapshot = dict(active)
+            self._block(child, active, records, facts, fn_name, return_name, params)
+            active.clear(); active.update(snapshot)
+
+    def _check_return_escape(self, expr, active, params, return_name, facts):
+        if isinstance(expr, DerefExpr):
+            return
+        if isinstance(expr, CallExpr) and return_name not in {"Ref", "MutRef"}:
+            return
+        if isinstance(expr, (FieldExpr, IndexExpr)):
+            inf = getattr(expr, "inferred_type", None)
+            if inf is not None and inf.name not in {"Ref", "MutRef"} and return_name not in {"Ref", "MutRef"}:
+                return
+        if isinstance(expr, BorrowExpr):
+            owner = self._owner(expr.operand)
+            if owner is None:
+                self._violate(facts, "cannot return reference to temporary value", expr.span)
+            elif owner not in params:
+                self._violate(facts, f"cannot return reference to local variable {owner}", expr.span)
+            return
+        if isinstance(expr, NameExpr):
+            if expr.name in active:
+                for borrow in active[expr.name]:
+                    if borrow.origin_local:
+                        msg = (
+                            "cannot return reference to temporary value"
+                            if borrow.owner.startswith("<temp")
+                            else f"cannot return reference to local variable {borrow.owner}"
+                        )
+                        self._violate(facts, msg, expr.span)
+            return
+        for child in self._direct_expr_children(expr):
+            self._check_return_escape(child, active, params, return_name, facts)
+
+    def _stmt_header_exprs(self, stmt):
+        if isinstance(stmt, (IfStmt, WhileStmt, DoWhileStmt)):
+            return [stmt.condition]
+        if isinstance(stmt, ForStmt):
+            return [stmt.iterable]
+        if isinstance(stmt, MatchStmt):
+            return [stmt.subject]
+        return []
+
+    def _check_call_stmt_effects(self, expr, active, facts):
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, NameExpr) and expr.callee.name == "send" and len(expr.arguments) >= 2:
+            if isinstance(expr.arguments[1], NameExpr):
+                self._check_direct_owner(expr.arguments[1].name, active, expr.arguments[1].span, facts, "move")
+
+    def _iter_active(self, active):
+        for entries in active.values():
+            yield from entries
+
+    def _check_conflict(self, owner, path, mutable, span, active, facts):
+        for old in self._iter_active(active):
+            if old.owner == owner and _paths_overlap(old.path, path) and (mutable or old.mutable):
+                self._violate(facts, "cannot borrow already borrowed binding " + owner, span)
+
+    def _new_borrow(self, ref, owner, path, mutable, origin_local, span, active, records, facts):
+        self._check_conflict(owner, path, mutable, span, active, facts)
+        active.setdefault(ref, []).append(_Borrow(ref, owner, mutable, origin_local, span, path))
+        records.append((ref, owner, mutable))
+
+    def _check_direct_place(self, owner, path, active, span, facts, action):
+        for old in self._iter_active(active):
+            if old.owner == owner and _paths_overlap(old.path, path):
+                self._violate(facts, f"cannot {action} borrowed binding {owner}", span)
+
+    def _check_direct_owner(self, owner, active, span, facts, action):
+        self._check_direct_place(owner, (), active, span, facts, action)
+
+    def _check_expr(self, expr, active, facts, allow_borrow=False):
+        if isinstance(expr, NameExpr):
+            for old in self._iter_active(active):
+                if old.owner == expr.name and old.mutable:
+                    self._violate(facts, f"cannot read borrowed binding {expr.name}", expr.span)
+            return
+        if isinstance(expr, BorrowExpr):
+            if not allow_borrow:
+                self._check_expr(expr.operand, active, facts)
+            return
+        if isinstance(expr, DerefExpr):
+            if isinstance(expr.operand, NameExpr) and expr.operand.name in active:
+                return
+            self._check_expr(expr.operand, active, facts)
+            return
+        if isinstance(expr, FieldExpr):
+            if isinstance(expr.target, NameExpr) and expr.target.name in active:
+                return
+            owner, path = self._place(expr, active)
+            if owner:
+                for old in self._iter_active(active):
+                    if old.owner == owner and old.mutable and _paths_overlap(old.path, path):
+                        self._violate(facts, f"cannot read borrowed binding {owner}", expr.span)
+                        break
+                return
+            self._check_expr(expr.target, active, facts)
+            return
+        if isinstance(expr, CallExpr):
+            if not isinstance(expr.callee, (NameExpr, FieldExpr)):
+                self._check_expr(expr.callee, active, facts)
+            temp_active = {k: list(v) for k, v in active.items()}
+            temp_records: list[tuple[str, str, bool]] = []
+            for idx, arg in enumerate(expr.arguments):
+                origins = self._extract_borrow_origins(arg, active, set())
+                if origins:
+                    self._check_expr(arg, temp_active, facts, allow_borrow=True)
+                    for owner, path, is_mut, _, span in origins:
+                        if owner:
+                            self._new_borrow(f"__call_{idx}", owner, path, is_mut, True, span, temp_active, temp_records, facts)
+                else:
+                    self._check_expr(arg, temp_active, facts)
+            self._check_call_stmt_effects(expr, temp_active, facts)
+            return
+        if isinstance(expr, IfExpr):
+            self._check_expr(expr.condition, active, facts)
+            self._check_expr(expr.then_expr, active, facts, allow_borrow=allow_borrow)
+            self._check_expr(expr.else_expr, active, facts, allow_borrow=allow_borrow)
+            return
+        if isinstance(expr, MatchExpr):
+            self._check_expr(expr.subject, active, facts)
+            for _, _, branch in expr.arms:
+                self._check_expr(branch, active, facts, allow_borrow=allow_borrow)
+            return
+        for child in self._direct_expr_children(expr):
+            self._check_expr(child, active, facts)
+
+    def _direct_expr_children(self, expr):
+        if not is_dataclass(expr):
+            return []
+        out = []
+        for item in fields(expr):
+            if item.name in {"span", "inferred_type", "name"}:
+                continue
+            val = getattr(expr, item.name)
+            if isinstance(val, (list, tuple)):
+                for entry in val:
+                    if is_dataclass(entry):
+                        out.append(entry)
+                    elif isinstance(entry, (list, tuple)):
+                        out.extend(x for x in entry if is_dataclass(x))
+            elif is_dataclass(val):
+                out.append(val)
+        return out
+
+    def _place(self, expr, active=None) -> tuple[str | None, tuple[str, ...]]:
+        if isinstance(expr, NameExpr):
+            if active and expr.name in active and len(active[expr.name]) == 1:
+                b = active[expr.name][0]
+                if not b.owner.startswith("<temp"):
+                    return b.owner, b.path
+            return expr.name, ()
+        if isinstance(expr, FieldExpr):
+            root, p = self._place(expr.target, active)
+            if root is None:
+                return None, ()
+            return root, p + (expr.field_name,)
+        if isinstance(expr, IndexExpr):
+            root, p = self._place(expr.collection, active)
+            if root is None:
+                return None, ()
+            return root, p + ("*",)
+        if isinstance(expr, (DerefExpr, BorrowExpr)):
+            return self._place(expr.operand, active)
+        return None, ()
+
+    def _owner(self, expr):
+        return self._place(expr)[0]
+
+    def _violate(self, facts, message, span):
+        facts.violations.append(LanFlowError(message, span))
+
+    def _names(self, node):
+        return {x.name for x in self._walk(node) if isinstance(x, NameExpr)}
+
+    def _walk(self, node):
+        yield node
+        if is_dataclass(node):
+            for item in fields(node):
+                if item.name in {"span", "inferred_type", "name"}:
+                    continue
+                value = getattr(node, item.name)
+                if isinstance(value, (list, tuple)):
+                    for entry in value:
+                        if is_dataclass(entry): yield from self._walk(entry)
+                elif is_dataclass(value):
+                    yield from self._walk(value)
+
+    def _expr_children(self, expr):
+        return [x for x in self._walk(expr) if x is not expr and not isinstance(x, (NameExpr, BorrowExpr))]
+
+    def _child_blocks(self, stmt):
+        result = []
+        if isinstance(stmt, IfStmt):
+            result.append(stmt.then_block)
+            if stmt.else_block: result.append(stmt.else_block)
+        elif isinstance(stmt, (WhileStmt, DoWhileStmt, ForStmt, SpawnStmt)):
+            result.append(stmt.body)
+        elif isinstance(stmt, MatchStmt):
+            result.extend(body for _, _, body in stmt.arms)
+        elif isinstance(stmt, DeferStmt): result.append(stmt.body)
+        elif isinstance(stmt, TryCatchStmt): result.extend([stmt.try_block, stmt.catch_block])
+        elif isinstance(stmt, SelectStmt):
+            result.extend(case.body for case in stmt.cases)
+            if stmt.default_block: result.append(stmt.default_block)
+        return result

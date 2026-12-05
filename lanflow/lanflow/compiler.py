@@ -1,7 +1,9 @@
 from .interpreter import Interpreter
 from .backend import emit_c11
-from .ir import lower_to_ssa
+from .ir import lower_to_ssa, optimize_ssa
 from .lexer import Lexer
+from .llvm_backend import emit_llvm
+from .ssa_backend import emit_c11_from_ssa
 from .parser import Parser
 from .typesys import TypeChecker
 
@@ -17,20 +19,55 @@ def check_source(source: str):
     return program
 
 
-def run_source(source: str) -> int:
+def run_source(source: str, seed: int | None = None) -> int:
     program = check_source(source)
-    return Interpreter(program).run()
+    return Interpreter(program, seed=seed).run()
 from pathlib import Path
 
 from .ast import Program
 from .errors import LanFlowError
 
 
-def load_file(path: str | Path, _stack: tuple[Path, ...] = ()) -> Program:
+def _discover_package_paths(entry_path: Path) -> tuple[Path, ...]:
+    cur = entry_path.parent
+    for parent in (cur, *cur.parents):
+        manifest = parent / "lanflow.toml"
+        if manifest.is_file():
+            from .pkg import PackageGraph
+            graph = PackageGraph.from_dir(parent)
+            return tuple(graph.module_search_paths())
+    return ()
+
+
+def _resolve_import_path(current_file: Path, module_name: str, search_paths: tuple[Path, ...]) -> Path:
+    parts = module_name.split(".")
+    rel_parts = parts[:-1] + [f"{parts[-1]}.lf"] if not parts[-1].endswith(".lf") else parts
+    local_candidate = current_file.parent.joinpath(*rel_parts)
+    if local_candidate.is_file() or not search_paths:
+        return local_candidate
+    for base in search_paths:
+        cand = base.joinpath(*rel_parts)
+        if cand.is_file():
+            return cand
+        if len(parts) >= 2 and base.parent.name == parts[0]:
+            sub_cand = base.joinpath(*parts[1:-1], f"{parts[-1]}.lf")
+            if sub_cand.is_file():
+                return sub_cand
+    return local_candidate
+
+
+def load_file(
+    path: str | Path,
+    _stack: tuple[Path, ...] = (),
+    search_paths: tuple[Path, ...] | None = None,
+) -> Program:
     path = Path(path).resolve()
     if path in _stack:
         cycle = " -> ".join(str(item.name) for item in (*_stack, path))
         raise LanFlowError(f"cyclic module import: {cycle}")
+    if search_paths is None and not _stack:
+        search_paths = _discover_package_paths(path)
+    active_paths = search_paths or ()
     try:
         source = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -44,11 +81,11 @@ def load_file(path: str | Path, _stack: tuple[Path, ...] = ()) -> Program:
     impls = []
     stages = []
     pipelines = []
+    externs = []
+    py_imports = []
     for import_decl in program.imports:
-        imported_path = path.parent.joinpath(*import_decl.module.split("."))
-        if imported_path.suffix != ".lf":
-            imported_path = imported_path.with_suffix(".lf")
-        imported = load_file(imported_path, (*_stack, path))
+        imported_path = _resolve_import_path(path, import_decl.module, active_paths)
+        imported = load_file(imported_path, (*_stack, path), active_paths)
         functions.extend(imported.functions)
         records.extend(imported.records)
         enums.extend(imported.enums)
@@ -57,6 +94,8 @@ def load_file(path: str | Path, _stack: tuple[Path, ...] = ()) -> Program:
         impls.extend(imported.impls)
         stages.extend(imported.stages)
         pipelines.extend(imported.pipelines)
+        externs.extend(imported.externs)
+        py_imports.extend(getattr(imported, "py_imports", []))
     functions.extend(program.functions)
     records.extend(program.records)
     enums.extend(program.enums)
@@ -65,7 +104,9 @@ def load_file(path: str | Path, _stack: tuple[Path, ...] = ()) -> Program:
     impls.extend(program.impls)
     stages.extend(program.stages)
     pipelines.extend(program.pipelines)
-    return Program(program.span, functions, records, enums, program.module_name, [], type_aliases, interfaces, impls, stages, pipelines)
+    externs.extend(getattr(program, "externs", []))
+    py_imports.extend(getattr(program, "py_imports", []))
+    return Program(program.span, functions, records, enums, program.module_name, [], type_aliases, interfaces, impls, stages, pipelines, externs, py_imports)
 
 
 def check_file(path: str | Path):
@@ -78,17 +119,149 @@ def run_file(path: str | Path) -> int:
     return Interpreter(check_file(path)).run()
 
 
-def emit_c11_source(source: str) -> str:
-    return emit_c11(check_source(source))
+def emit_c11_ssa_source(source: str, optimize: int = 2) -> str:
+    program = check_source(source)
+    if program.stages or program.pipelines:
+        return emit_c11(program)
+    return emit_c11_from_ssa(program, optimize=optimize)
 
 
-def emit_c11_file(path: str | Path) -> str:
-    return emit_c11(check_file(path))
+def emit_c11_ssa_file(path: str | Path, optimize: int = 2) -> str:
+    program = check_file(path)
+    if program.stages or program.pipelines:
+        return emit_c11(program)
+    return emit_c11_from_ssa(program, optimize=optimize)
 
 
-def emit_ssa_source(source: str) -> str:
-    return lower_to_ssa(check_source(source)).render()
+def emit_c11_source(source: str, via_ssa: bool = False, optimize: int = 2) -> str:
+    return emit_c11_ssa_source(source, optimize) if via_ssa else emit_c11(check_source(source))
 
 
-def emit_ssa_file(path: str | Path) -> str:
-    return lower_to_ssa(check_file(path)).render()
+def emit_c11_file(path: str | Path, via_ssa: bool = False, optimize: int = 2) -> str:
+    return emit_c11_ssa_file(path, optimize) if via_ssa else emit_c11(check_file(path))
+
+
+def emit_ssa_source(source: str, optimize: int = 0) -> str:
+    module = lower_to_ssa(check_source(source))
+    return optimize_ssa(module, optimize).render() if optimize else module.render()
+
+
+def emit_ssa_file(path: str | Path, optimize: int = 0) -> str:
+    module = lower_to_ssa(check_file(path))
+    return optimize_ssa(module, optimize).render() if optimize else module.render()
+
+
+def emit_llvm_source(source: str, target: str = "x86_64-pc-windows-msvc", optimize: int = 2) -> str:
+    return emit_llvm(check_source(source), target=target, optimize=optimize).render()
+
+
+def emit_llvm_file(path: str | Path, target: str = "x86_64-pc-windows-msvc", optimize: int = 2) -> str:
+    return emit_llvm(check_file(path), target=target, optimize=optimize).render()
+
+
+def _compile_c11_binary(
+    c_code: str,
+    output_path: str | Path,
+    opt_level: int = 2,
+    extra_c_files: list[str | Path] | None = None,
+    link_libs: list[str] | None = None,
+    release: bool = False,
+) -> Path:
+    import shutil
+    import subprocess
+    import tempfile
+
+    gcc = shutil.which("gcc") or (r"D:\c++\bin\gcc.exe" if Path(r"D:\c++\bin\gcc.exe").exists() else None)
+    if not gcc:
+        raise LanFlowError("native build requires gcc in PATH or D:\\c++\\bin\\gcc.exe")
+    eff_opt = 3 if release else max(0, min(3, opt_level))
+    c_main = c_code.replace("int32_t main(void) {", "int main(void) {").replace("int32_t main(void);", "int main(void);")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        c_file = Path(td) / "main.c"
+        c_file.write_text(c_main, encoding="utf-8")
+        cmd = [gcc, "-std=c11", f"-O{eff_opt}", "-Wall"]
+        if release:
+            cmd.extend(["-DNDEBUG", "-s"])
+        if "#include <Python.h>" in c_code:
+            import os, sys, sysconfig
+            py_home_c = str(Path(sys.base_prefix)).replace("\\", "\\\\")
+            cmd.append(f'-DLF_PY_HOME=L"{py_home_c}"')
+            for inc in dict.fromkeys(filter(None, [sysconfig.get_path("include"), sysconfig.get_path("platinclude")])):
+                cmd.append(f"-I{inc}")
+            if os.name == "nt":
+                cmd.append(str(Path(sys.base_prefix) / f"python{sys.version_info.major}{sys.version_info.minor}.dll"))
+            else:
+                cmd.extend([f"-L{sysconfig.get_config_var('LIBDIR')}", f"-lpython{sys.version_info.major}.{sys.version_info.minor}"])
+        cmd.append(str(c_file))
+        for extra in extra_c_files or []:
+            cmd.append(str(Path(extra)))
+        cmd.extend(["-o", str(out)])
+        for lib in link_libs or []:
+            cmd.append(f"-l{lib}")
+        import os as _os
+        if _os.name != "nt" and "<pthread.h>" in c_code:
+            cmd.append("-lpthread")
+        comp = subprocess.run(cmd, capture_output=True, text=True)
+        if comp.returncode != 0:
+            raise LanFlowError(f"native C11 build failed:\n{comp.stderr.strip()}")
+    return out
+
+
+def build_native_source(
+    source: str,
+    output_path: str | Path,
+    opt_level: int = 2,
+    extra_c_files: list[str | Path] | None = None,
+    link_libs: list[str] | None = None,
+    via_ssa: bool = False,
+    release: bool = False,
+    cache=None,
+) -> Path:
+    eff_opt = 3 if release else opt_level
+    out = Path(output_path)
+    if cache is not None:
+        key = cache.make_key(
+            source=source,
+            backend=("ssa" if via_ssa else "ast") + ("-rel" if release else ""),
+            opt_level=eff_opt,
+            extra_files=extra_c_files,
+        )
+        hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
+        if hit is not None:
+            return hit
+        c_code = emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt)
+        built = _compile_c11_binary(c_code, out, eff_opt, extra_c_files, link_libs, release=release)
+        cache.put_binary(key, built, suffix=out.suffix or ".exe")
+        return built
+    return _compile_c11_binary(emit_c11_source(source, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)
+
+
+def build_native_file(
+    path: str | Path,
+    output_path: str | Path | None = None,
+    opt_level: int = 2,
+    extra_c_files: list[str | Path] | None = None,
+    link_libs: list[str] | None = None,
+    via_ssa: bool = False,
+    release: bool = False,
+    cache=None,
+) -> Path:
+    src_path = Path(path)
+    out = Path(output_path) if output_path else src_path.with_suffix(".exe")
+    eff_opt = 3 if release else opt_level
+    if cache is not None:
+        key = cache.make_key(
+            entry_file=src_path,
+            backend=("ssa" if via_ssa else "ast") + ("-rel" if release else ""),
+            opt_level=eff_opt,
+            extra_files=extra_c_files,
+        )
+        hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
+        if hit is not None:
+            return hit
+        built = _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)
+        cache.put_binary(key, built, suffix=out.suffix or ".exe")
+        return built
+    return _compile_c11_binary(emit_c11_file(src_path, via_ssa=via_ssa, optimize=eff_opt), out, eff_opt, extra_c_files, link_libs, release=release)

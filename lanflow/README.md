@@ -11,7 +11,7 @@
 - const 不可变绑定、类型别名、显式 as 转换、泛型函数推导、effects 边界检查、FileCap 能力值、async/await、stage/pipeline 容量、重复边、环路和显式 feedback 边检查、Mutex/Atomic 并发原语、defer 清理、数组 Int32 下标、Float64 运算、Text/Char 拼接、record 字段读写、enum 穷尽匹配、Option/Result 错误传播和 Rust 风格 `?` 运算符。
 - 基础所有权检查。send(q, value) 后 value 进入 moved 状态，后续使用会被拒绝。
 - 解释器运行时，支持算术、数组遍历、channel、send、recv、非阻塞 select 表达式、case/default select 语句和公平轮询、close、spawn。
-- 命令行入口、示例程序和 63 个单元测试。
+- 命令行入口、示例程序和 67 个单元测试。
 
 性能对比采用 `benchmarks/BENCHMARK_PLAN.md` 中的固定协议，包含 C、Python、Rust 三个主对标实现，并提供 Go 扩展组；协议统一输入、编译参数、重复次数、输出哈希和原始 JSON 记录格式。当前仓库已完成协议与可复现实验约定，实测数字需要在目标机器上执行后再写入报告。
 
@@ -38,7 +38,9 @@
 | stage、pipeline、effects、capability | 已实现静态子集，运行时能力仍在扩展 |
 | async、await | 已实现 Future 基础运行时 |
 | deterministic replay | 规格已写，运行时待实现 |
-| LLVM、C11、WebAssembly 后端 | 设计中 |
+| C11 后端 | 已实现标量函数和基础控制流 | `if`、`while`、`do-while`、赋值、`break/continue`、Int32/UInt* 标量可导出，复杂值 ABI 仍在扩展 |
+| LLVM、WebAssembly 后端 | 设计中 | 共享类型检查结果和运行时 ABI 的接口已保留 |
+| SSA 控制流 | 部分实现 | 嵌套 `if/else` 已生成 then/else/join 基本块和 phi，循环和所有权事实待加入 |
 
 ## 运行方式
 

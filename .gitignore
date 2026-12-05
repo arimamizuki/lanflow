@@ -1,0 +1,23 @@
+﻿# Python / Pytest / Caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.lanflow-cache/
+
+# Build & native temporary outputs
+*.exe
+*.o
+*.obj
+*.wasm
+*.out
+tmp_*
+*.log.tmp
+
+# Secrets & OS files
+.env
+.env.*
+*.key
+*.pem
+.DS_Store
+Thumbs.db

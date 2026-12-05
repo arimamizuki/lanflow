@@ -1,53 +1,86 @@
 from __future__ import annotations
 
-import queue
+from collections import deque
+import random
 import threading
+import importlib
 from pathlib import Path
 from dataclasses import dataclass
 
 from .ast import (
     ArrayLiteral, AssignStmt, BinaryExpr, Block, BoolLiteral, BreakStmt, CallExpr,
-    AsyncExpr, AwaitExpr, CastExpr, CharLiteral, DeferStmt, FieldAssignStmt, FieldExpr, FloatLiteral, IfExpr, IndexAssignStmt, IndexExpr, LambdaExpr, MapLiteral, MatchExpr, MatchStmt, RecordLiteral, SelectStmt,
+    AsyncExpr, AwaitExpr, CastExpr, CharLiteral, ComptimeExpr, DeferStmt, FieldAssignStmt, FieldExpr, FloatLiteral, IfExpr, IndexAssignStmt, IndexExpr, LambdaExpr, MapLiteral, MatchExpr, MatchStmt, RecordLiteral, SelectStmt,
     ContinueStmt, DoWhileStmt, ExprStmt, ForStmt, IfStmt, IntLiteral, LetStmt, NameExpr, RangeExpr,
     ReturnStmt, SpawnStmt, StringLiteral, TryCatchStmt, TryExpr, TupleLiteral, UnaryExpr, WhileStmt,
+    BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError
+from .fastvm import CompiledFunction, try_compile_function
 
 
 class Channel:
     def __init__(self, capacity: int):
         if capacity <= 0:
             raise LanFlowError("channel capacity must be positive")
-        self._queue: queue.Queue = queue.Queue(maxsize=capacity)
+        self._capacity = capacity
+        self._items: deque = deque()
         self._closed = False
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
 
     def send(self, value) -> None:
-        with self._lock:
+        with self._cond:
+            while len(self._items) >= self._capacity:
+                if self._closed:
+                    raise LanFlowError("send on closed channel")
+                self._cond.wait()
             if self._closed:
                 raise LanFlowError("send on closed channel")
-        self._queue.put(value)
+            self._items.append(value)
+            self._cond.notify_all()
 
     def recv(self):
-        while True:
-            with self._lock:
-                closed = self._closed
-            if closed and self._queue.empty():
-                return None
-            try:
-                return self._queue.get(timeout=0.05)
-            except queue.Empty:
-                continue
+        with self._cond:
+            while not self._items:
+                if self._closed:
+                    return None
+                self._cond.wait()
+            value = self._items.popleft()
+            self._cond.notify_all()
+            return value
 
     def try_recv(self):
-        try:
-            return True, self._queue.get_nowait()
-        except queue.Empty:
-            return False, None
+        with self._cond:
+            if not self._items:
+                return False, None
+            value = self._items.popleft()
+            self._cond.notify_all()
+            return True, value
 
     def close(self) -> None:
-        with self._lock:
+        with self._cond:
             self._closed = True
+            self._cond.notify_all()
+
+    def recv_cancel(self, token: "CancelToken"):
+        with self._cond:
+            if self._items:
+                value = self._items.popleft()
+                self._cond.notify_all()
+                return OptionValue(True, value)
+            if token.event.is_set() or self._closed:
+                return OptionValue(False)
+        token.register(self._cond)
+        try:
+            with self._cond:
+                while not self._items:
+                    if token.event.is_set() or self._closed:
+                        return OptionValue(False)
+                    self._cond.wait()
+                value = self._items.popleft()
+                self._cond.notify_all()
+                return OptionValue(True, value)
+        finally:
+            token.unregister(self._cond)
 
 
 class MutexValue:
@@ -60,6 +93,31 @@ class AtomicValue:
     def __init__(self, value):
         self.value = value
         self.lock = threading.Lock()
+
+
+class CancelToken:
+    def __init__(self):
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._waiters: list[threading.Condition] = []
+
+    def register(self, cond: threading.Condition) -> None:
+        with self._lock:
+            if not self.event.is_set():
+                self._waiters.append(cond)
+
+    def unregister(self, cond: threading.Condition) -> None:
+        with self._lock:
+            self._waiters = [c for c in self._waiters if c is not cond]
+
+    def trigger(self) -> None:
+        with self._lock:
+            self.event.set()
+            waiters = list(self._waiters)
+            self._waiters.clear()
+        for cond in waiters:
+            with cond:
+                cond.notify_all()
 
 
 @dataclass(frozen=True)
@@ -83,7 +141,7 @@ class FutureValue:
             finally:
                 self._done.set()
 
-        threading.Thread(target=run, daemon=True).start()
+        interpreter._start_thread(run)
 
     def await_value(self):
         self._done.wait()
@@ -99,6 +157,13 @@ class Cell:
 
 
 @dataclass
+class RefValue:
+    target: object
+    field: object = None
+    mutable: bool = False
+
+
+@dataclass
 class RecordValue:
     name: str
     fields: dict[str, object]
@@ -106,8 +171,13 @@ class RecordValue:
 
 @dataclass(frozen=True)
 class EnumValue:
-    name: str
+    enum_name: str
     variant: str
+    fields: tuple[object, ...] = ()
+
+    @property
+    def name(self) -> str:
+        return self.enum_name
 
 
 @dataclass(frozen=True)
@@ -166,20 +236,35 @@ class Environment:
 
 
 class Interpreter:
-    def __init__(self, program):
+    def __init__(self, program, seed: int | None = None):
         self.program = {fn.name: fn for fn in program.functions}
+        self.stages = {stage.name: stage for stage in getattr(program, "stages", [])}
+        self.pipelines = {pipeline.name: pipeline for pipeline in getattr(program, "pipelines", [])}
+        self._rng = random.Random(seed) if seed is not None else None
+        self.externs = {ext.name: ext for ext in getattr(program, "externs", [])}
         self.enums = {enum.name: enum for enum in program.enums}
         self.methods = {
             (impl.target_type.name, method.name): method
             for impl in program.impls for method in impl.methods
         }
         self.threads: list[threading.Thread] = []
+        self._thread_groups: list[list[threading.Thread]] = []
         self._select_cursors: dict[tuple[int, ...], int] = {}
+        self._compiled: dict[str, CompiledFunction | None] = {}
+        self._compiled_methods: dict[tuple[str, str], CompiledFunction | None] = {}
+        self.py_modules = {}
+        for decl in getattr(program, "py_imports", []):
+            try:
+                self.py_modules[decl.alias] = importlib.import_module(decl.module)
+            except Exception as error:
+                raise LanFlowError(f"cannot import Python module {decl.module}: {error}") from error
 
     def _poll_channels(self, channels: list[Channel]):
         if not channels:
             return False, None, None
         key = tuple(id(channel) for channel in channels)
+        if self._rng is not None and key not in self._select_cursors:
+            self._select_cursors[key] = self._rng.randrange(len(channels))
         start = self._select_cursors.get(key, 0) % len(channels)
         for offset in range(len(channels)):
             index = (start + offset) % len(channels)
@@ -197,7 +282,91 @@ class Interpreter:
             thread.join()
         return 0 if result is None else result
 
+    def _start_thread(self, target, args=()) -> threading.Thread:
+        thread = threading.Thread(target=target, args=args, daemon=True)
+        self.threads.append(thread)
+        if self._thread_groups:
+            self._thread_groups[-1].append(thread)
+        thread.start()
+        return thread
+
+    def _run_pipeline(self, name: str, arguments: list[object]):
+        pipeline = self.pipelines[name]
+        incoming: dict[str, list[tuple[str, str, bool]]] = {}
+        outgoing: dict[str, list[tuple[str, str, bool]]] = {}
+        order: list[str] = []
+        for edge in pipeline.edges:
+            source, target, _feedback = edge
+            outgoing.setdefault(source, []).append(edge)
+            incoming.setdefault(target, []).append(edge)
+            if source not in order:
+                order.append(source)
+            if target not in order:
+                order.append(target)
+        channels = [
+            Channel(max(1, self.stages[target].capacity))
+            for _source, target, _feedback in pipeline.edges
+        ]
+        external_index = 0
+        stage_args: dict[str, list[object]] = {}
+        for stage_name in order:
+            stage = self.stages[stage_name]
+            in_edges = incoming.get(stage_name, [])
+            out_edges = outgoing.get(stage_name, [])
+            args = [channels[pipeline.edges.index(edge)] for edge in in_edges]
+            args.extend(channels[pipeline.edges.index(edge)] for edge in out_edges)
+            required = len(args)
+            args.extend(arguments[external_index:external_index + len(stage.params) - required])
+            external_index += len(stage.params) - required
+            stage_args[stage_name] = args
+        errors: list[BaseException] = []
+        group: list[threading.Thread] = []
+
+        def run_stage(stage_name: str) -> None:
+            stage = self.stages[stage_name]
+            try:
+                env = Environment()
+                for parameter, argument in zip(stage.params, stage_args[stage_name]):
+                    env.define(parameter.name, argument)
+                self._block(stage.body, env)
+            except ReturnSignal:
+                pass
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                for edge in outgoing.get(stage_name, []):
+                    pipeline_edge_index = pipeline.edges.index(edge)
+                    channels[pipeline_edge_index].close()
+
+        self._thread_groups.append(group)
+        try:
+            for stage_name in order:
+                self._start_thread(run_stage, (stage_name,))
+            index = 0
+            while index < len(group):
+                group[index].join()
+                index += 1
+        finally:
+            self._thread_groups.pop()
+        if errors:
+            raise errors[0]
+        return None
+
     def _call(self, name: str, arguments: list[object]):
+        if name in self.pipelines:
+            return self._run_pipeline(name, arguments)
+        if name == "py_int":
+            return int(arguments[0])
+        if name == "py_float":
+            return float(arguments[0])
+        if name == "py_bool":
+            return bool(arguments[0])
+        if name == "py_text":
+            return str(arguments[0])
+        if name == "py_len":
+            return len(arguments[0])
+        if name == "py_from":
+            return arguments[0]
         if name == "print":
             print(arguments[0])
             return None
@@ -208,6 +377,10 @@ class Interpreter:
             return None
         if name == "recv":
             return arguments[0].recv()
+        if name == "recv_cancel":
+            if not isinstance(arguments[0], Channel) or not isinstance(arguments[1], CancelToken):
+                raise LanFlowError("recv_cancel expects (Channel<T>, CancelToken)")
+            return arguments[0].recv_cancel(arguments[1])
         if name == "select":
             channels = arguments[0] if isinstance(arguments[0], list) else [arguments[0]]
             if not channels or any(not isinstance(channel, Channel) for channel in channels):
@@ -256,6 +429,17 @@ class Interpreter:
                 raise LanFlowError("unlock expects Mutex<T>")
             arguments[0].lock.release()
             return None
+        if name == "mutex_get":
+            if not isinstance(arguments[0], MutexValue):
+                raise LanFlowError("mutex_get expects Mutex<T>")
+            with arguments[0].lock:
+                return arguments[0].value
+        if name == "mutex_set":
+            if not isinstance(arguments[0], MutexValue):
+                raise LanFlowError("mutex_set expects Mutex<T>")
+            with arguments[0].lock:
+                arguments[0].value = arguments[1]
+            return None
         if name == "atomic":
             return AtomicValue(arguments[0])
         if name == "atomic_load":
@@ -269,6 +453,24 @@ class Interpreter:
             with arguments[0].lock:
                 arguments[0].value = arguments[1]
             return None
+        if name == "atomic_add":
+            if not isinstance(arguments[0], AtomicValue):
+                raise LanFlowError("atomic_add expects Atomic<Int32>")
+            with arguments[0].lock:
+                old = arguments[0].value
+                arguments[0].value = old + int(arguments[1])
+                return old
+        if name == "cancel_token":
+            return CancelToken()
+        if name == "cancel":
+            if not isinstance(arguments[0], CancelToken):
+                raise LanFlowError("cancel expects CancelToken")
+            arguments[0].trigger()
+            return None
+        if name == "is_cancelled":
+            if not isinstance(arguments[0], CancelToken):
+                raise LanFlowError("is_cancelled expects CancelToken")
+            return arguments[0].event.is_set()
         if name == "file_cap":
             return CapabilityValue("FileCap")
         if name == "read_file":
@@ -278,6 +480,28 @@ class Interpreter:
                 return ResultValue(True, Path(str(arguments[1])).read_text(encoding="utf-8"))
             except OSError as error:
                 return ResultValue(False, str(error))
+        if name == "write_file":
+            if not isinstance(arguments[0], CapabilityValue) or arguments[0].name != "FileCap":
+                raise LanFlowError("write_file requires FileCap")
+            try:
+                Path(str(arguments[1])).write_text(str(arguments[2]), encoding="utf-8")
+                return ResultValue(True, None)
+            except OSError as error:
+                return ResultValue(False, str(error))
+        if name == "text_contains":
+            return str(arguments[1]) in str(arguments[0])
+        if name == "text_split":
+            s = str(arguments[0])
+            sep = str(arguments[1])
+            return list(s) if sep == "" else s.split(sep)
+        if name == "text_replace":
+            return str(arguments[0]).replace(str(arguments[1]), str(arguments[2]))
+        if name == "text_join":
+            return str(arguments[1]).join(str(x) for x in arguments[0])
+        if name == "int_to_text":
+            return str(int(arguments[0]))
+        if name == "program_args":
+            return list(getattr(self, "cli_args", []))
         if name == "map_get":
             if not isinstance(arguments[0], dict):
                 raise LanFlowError("map_get expects Map<K,V>")
@@ -288,7 +512,15 @@ class Interpreter:
             return arguments[1] in arguments[0]
         fn = self.program.get(name)
         if fn is None:
+            if name in self.externs:
+                raise LanFlowError(f"extern function '{name}' requires native C11 build (use emit-c or build)")
             raise LanFlowError(f"unknown function {name}")
+        compiled = self._compiled.get(name)
+        if name not in self._compiled:
+            compiled = try_compile_function(fn, self.enums)
+            self._compiled[name] = compiled
+        if compiled is not None:
+            return self._exec_compiled(compiled, arguments)
         env = Environment()
         for parameter, argument in zip(fn.params, arguments):
             env.define(parameter.name, argument)
@@ -298,6 +530,259 @@ class Interpreter:
             return signal.value
         except PropagateResult as signal:
             return signal.result
+        return None
+
+    def _exec_compiled(self, compiled: CompiledFunction, arguments: list[object]):
+        locals_ = [None] * compiled.num_slots
+        moved = [False] * compiled.num_slots
+        for slot, argument in zip(compiled.param_slots, arguments):
+            locals_[slot] = argument
+        stack: list[object] = []
+        code = compiled.code
+        code_len = len(code)
+        pc = 0
+        pop = stack.pop
+        append = stack.append
+        while pc < code_len:
+            instr = code[pc]
+            op = instr[0]
+            pc += 1
+            if op == "LOAD_CONST":
+                append(instr[1])
+            elif op == "LOAD_VAR":
+                slot = instr[1]
+                if moved[slot]:
+                    raise LanFlowError(f"use of moved binding {instr[2]}", instr[3])
+                append(locals_[slot])
+            elif op == "LOAD_RAW":
+                append(locals_[instr[1]])
+            elif op == "STORE_LET":
+                val = pop()
+                limit = instr[2]
+                if limit is not None and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val < limit):
+                    raise LanFlowError(f"value out of range for {instr[3]}", instr[4])
+                slot = instr[1]
+                locals_[slot] = val
+                moved[slot] = False
+            elif op == "STORE_ASSIGN":
+                slot = instr[1]
+                locals_[slot] = pop()
+                moved[slot] = False
+            elif op == "STORE_RAW":
+                locals_[instr[1]] = pop()
+            elif op == "BINARY":
+                right = pop()
+                left = pop()
+                bop = instr[1]
+                if bop == "+":
+                    append(left + right)
+                elif bop == "-":
+                    append(left - right)
+                elif bop == "*":
+                    append(left * right)
+                elif bop == "/":
+                    append(left // right if isinstance(left, int) and isinstance(right, int) else left / right)
+                elif bop == "%":
+                    append(left % right)
+                elif bop == "<":
+                    append(left < right)
+                elif bop == "<=":
+                    append(left <= right)
+                elif bop == ">":
+                    append(left > right)
+                elif bop == ">=":
+                    append(left >= right)
+                elif bop == "==":
+                    append(left == right)
+                elif bop == "!=":
+                    append(left != right)
+                elif bop == "&":
+                    append(left & right)
+                elif bop == "|":
+                    append(left | right)
+                elif bop == "^":
+                    append(left ^ right)
+                elif bop == "<<":
+                    append(left << right)
+                elif bop == ">>":
+                    append(left >> right)
+                else:
+                    append(bool(left and right) if bop == "&&" else bool(left or right))
+            elif op == "UNARY":
+                val = pop()
+                append(-val if instr[1] == "-" else not val)
+            elif op == "JUMP":
+                pc = instr[1]
+            elif op == "JUMP_IF_FALSE":
+                if not pop():
+                    pc = instr[1]
+            elif op == "JUMP_IF_TRUE":
+                if pop():
+                    pc = instr[1]
+            elif op == "JUMP_IF_FALSE_PEEK":
+                if not stack[-1]:
+                    stack[-1] = False
+                    pc = instr[1]
+            elif op == "JUMP_IF_TRUE_PEEK":
+                if stack[-1]:
+                    stack[-1] = True
+                    pc = instr[1]
+            elif op == "BOOL_COERCE":
+                stack[-1] = bool(stack[-1])
+            elif op == "LOAD_LT_JUMP_FALSE":
+                if not (locals_[instr[1]] < locals_[instr[2]]):
+                    pc = instr[3]
+            elif op == "INC_SLOT":
+                locals_[instr[1]] += 1
+            elif op == "FOR_ITER_NEXT":
+                arr = locals_[instr[1]]
+                idx = locals_[instr[2]]
+                if idx >= len(arr):
+                    pc = instr[4]
+                else:
+                    item_slot = instr[3]
+                    locals_[item_slot] = arr[idx]
+                    moved[item_slot] = False
+            elif op == "POP":
+                pop()
+            elif op == "RET":
+                return pop()
+            elif op == "RET_NONE":
+                return None
+            elif op == "CALL_NAME":
+                argc = instr[2]
+                args = [pop() for _ in range(argc)][::-1] if argc else []
+                append(self._call(instr[1], args))
+            elif op == "CALL_LOCAL":
+                slot, name, argc, span = instr[1], instr[2], instr[3], instr[4]
+                args = [pop() for _ in range(argc)][::-1] if argc else []
+                if moved[slot]:
+                    raise LanFlowError(f"use of moved binding {name}", span)
+                callee = locals_[slot]
+                if not isinstance(callee, FunctionValue):
+                    raise LanFlowError("call target is not callable", span)
+                append(self._call_function_value(callee, args))
+            elif op == "CALL_METHOD":
+                field_name, argc, span = instr[1], instr[2], instr[3]
+                args = [pop() for _ in range(argc)][::-1] if argc else []
+                receiver = pop()
+                type_name = receiver.name if isinstance(receiver, RecordValue) else None
+                method = self.methods.get((type_name, field_name))
+                if method is None:
+                    raise LanFlowError(f"no method {field_name} for {type_name}", span)
+                append(self._call_method(method, [receiver, *args]))
+            elif op == "CALL_VALUE":
+                argc, span = instr[1], instr[2]
+                args = [pop() for _ in range(argc)][::-1] if argc else []
+                callee = pop()
+                if not isinstance(callee, FunctionValue):
+                    raise LanFlowError("call target is not callable", span)
+                append(self._call_function_value(callee, args))
+            elif op == "MARK_MOVED":
+                moved[instr[1]] = True
+            elif op == "FIELD_GET":
+                rec = pop()
+                if isinstance(rec, RefValue):
+                    rec = self._ref_get(rec, instr[2])
+                if not isinstance(rec, RecordValue):
+                    raise LanFlowError("field access expects a record", instr[2])
+                if instr[1] not in rec.fields:
+                    raise LanFlowError(f"record {rec.name} has no field {instr[1]}", instr[2])
+                append(rec.fields[instr[1]])
+            elif op == "FIELD_SET":
+                slot, target_name, field_name, span = instr[1], instr[2], instr[3], instr[4]
+                val = pop()
+                if moved[slot]:
+                    raise LanFlowError(f"use of moved binding {target_name}", span)
+                rec = locals_[slot]
+                if isinstance(rec, RefValue):
+                    if not rec.mutable:
+                        raise LanFlowError("cannot assign through immutable reference", span)
+                    rec = self._ref_get(rec, span)
+                if not isinstance(rec, RecordValue):
+                    raise LanFlowError("field assignment target is not a record", span)
+                if field_name not in rec.fields:
+                    raise LanFlowError(f"record {rec.name} has no field {field_name}", span)
+                rec.fields[field_name] = val
+            elif op == "INDEX_GET":
+                idx = pop()
+                coll = pop()
+                span = instr[1]
+                if isinstance(coll, dict):
+                    try:
+                        append(coll[idx])
+                    except KeyError as exc:
+                        raise LanFlowError(f"map key not found: {idx}", span) from exc
+                else:
+                    if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+                        raise LanFlowError(f"index must be a non-negative Int32: {idx}", span)
+                    try:
+                        append(coll[idx])
+                    except (IndexError, TypeError) as exc:
+                        raise LanFlowError(f"index out of bounds: {idx}", span) from exc
+            elif op == "INDEX_SET":
+                slot, target_name, span = instr[1], instr[2], instr[3]
+                val = pop()
+                idx = pop()
+                if moved[slot]:
+                    raise LanFlowError(f"use of moved binding {target_name}", span)
+                coll = locals_[slot]
+                if isinstance(coll, dict):
+                    coll[idx] = val
+                else:
+                    if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= len(coll):
+                        raise LanFlowError(f"index out of bounds: {idx}", span)
+                    coll[idx] = val
+            elif op == "BUILD_LIST":
+                n = instr[1]
+                append([pop() for _ in range(n)][::-1] if n else [])
+            elif op == "BUILD_TUPLE":
+                n = instr[1]
+                append(tuple([pop() for _ in range(n)][::-1]) if n else ())
+            elif op == "BUILD_MAP":
+                n = instr[1]
+                pairs = []
+                for _ in range(n):
+                    v = pop()
+                    k = pop()
+                    pairs.append((k, v))
+                append(dict(reversed(pairs)))
+            elif op == "BUILD_RANGE":
+                end = pop()
+                start = pop()
+                append(range(start, end))
+            elif op == "BUILD_RECORD":
+                names = instr[2]
+                vals = [pop() for _ in range(len(names))][::-1]
+                append(RecordValue(instr[1], dict(zip(names, vals))))
+            elif op == "ENUM_CONST":
+                append(EnumValue(instr[1], instr[2]))
+            elif op == "MATCH_CHECK":
+                val = pop()
+                if not isinstance(val, EnumValue):
+                    raise LanFlowError("match subject is not an enum value", instr[3])
+                append(val.name == instr[1] and val.variant == instr[2])
+            elif op == "CAST":
+                val = pop()
+                tname = instr[1]
+                append(float(val) if tname == "Float64" else (int(val) if tname == "Int32" else val))
+            elif op == "TRY_UNWRAP":
+                val = pop()
+                if not isinstance(val, ResultValue):
+                    raise LanFlowError("? expects Result<T, E>", instr[1])
+                if not val.success:
+                    return val
+                append(val.value)
+            elif op == "SPAWN_COMPILED":
+                sub_fn, cap_slots, span = instr[1], instr[2], instr[3]
+                cap_vals = []
+                for slot in cap_slots:
+                    if moved[slot]:
+                        raise LanFlowError("use of moved binding in spawn", span)
+                    cap_vals.append(locals_[slot])
+                self._start_thread(self._exec_compiled, (sub_fn, cap_vals))
+            elif op == "RAISE":
+                raise LanFlowError(instr[1], instr[2])
         return None
 
     def _block(self, block: Block, env: Environment) -> None:
@@ -323,34 +808,54 @@ class Interpreter:
             env.define(statement.name, value)
         elif isinstance(statement, AssignStmt):
             cell = env.find(statement.name)
-            if cell.moved:
-                raise LanFlowError(f"use of moved binding {statement.name}", statement.span)
             cell.value = self._expr(statement.value, env)
+            cell.moved = False
+        elif isinstance(statement, DerefAssignStmt):
+            reference = self._expr(statement.target, env)
+            if not isinstance(reference, RefValue) or not reference.mutable:
+                raise LanFlowError("cannot assign through immutable reference", statement.span)
+            self._ref_set(reference, self._expr(statement.value, env), statement.span)
         elif isinstance(statement, FieldAssignStmt):
-            if not isinstance(statement.target.target, NameExpr):
-                raise LanFlowError("field assignment target must be a record binding", statement.span)
-            cell = env.find(statement.target.target.name)
-            if cell.moved:
-                raise LanFlowError(f"use of moved binding {statement.target.target.name}", statement.span)
-            record = cell.value
+            target_expr = statement.target.target
+            target = self._expr(target_expr.operand, env) if isinstance(target_expr, DerefExpr) else self._expr(target_expr, env)
+            if isinstance(target, RefValue):
+                if not target.mutable:
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                record = self._ref_get(target, statement.span)
+            else:
+                if not isinstance(statement.target.target, NameExpr):
+                    raise LanFlowError("field assignment target must be a record binding", statement.span)
+                cell = env.find(statement.target.target.name)
+                if cell.moved:
+                    raise LanFlowError(f"use of moved binding {statement.target.target.name}", statement.span)
+                record = cell.value
             if not isinstance(record, RecordValue):
                 raise LanFlowError("field assignment target is not a record", statement.span)
             if statement.target.field_name not in record.fields:
                 raise LanFlowError(f"record {record.name} has no field {statement.target.field_name}", statement.span)
             record.fields[statement.target.field_name] = self._expr(statement.value, env)
         elif isinstance(statement, IndexAssignStmt):
-            if not isinstance(statement.target.collection, NameExpr):
-                raise LanFlowError("index assignment target must be an array or map binding", statement.span)
-            cell = env.find(statement.target.collection.name)
+            collection = self._expr(statement.target.collection, env)
+            cell = env.find(statement.target.collection.name) if isinstance(statement.target.collection, NameExpr) else None
             index = self._expr(statement.target.index, env)
-            if cell.moved:
+            if cell is not None and cell.moved:
                 raise LanFlowError(f"use of moved binding {statement.target.collection.name}", statement.span)
-            if isinstance(cell.value, dict):
-                cell.value[index] = self._expr(statement.value, env)
+            if isinstance(collection, RefValue):
+                if not collection.mutable:
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                container = self._ref_get(collection, statement.span)
+            elif cell is not None:
+                container = cell.value
+            elif isinstance(collection, (dict, list)):
+                container = collection
             else:
-                if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index >= len(cell.value):
+                raise LanFlowError("index assignment target must be an array or map binding", statement.span)
+            if isinstance(container, dict):
+                container[index] = self._expr(statement.value, env)
+            else:
+                if not isinstance(index, int) or isinstance(index, bool) or index < 0 or index >= len(container):
                     raise LanFlowError(f"index out of bounds: {index}", statement.span)
-                cell.value[index] = self._expr(statement.value, env)
+                container[index] = self._expr(statement.value, env)
         elif isinstance(statement, ExprStmt):
             self._expr(statement.expression, env)
         elif isinstance(statement, ReturnStmt):
@@ -383,8 +888,15 @@ class Interpreter:
             if not isinstance(value, EnumValue):
                 raise LanFlowError("match subject is not an enum value", statement.span)
             for enum_name, variant, body in statement.arms:
-                if value.name == enum_name and value.variant == variant:
-                    self._block(body, Environment(env))
+                if (enum_name == "_" or variant == "_" or
+                        (value.name == enum_name and value.variant == variant)):
+                    arm_env = Environment(env)
+                    index = statement.arms.index((enum_name, variant, body))
+                    bindings = statement.arm_bindings[index] if index < len(statement.arm_bindings) else []
+                    for binding, field in zip(bindings, value.fields):
+                        if binding != "_":
+                            arm_env.define(binding, field)
+                    self._block(body, arm_env)
                     break
         elif isinstance(statement, SelectStmt):
             cases = []
@@ -428,13 +940,46 @@ class Interpreter:
                     continue
         elif isinstance(statement, SpawnStmt):
             child = Environment(env)
-            thread = threading.Thread(target=self._block, args=(statement.body, child), daemon=True)
-            self.threads.append(thread)
-            thread.start()
+            self._start_thread(self._block, (statement.body, child))
         elif isinstance(statement, BreakStmt):
             raise BreakSignal()
         elif isinstance(statement, ContinueStmt):
             raise ContinueSignal()
+
+    @staticmethod
+    def _ref_get(reference: RefValue, span):
+        target = reference.target
+        if isinstance(target, Cell):
+            target = target.value
+        if reference.field is None:
+            return target
+        if isinstance(target, RecordValue):
+            if reference.field not in target.fields:
+                raise LanFlowError(f"record {target.name} has no field {reference.field}", span)
+            return target.fields[reference.field]
+        try:
+            return target[reference.field]
+        except (IndexError, KeyError, TypeError) as exc:
+            raise LanFlowError("invalid reference target", span) from exc
+
+    @staticmethod
+    def _ref_set(reference: RefValue, value, span):
+        target = reference.target
+        if isinstance(target, Cell):
+            if reference.field is None:
+                target.value = value
+                target.moved = False
+                return
+            target = target.value
+        if isinstance(target, RecordValue):
+            if reference.field not in target.fields:
+                raise LanFlowError(f"record {target.name} has no field {reference.field}", span)
+            target.fields[reference.field] = value
+            return
+        try:
+            target[reference.field] = value
+        except (IndexError, KeyError, TypeError) as exc:
+            raise LanFlowError("invalid reference target", span) from exc
 
     def _expr(self, expression, env: Environment):
         if isinstance(expression, IntLiteral):
@@ -445,6 +990,8 @@ class Interpreter:
             return expression.value
         if isinstance(expression, CharLiteral):
             return expression.value
+        if isinstance(expression, ComptimeExpr):
+            return self._expr(expression.operand, env)
         if isinstance(expression, CastExpr):
             value = self._expr(expression.operand, env)
             if expression.target_type.name == "Float64":
@@ -474,16 +1021,52 @@ class Interpreter:
             if not isinstance(value, EnumValue):
                 raise LanFlowError("match expression subject is not an enum value", expression.span)
             for enum_name, variant, branch in expression.arms:
-                if value.name == enum_name and value.variant == variant:
-                    return self._expr(branch, Environment(env))
+                if (enum_name == "_" or variant == "_" or
+                        (value.name == enum_name and value.variant == variant)):
+                    arm_env = Environment(env)
+                    index = expression.arms.index((enum_name, variant, branch))
+                    bindings = expression.arm_bindings[index] if index < len(expression.arm_bindings) else []
+                    for binding, field in zip(bindings, value.fields):
+                        if binding != "_":
+                            arm_env.define(binding, field)
+                    return self._expr(branch, arm_env)
             raise LanFlowError("no match expression arm selected", expression.span)
         if isinstance(expression, BoolLiteral):
             return expression.value
         if isinstance(expression, NameExpr):
+            if expression.name in self.py_modules:
+                return self.py_modules[expression.name]
             cell = env.find(expression.name)
             if cell.moved:
                 raise LanFlowError(f"use of moved binding {expression.name}", expression.span)
             return cell.value
+        if isinstance(expression, BorrowExpr):
+            operand = expression.operand
+            if isinstance(operand, NameExpr):
+                return RefValue(env.find(operand.name), None, expression.mutable)
+            if isinstance(operand, FieldExpr):
+                record = self._expr(operand.target, env)
+                if isinstance(record, RefValue):
+                    record = self._ref_get(record, expression.span)
+                return RefValue(record, operand.field_name, expression.mutable)
+            if isinstance(operand, IndexExpr):
+                collection = self._expr(operand.collection, env)
+                if isinstance(collection, RefValue):
+                    collection = self._ref_get(collection, expression.span)
+                return RefValue(collection, self._expr(operand.index, env), expression.mutable)
+            if isinstance(operand, DerefExpr):
+                ref = self._expr(operand.operand, env)
+                if not isinstance(ref, RefValue):
+                    raise LanFlowError("cannot dereference a non-reference value", expression.span)
+                return RefValue(ref.target, ref.field, expression.mutable)
+            if not expression.mutable:
+                return RefValue(Cell(self._expr(operand, env)), None, False)
+            raise LanFlowError("cannot borrow a temporary value mutably", expression.span)
+        if isinstance(expression, DerefExpr):
+            reference = self._expr(expression.operand, env)
+            if not isinstance(reference, RefValue):
+                raise LanFlowError("cannot dereference a non-reference value", expression.span)
+            return self._ref_get(reference, expression.span)
         if isinstance(expression, ArrayLiteral):
             return [self._expr(element, env) for element in expression.elements]
         if isinstance(expression, TupleLiteral):
@@ -497,6 +1080,8 @@ class Interpreter:
             return range(self._expr(expression.start, env), self._expr(expression.end, env))
         if isinstance(expression, IndexExpr):
             collection = self._expr(expression.collection, env)
+            if isinstance(collection, RefValue):
+                collection = self._ref_get(collection, expression.span)
             index = self._expr(expression.index, env)
             if isinstance(collection, dict):
                 try:
@@ -517,6 +1102,10 @@ class Interpreter:
             if isinstance(expression.target, NameExpr) and expression.target.name in self.enums:
                 return EnumValue(expression.target.name, expression.field_name)
             record = self._expr(expression.target, env)
+            if isinstance(record, RefValue):
+                record = self._ref_get(record, expression.span)
+            if not isinstance(record, (RecordValue, EnumValue)) and expression.field_name and hasattr(record, expression.field_name):
+                return getattr(record, expression.field_name)
             if not isinstance(record, RecordValue):
                 raise LanFlowError("field access expects a record", expression.span)
             if expression.field_name not in record.fields:
@@ -539,7 +1128,17 @@ class Interpreter:
                     env.find(argument.name).moved = True
                 args.append(value)
             if isinstance(expression.callee, FieldExpr):
+                if (isinstance(expression.callee.target, NameExpr)
+                        and expression.callee.target.name in self.enums):
+                    return EnumValue(expression.callee.target.name, expression.callee.field_name, tuple(args))
                 receiver = self._expr(expression.callee.target, env)
+                if not isinstance(receiver, (RecordValue, EnumValue)) and hasattr(receiver, expression.callee.field_name):
+                    try:
+                        return getattr(receiver, expression.callee.field_name)(*args)
+                    except LanFlowError:
+                        raise
+                    except Exception as error:
+                        raise LanFlowError(f"python call {expression.callee.field_name} failed: {error}", expression.span) from error
                 type_name = receiver.name if isinstance(receiver, RecordValue) else None
                 method = self.methods.get((type_name, expression.callee.field_name))
                 if method is None:
@@ -547,16 +1146,20 @@ class Interpreter:
                 return self._call_method(method, [receiver, *args])
             if isinstance(expression.callee, NameExpr):
                 if (expression.callee.name in self.program
-                        or expression.callee.name in {"print", "channel", "send", "recv", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "atomic", "atomic_load", "atomic_store", "file_cap", "read_file", "map_get", "map_contains"}):
+                        or expression.callee.name in {"print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
                     return self._call(expression.callee.name, args)
                 callee = self._expr(expression.callee, env)
                 if isinstance(callee, FunctionValue):
                     return self._call_function_value(callee, args)
+                if callable(callee):
+                    return callee(*args)
                 raise LanFlowError("call target is not callable", expression.span)
             callee = self._expr(expression.callee, env)
-            if not isinstance(callee, FunctionValue):
-                raise LanFlowError("call target is not callable", expression.span)
-            return self._call_function_value(callee, args)
+            if isinstance(callee, FunctionValue):
+                return self._call_function_value(callee, args)
+            if callable(callee):
+                return callee(*args)
+            raise LanFlowError("call target is not callable", expression.span)
         raise LanFlowError("unsupported expression", expression.span)
 
     def _call_function_value(self, function: FunctionValue, arguments: list[object]):
@@ -576,6 +1179,13 @@ class Interpreter:
     def _call_method(self, method, arguments: list[object]):
         if len(method.params) != len(arguments):
             raise LanFlowError(f"method {method.name} expects {len(method.params) - 1} arguments")
+        key = (arguments[0].name if isinstance(arguments[0], RecordValue) else "", method.name)
+        compiled = self._compiled_methods.get(key)
+        if key not in self._compiled_methods:
+            compiled = try_compile_function(method, self.enums)
+            self._compiled_methods[key] = compiled
+        if compiled is not None:
+            return self._exec_compiled(compiled, arguments)
         env = Environment()
         for parameter, argument in zip(method.params, arguments):
             env.define(parameter.name, argument)
@@ -594,23 +1204,38 @@ class Interpreter:
         if operator == "||" and left_value:
             return True
         right_value = self._expr(right, env)
-        return {
-            "+": lambda: left_value + right_value,
-            "-": lambda: left_value - right_value,
-            "*": lambda: left_value * right_value,
-            "/": lambda: left_value // right_value if isinstance(left_value, int) and isinstance(right_value, int) else left_value / right_value,
-            "%": lambda: left_value % right_value,
-            "<": lambda: left_value < right_value,
-            "<=": lambda: left_value <= right_value,
-            ">": lambda: left_value > right_value,
-            ">=": lambda: left_value >= right_value,
-            "==": lambda: left_value == right_value,
-            "!=": lambda: left_value != right_value,
-            "&&": lambda: bool(left_value and right_value),
-            "||": lambda: bool(left_value or right_value),
-            "&": lambda: left_value & right_value,
-            "|": lambda: left_value | right_value,
-            "^": lambda: left_value ^ right_value,
-            "<<": lambda: left_value << right_value,
-            ">>": lambda: left_value >> right_value,
-        }[operator]()
+        if operator == "+":
+            return left_value + right_value
+        if operator == "-":
+            return left_value - right_value
+        if operator == "*":
+            return left_value * right_value
+        if operator == "/":
+            return left_value // right_value if isinstance(left_value, int) and isinstance(right_value, int) else left_value / right_value
+        if operator == "%":
+            return left_value % right_value
+        if operator == "<":
+            return left_value < right_value
+        if operator == "<=":
+            return left_value <= right_value
+        if operator == ">":
+            return left_value > right_value
+        if operator == ">=":
+            return left_value >= right_value
+        if operator == "==":
+            return left_value == right_value
+        if operator == "!=":
+            return left_value != right_value
+        if operator == "&&":
+            return bool(left_value and right_value)
+        if operator == "||":
+            return bool(left_value or right_value)
+        if operator == "&":
+            return left_value & right_value
+        if operator == "|":
+            return left_value | right_value
+        if operator == "^":
+            return left_value ^ right_value
+        if operator == "<<":
+            return left_value << right_value
+        return left_value >> right_value

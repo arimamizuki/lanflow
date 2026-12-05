@@ -1,9 +1,11 @@
 from .ast import (
     ArrayLiteral, AssignStmt, BinaryExpr, Block, BoolLiteral, BreakStmt, CallExpr,
     CharLiteral, FieldAssignStmt, FieldExpr, FloatLiteral, IndexExpr, SelectCase, SelectStmt,
+    BorrowExpr, DerefExpr, DerefAssignStmt,
     ContinueStmt, DoWhileStmt, EnumDecl, EnumVariant, Expr, ExprStmt, ForStmt, FunctionDecl,
     AsyncExpr, AwaitExpr, CastExpr, DeferStmt, IfExpr, IfStmt, ImplDecl, ImportDecl, IndexAssignStmt, IndexExpr, IntLiteral, InterfaceDecl, InterfaceMethod, LambdaExpr, LetStmt, MatchExpr, MatchStmt, NameExpr, Parameter, PipelineDecl, Program, RecordDecl, RecordField, RecordLiteral, StageDecl,
     MapLiteral, RangeExpr, ReturnStmt, SpawnStmt, StringLiteral, TryCatchStmt, TryExpr, TupleLiteral, TypeAliasDecl, TypeName, UnaryExpr, WhileStmt,
+    ComptimeExpr, ExternDecl, PyImportDecl,
 )
 from .errors import LanFlowError
 from .token import Span, Token, TokenKind
@@ -19,8 +21,6 @@ class Parser:
 
     _precedence = {
         TokenKind.OR: 1,
-        TokenKind.BITOR: 2,
-        TokenKind.XOR: 3,
         TokenKind.AND: 2,
         TokenKind.EQ: 3,
         TokenKind.NE: 3,
@@ -28,14 +28,17 @@ class Parser:
         TokenKind.LE: 4,
         TokenKind.GT: 4,
         TokenKind.GE: 4,
-        TokenKind.SHL: 5,
-        TokenKind.SHR: 5,
         TokenKind.RANGE: 4,
-        TokenKind.PLUS: 5,
-        TokenKind.MINUS: 5,
-        TokenKind.STAR: 6,
-        TokenKind.SLASH: 6,
-        TokenKind.PERCENT: 6,
+        TokenKind.BITOR: 5,
+        TokenKind.XOR: 6,
+        TokenKind.AMP: 7,
+        TokenKind.SHL: 8,
+        TokenKind.SHR: 8,
+        TokenKind.PLUS: 9,
+        TokenKind.MINUS: 9,
+        TokenKind.STAR: 10,
+        TokenKind.SLASH: 10,
+        TokenKind.PERCENT: 10,
     }
 
     def __init__(self, tokens: list[Token]):
@@ -51,8 +54,10 @@ class Parser:
         impls: list[ImplDecl] = []
         stages: list[StageDecl] = []
         pipelines: list[PipelineDecl] = []
+        externs: list[ExternDecl] = []
         module_name: str | None = None
         imports: list[ImportDecl] = []
+        py_imports: list[PyImportDecl] = []
         self._terminators()
         while not self._at(TokenKind.EOF):
             if self._at(TokenKind.MODULE):
@@ -60,6 +65,8 @@ class Parser:
                 module_name = self._qualified_name()
             elif self._at(TokenKind.IMPORT):
                 imports.append(self._import())
+            elif self._at(TokenKind.PY_IMPORT):
+                py_imports.append(self._py_import())
             elif self._at(TokenKind.TYPE):
                 type_aliases.append(self._type_alias())
             elif self._at(TokenKind.INTERFACE):
@@ -74,10 +81,37 @@ class Parser:
                 records.append(self._record())
             elif self._at(TokenKind.ENUM):
                 enums.append(self._enum())
+            elif self._at(TokenKind.EXTERN):
+                externs.append(self._extern())
             else:
                 functions.append(self._function())
             self._terminators()
-        return Program(Span(1, 1), functions, records, enums, module_name, imports, type_aliases, interfaces, impls, stages, pipelines)
+        return Program(Span(1, 1), functions, records, enums, module_name, imports, type_aliases, interfaces, impls, stages, pipelines, externs, py_imports)
+
+    def _py_import(self) -> PyImportDecl:
+        keyword = self._expect(TokenKind.PY_IMPORT, "expected py_import")
+        if self._at(TokenKind.STRING):
+            module = self._advance().lexeme
+        else:
+            module = self._qualified_name()
+        alias = module.split(".")[-1]
+        if self._match(TokenKind.AS):
+            alias = self._expect(TokenKind.IDENT, "expected alias after as").lexeme
+        if not alias.isidentifier():
+            raise LanFlowError(f"invalid Python import alias {alias!r}", keyword.span)
+        return PyImportDecl(keyword.span, module, alias)
+
+    def _extern(self) -> ExternDecl:
+        keyword = self._expect(TokenKind.EXTERN, "expected extern")
+        abi_token = self._expect(TokenKind.STRING, 'expected ABI string after extern, e.g. extern "C"')
+        if abi_token.lexeme != "C":
+            raise LanFlowError(f'unsupported extern ABI "{abi_token.lexeme}", only "C" is supported', abi_token.span)
+        self._expect(TokenKind.FN, "expected fn after extern \"C\"")
+        name = self._expect(TokenKind.IDENT, "expected extern function name")
+        params = self._parameters()
+        self._expect(TokenKind.ARROW, "expected -> return type")
+        return_type = self._type_name()
+        return ExternDecl(keyword.span, name.lexeme, params, return_type, abi_token.lexeme)
 
     def _type_alias(self) -> TypeAliasDecl:
         keyword = self._expect(TokenKind.TYPE, "expected type")
@@ -192,6 +226,12 @@ class Parser:
     def _record(self) -> RecordDecl:
         keyword = self._expect(TokenKind.RECORD, "expected record")
         name = self._expect(TokenKind.IDENT, "expected record name")
+        type_params: list[str] = []
+        if self._match_lexeme("<"):
+            while True:
+                type_params.append(self._expect(TokenKind.IDENT, "expected generic parameter").lexeme)
+                if not self._match(TokenKind.COMMA): break
+            self._expect_lexeme(">", "expected > after generic parameters")
         self._expect(TokenKind.LBRACE, "expected { after record name")
         fields: list[RecordField] = []
         self._terminators()
@@ -204,23 +244,35 @@ class Parser:
         self._expect(TokenKind.RBRACE, "expected } after record fields")
         if not fields:
             raise LanFlowError("record must define at least one field", name.span)
-        return RecordDecl(keyword.span, name.lexeme, fields)
+        return RecordDecl(keyword.span, name.lexeme, fields, type_params)
 
     def _enum(self) -> EnumDecl:
         keyword = self._expect(TokenKind.ENUM, "expected enum")
         name = self._expect(TokenKind.IDENT, "expected enum name")
+        type_params: list[str] = []
+        if self._match_lexeme("<"):
+            while True:
+                type_params.append(self._expect(TokenKind.IDENT, "expected generic parameter").lexeme)
+                if not self._match(TokenKind.COMMA): break
+            self._expect_lexeme(">", "expected > after generic parameters")
         self._expect(TokenKind.LBRACE, "expected { after enum name")
         variants: list[EnumVariant] = []
         self._terminators()
         while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
             variant = self._expect(TokenKind.IDENT, "expected enum variant")
-            variants.append(EnumVariant(variant.span, variant.lexeme))
+            payload = []
+            if self._match(TokenKind.LPAREN):
+                if not self._at(TokenKind.RPAREN):
+                    payload.append(self._type_name())
+                    while self._match(TokenKind.COMMA): payload.append(self._type_name())
+                self._expect(TokenKind.RPAREN, "expected ) after enum payload")
+            variants.append(EnumVariant(variant.span, variant.lexeme, payload))
             self._match(TokenKind.COMMA)
             self._terminators()
         self._expect(TokenKind.RBRACE, "expected } after enum variants")
         if not variants:
             raise LanFlowError("enum must define at least one variant", name.span)
-        return EnumDecl(keyword.span, name.lexeme, variants)
+        return EnumDecl(keyword.span, name.lexeme, variants, type_params)
 
     def _function(self) -> FunctionDecl:
         keyword = self._expect(TokenKind.FN, "expected fn")
@@ -251,12 +303,19 @@ class Parser:
                 self._expect(TokenKind.COLON, "expected : in where clause")
                 interface = self._expect(TokenKind.IDENT, "expected interface name in where clause")
                 constraints.append((parameter.lexeme, interface.lexeme))
+                while self._match(TokenKind.PLUS):
+                    interface = self._expect(TokenKind.IDENT, "expected interface name after +")
+                    constraints.append((parameter.lexeme, interface.lexeme))
                 if not self._match(TokenKind.COMMA):
                     break
         body = self._block()
         return FunctionDecl(keyword.span, name.lexeme, params, return_type, body, type_params, effects, constraints)
 
     def _type_name(self) -> TypeName:
+        if self._match(TokenKind.AMP):
+            amp = self.previous
+            name = "MutRef" if self._match(TokenKind.MUT) else "Ref"
+            return TypeName(amp.span, name, [self._type_name()])
         token = self._expect(TokenKind.IDENT, "expected type name")
         args: list[TypeName] = []
         if self._match_lexeme("<"):
@@ -340,16 +399,27 @@ class Parser:
             subject = self._expression()
             self._expect(TokenKind.LBRACE, "expected { after match subject")
             arms: list[tuple[str, str, Block]] = []
+            bindings: list[list[str]] = []
             self._terminators()
             while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
                 enum_name = self._expect(TokenKind.IDENT, "expected enum name in match arm")
-                self._expect(TokenKind.DOT, "expected . in match pattern")
-                variant = self._expect(TokenKind.IDENT, "expected enum variant in match arm")
+                if enum_name.lexeme == "_":
+                    variant = enum_name
+                else:
+                    self._expect(TokenKind.DOT, "expected . in match pattern")
+                    variant = self._expect(TokenKind.IDENT, "expected enum variant in match arm")
+                names = []
+                if self._match(TokenKind.LPAREN):
+                    if not self._at(TokenKind.RPAREN):
+                        names.append(self._expect(TokenKind.IDENT, "expected binding").lexeme)
+                        while self._match(TokenKind.COMMA): names.append(self._expect(TokenKind.IDENT, "expected binding").lexeme)
+                    self._expect(TokenKind.RPAREN, "expected ) in match pattern")
                 self._expect(TokenKind.FAT_ARROW, "expected => in match arm")
                 arms.append((enum_name.lexeme, variant.lexeme, self._block()))
+                bindings.append(names)
                 self._terminators()
             self._expect(TokenKind.RBRACE, "expected } after match arms")
-            return MatchStmt(token.span, subject, arms)
+            return MatchStmt(token.span, subject, arms, bindings)
         if self._match(TokenKind.SELECT):
             token = self.previous
             self._expect(TokenKind.LBRACE, "expected { after select")
@@ -423,6 +493,10 @@ class Parser:
                 value = BinaryExpr(name.span, NameExpr(name.span, name.lexeme), compound[operator], value)
             return AssignStmt(name.span, name.lexeme, value)
         expression = self._expression()
+        if isinstance(expression, DerefExpr) and self._match(TokenKind.ASSIGN):
+            return DerefAssignStmt(expression.span, expression.operand, self._expression())
+        if isinstance(expression, FieldExpr) and self._match(TokenKind.ASSIGN):
+            return FieldAssignStmt(expression.span, expression, self._expression())
         if isinstance(expression, IndexExpr) and self._match(TokenKind.ASSIGN):
             return IndexAssignStmt(expression.span, expression, self._expression())
         return ExprStmt(expression.span, expression)
@@ -459,7 +533,14 @@ class Parser:
         if token.kind == TokenKind.ASYNC:
             return self._postfix(AsyncExpr(token.span, self._block()))
         if token.kind == TokenKind.AWAIT:
-            return self._postfix(AwaitExpr(token.span, self._expression(7)))
+            return self._postfix(AwaitExpr(token.span, self._expression(11)))
+        if token.kind == TokenKind.COMPTIME:
+            return ComptimeExpr(token.span, self._expression(11))
+        if token.kind == TokenKind.AMP:
+            mutable = self._match(TokenKind.MUT)
+            return self._postfix(BorrowExpr(token.span, self._expression(11), mutable))
+        if token.kind == TokenKind.STAR:
+            return self._postfix(DerefExpr(token.span, self._expression(11)))
         if token.kind == TokenKind.IF:
             condition = self._expression()
             then_expr = self._expression_block()
@@ -471,20 +552,31 @@ class Parser:
             subject = self._expression()
             self._expect(TokenKind.LBRACE, "expected { after match expression subject")
             arms: list[tuple[str, str, Expr]] = []
+            bindings: list[list[str]] = []
             self._terminators()
             while not self._at(TokenKind.RBRACE) and not self._at(TokenKind.EOF):
                 enum_name = self._expect(TokenKind.IDENT, "expected enum name in match expression")
-                self._expect(TokenKind.DOT, "expected . in match expression")
-                variant = self._expect(TokenKind.IDENT, "expected enum variant in match expression")
+                if enum_name.lexeme == "_":
+                    variant = enum_name
+                else:
+                    self._expect(TokenKind.DOT, "expected . in match expression")
+                    variant = self._expect(TokenKind.IDENT, "expected enum variant in match expression")
+                names = []
+                if self._match(TokenKind.LPAREN):
+                    if not self._at(TokenKind.RPAREN):
+                        names.append(self._expect(TokenKind.IDENT, "expected binding").lexeme)
+                        while self._match(TokenKind.COMMA): names.append(self._expect(TokenKind.IDENT, "expected binding").lexeme)
+                    self._expect(TokenKind.RPAREN, "expected ) in match pattern")
                 self._expect(TokenKind.FAT_ARROW, "expected => in match expression")
                 arms.append((enum_name.lexeme, variant.lexeme, self._expression()))
+                bindings.append(names)
                 self._terminators()
             self._expect(TokenKind.RBRACE, "expected } after match expression")
-            return self._postfix(MatchExpr(token.span, subject, arms))
+            return self._postfix(MatchExpr(token.span, subject, arms, bindings))
         if token.kind == TokenKind.IDENT or token.kind in self._builtin_name_tokens:
             return self._postfix(NameExpr(token.span, token.lexeme))
         if token.kind in (TokenKind.MINUS, TokenKind.BANG):
-            return self._postfix(UnaryExpr(token.span, token.lexeme, self._expression(7)))
+            return self._postfix(UnaryExpr(token.span, token.lexeme, self._expression(11)))
         if token.kind == TokenKind.LPAREN:
             if self._match(TokenKind.RPAREN):
                 return self._postfix(TupleLiteral(token.span, []))
@@ -516,13 +608,13 @@ class Parser:
         if not self._at(TokenKind.RPAREN):
             while True:
                 param = self._expect(TokenKind.IDENT, "expected lambda parameter name")
-                self._expect(TokenKind.COLON, "expected : after lambda parameter")
-                params.append(Parameter(param.span, param.lexeme, self._type_name()))
+                type_name = self._type_name() if self._match(TokenKind.COLON) else None
+                params.append(Parameter(param.span, param.lexeme, type_name))
                 if not self._match(TokenKind.COMMA):
                     break
         self._expect(TokenKind.RPAREN, "expected ) after lambda parameters")
-        self._expect(TokenKind.ARROW, "expected -> return type for lambda")
-        return LambdaExpr(keyword.span, params, self._type_name(), self._block())
+        return_type = self._type_name() if self._match(TokenKind.ARROW) else None
+        return LambdaExpr(keyword.span, params, return_type, self._block())
 
     def _postfix(self, expression: Expr) -> Expr:
         while True:

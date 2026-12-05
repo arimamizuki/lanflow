@@ -6,9 +6,41 @@ from .ast import (
     ContinueStmt, DoWhileStmt, Expr, ExprStmt, ForStmt, FunctionDecl, IfStmt, IntLiteral,
     LetStmt, MapLiteral, MatchStmt, NameExpr, PipelineDecl, Program, RangeExpr, RecordDecl, RecordLiteral, ReturnStmt, SpawnStmt, StageDecl, StringLiteral, TupleLiteral,
     TryCatchStmt, TryExpr, TypeName,
-    UnaryExpr, WhileStmt,
+    UnaryExpr, WhileStmt, ComptimeExpr, ExternDecl, SelectStmt as _SelectStmt,
+    BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError
+
+
+@dataclass(frozen=True)
+class ExhaustivenessReport:
+    exhaustive: bool
+    missing: list[str]
+    duplicate: list[str]
+
+
+class PatternChecker:
+    def check(self, arms, bindings, enum_decl, span=None):
+        names = [v.name for v in enum_decl.variants]
+        seen = set(); duplicate = []; wildcard = False
+        for i, arm in enumerate(arms):
+            enum_name, variant, _ = arm
+            if variant == "_" or enum_name == "_":
+                if wildcard: duplicate.append("_")
+                wildcard = True
+                continue
+            if variant not in names:
+                raise LanFlowError(f"unknown enum variant {variant}", span)
+            if variant in seen or wildcard: duplicate.append(variant)
+            seen.add(variant)
+            payload = next(v for v in enum_decl.variants if v.name == variant).payload_types
+            b = bindings[i] if i < len(bindings) else []
+            if len(b) != len(payload):
+                raise LanFlowError(f"pattern {variant} expects {len(payload)} bindings, got {len(b)}", span)
+        missing = [] if wildcard else [n for n in names if n not in seen]
+        if missing: raise LanFlowError("non-exhaustive match, missing: " + ", ".join(missing), span)
+        if duplicate: raise LanFlowError("duplicate or unreachable match arm: " + ", ".join(duplicate), span)
+        return ExhaustivenessReport(True, missing, duplicate)
 
 
 @dataclass(frozen=True)
@@ -28,6 +60,17 @@ TEXT = Type("Text")
 CHAR = Type("Char")
 UNIT = Type("Unit")
 ANY = Type("Any")
+PY_VALUE = Type("PyValue")
+CANCEL_TOKEN = Type("CancelToken")
+
+FFI_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT, UNIT, PY_VALUE} | UINT_TYPES
+COMPTIME_RESULT_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT} | UINT_TYPES
+COMPTIME_IMPURE_BUILTINS = {
+    "print", "channel", "send", "recv", "recv_cancel", "select", "close", "mutex", "lock", "unlock",
+    "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add",
+    "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "program_args",
+}
+COMPTIME_TIMEOUT_SECONDS = 5
 
 
 def convert_type(type_name: TypeName) -> Type:
@@ -51,6 +94,10 @@ class TypeChecker:
     def __init__(self, program: Program):
         self.program = program
         self.functions: dict[str, FunctionDecl] = {fn.name: fn for fn in program.functions}
+        self.py_imports = {d.alias: d for d in getattr(program, "py_imports", [])}
+        self.externs: dict[str, ExternDecl] = {ext.name: ext for ext in getattr(program, "externs", [])}
+        for ext_name, ext in self.externs.items():
+            self.functions.setdefault(ext_name, ext)
         self.records: dict[str, RecordDecl] = {record.name: record for record in program.records}
         self.enums: dict[str, EnumDecl] = {enum.name: enum for enum in program.enums}
         self.aliases: dict[str, TypeName] = {alias.name: alias.target for alias in program.type_aliases}
@@ -68,6 +115,11 @@ class TypeChecker:
         self.loop_depth = 0
 
     def check(self) -> None:
+        for alias in self.py_imports:
+            if alias in self.functions:
+                self.errors.append(LanFlowError(f"Python import alias {alias} conflicts with function name"))
+        if len(self.py_imports) != len(getattr(self.program, "py_imports", [])):
+            self.errors.append(LanFlowError("duplicate Python import alias"))
         if "main" not in self.functions:
             self.errors.append(LanFlowError("program must define fn main()"))
         if len(self.records) != len(self.program.records):
@@ -150,6 +202,7 @@ class TypeChecker:
             variants = [variant.name for variant in enum.variants]
             if len(variants) != len(set(variants)):
                 self.errors.append(LanFlowError(f"duplicate variant in enum {enum.name}", enum.span))
+        self._check_externs()
         for fn in self.program.functions:
             for parameter, interface in fn.constraints:
                 if parameter not in fn.type_params:
@@ -164,6 +217,154 @@ class TypeChecker:
             self._stage(stage)
         if self.errors:
             raise self.errors[0]
+        self._fold_comptime()
+        from .borrowck import Borrowck
+        facts = Borrowck().check(self.program)
+        if facts.violations:
+            raise facts.violations[0]
+
+    def _check_externs(self) -> None:
+        externs = getattr(self.program, "externs", [])
+        if len(self.externs) != len(externs):
+            self.errors.append(LanFlowError("duplicate extern declaration"))
+        fn_names = {fn.name for fn in self.program.functions}
+        for ext in externs:
+            if ext.name in fn_names:
+                self.errors.append(LanFlowError(f"extern {ext.name} conflicts with a LanFlow function", ext.span))
+            for param in ext.params:
+                ptype = self._convert_type(param.type_name)
+                if ptype not in FFI_TYPES or ptype == UNIT:
+                    self.errors.append(LanFlowError(f"extern {ext.name} parameter {param.name} has non-FFI type {ptype}", ext.span))
+            rtype = self._convert_type(ext.return_type)
+            if rtype not in FFI_TYPES:
+                self.errors.append(LanFlowError(f"extern {ext.name} returns non-FFI type {rtype}", ext.span))
+
+    def _comptime_impure_reason(self, node, visiting: set[str]) -> str | None:
+        if isinstance(node, (SpawnStmt, _SelectStmt, AsyncExpr, AwaitExpr)):
+            return f"{type(node).__name__} is not allowed at compile time"
+        if isinstance(node, NameExpr) and node.name in getattr(self, "py_imports", {}):
+            return f"python import {node.name} cannot run at compile time"
+        if isinstance(node, CallExpr):
+            if isinstance(node.callee, NameExpr):
+                name = node.callee.name
+                if name in COMPTIME_IMPURE_BUILTINS or name in {"py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}:
+                    return f"builtin {name} has side effects"
+                if name in self.externs:
+                    return f"extern function {name} cannot run at compile time"
+                fn = self.functions.get(name)
+                if isinstance(fn, FunctionDecl) and name not in visiting:
+                    reason = self._comptime_impure_reason(fn.body, visiting | {name})
+                    if reason:
+                        return f"{name}: {reason}"
+            elif isinstance(node.callee, FieldExpr):
+                for (_, mname), method in self.methods.items():
+                    key = f"method:{mname}"
+                    if mname == node.callee.field_name and key not in visiting:
+                        reason = self._comptime_impure_reason(method.body, visiting | {key})
+                        if reason:
+                            return f"{mname}: {reason}"
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                reason = self._comptime_impure_reason(item, visiting)
+                if reason:
+                    return reason
+            return None
+        if is_dataclass(node) and not isinstance(node, Type):
+            for item in fields(node):
+                if item.name in {"span", "inferred_type"}:
+                    continue
+                reason = self._comptime_impure_reason(getattr(node, item.name), visiting)
+                if reason:
+                    return reason
+        return None
+
+    def _fold_comptime(self) -> None:
+        targets: list[ComptimeExpr] = []
+
+        def collect(node) -> None:
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    collect(item)
+            elif is_dataclass(node) and not isinstance(node, Type):
+                for item in fields(node):
+                    if item.name not in {"span", "inferred_type"}:
+                        collect(getattr(node, item.name))
+            if isinstance(node, ComptimeExpr):
+                targets.append(node)
+
+        collect(self.program.functions)
+        collect([m for impl in self.impls for m in impl.methods])
+        collect(self.program.stages)
+        if not targets:
+            return
+        import threading
+        from .interpreter import Environment, Interpreter
+
+        interpreter = Interpreter(self.program)
+        replacements: dict[int, Expr] = {}
+        for node in targets:
+            box: dict[str, object] = {}
+
+            def evaluate(target=node) -> None:
+                try:
+                    box["value"] = interpreter._expr(target.operand, Environment())
+                except BaseException as error:  # noqa: BLE001 - surfaced as a compile error below
+                    box["error"] = error
+
+            worker = threading.Thread(target=evaluate, daemon=True)
+            worker.start()
+            worker.join(COMPTIME_TIMEOUT_SECONDS)
+            if worker.is_alive():
+                raise LanFlowError(f"comptime evaluation exceeded {COMPTIME_TIMEOUT_SECONDS}s", node.span)
+            if "error" in box:
+                raise LanFlowError(f"comptime evaluation failed: {box['error']}", node.span)
+            replacements[id(node)] = self._comptime_literal(node, box["value"])
+
+        def rewrite(node):
+            if isinstance(node, list):
+                for index, item in enumerate(node):
+                    if id(item) in replacements:
+                        node[index] = replacements[id(item)]
+                    else:
+                        rewrite(item)
+            elif isinstance(node, tuple):
+                for item in node:
+                    rewrite(item)
+            elif is_dataclass(node) and not isinstance(node, Type):
+                for item in fields(node):
+                    if item.name in {"span", "inferred_type"}:
+                        continue
+                    value = getattr(node, item.name)
+                    if id(value) in replacements:
+                        setattr(node, item.name, replacements[id(value)])
+                    elif isinstance(value, tuple) and any(id(v) in replacements for v in value):
+                        setattr(node, item.name, tuple(replacements.get(id(v), v) for v in value))
+                        for v in value:
+                            rewrite(v)
+                    else:
+                        rewrite(value)
+
+        rewrite(self.program.functions)
+        rewrite([m for impl in self.impls for m in impl.methods])
+        rewrite(self.program.stages)
+
+    @staticmethod
+    def _comptime_literal(node: ComptimeExpr, value) -> Expr:
+        result_type = node.inferred_type
+        if result_type == BOOL:
+            literal: Expr = BoolLiteral(node.span, bool(value))
+        elif result_type == INT or result_type in UINT_TYPES:
+            literal = IntLiteral(node.span, int(value))
+        elif result_type == FLOAT:
+            literal = FloatLiteral(node.span, float(value))
+        elif result_type == TEXT:
+            literal = StringLiteral(node.span, str(value))
+        elif result_type == CHAR:
+            literal = CharLiteral(node.span, str(value))
+        else:
+            raise LanFlowError(f"comptime cannot materialize value of type {result_type}", node.span)
+        literal.inferred_type = result_type
+        return literal
 
     def _stage(self, stage: StageDecl) -> None:
         previous_return = self.current_return
@@ -185,6 +386,7 @@ class TypeChecker:
         self.current_effects = set(fn.effects) if fn.effects else None
         self.loop_depth = 0
         env = {param.name: Symbol(self._convert_type(param.type_name), mutable=False) for param in fn.params}
+        env.update({alias: Symbol(PY_VALUE, mutable=False) for alias in self.py_imports})
         self._block(fn.body, env)
         self.current_effects = previous_effects
         self.loop_depth = previous_loop_depth
@@ -193,10 +395,53 @@ class TypeChecker:
         for statement in block.statements:
             self._statement(statement, env)
 
+    @staticmethod
+    def _clone_env(env: dict[str, Symbol]) -> dict[str, Symbol]:
+        return {
+            name: Symbol(symbol.type, symbol.mutable, symbol.moved)
+            for name, symbol in env.items()
+        }
+
+    @staticmethod
+    def _merge_moved(env: dict[str, Symbol], branch_envs: list[dict[str, Symbol]]) -> None:
+        for name, symbol in env.items():
+            symbol.moved = any(branch.get(name, symbol).moved for branch in branch_envs)
+
+    @staticmethod
+    def _refine_expr_type(expression: Expr, expected: Type) -> None:
+        current = expression.inferred_type
+        if current is None or expected == ANY:
+            if current is None:
+                expression.inferred_type = expected
+            return
+        if current == ANY:
+            expression.inferred_type = expected
+        elif current.name == expected.name and len(current.args) == len(expected.args):
+            refined_args = tuple(
+                exp_arg if cur_arg == ANY else cur_arg
+                for cur_arg, exp_arg in zip(current.args, expected.args)
+            )
+            expression.inferred_type = Type(current.name, refined_args)
+        if isinstance(expression, LambdaExpr):
+            # A lambda may have been checked before its target type was known.
+            # Recheck it here so omitted annotations receive the expected Fn
+            # signature and its body gets the corresponding return type.
+            return
+        if isinstance(expression, IfExpr):
+            TypeChecker._refine_expr_type(expression.then_expr, expected)
+            TypeChecker._refine_expr_type(expression.else_expr, expected)
+        elif isinstance(expression, MatchExpr):
+            for _, _, branch in expression.arms:
+                TypeChecker._refine_expr_type(branch, expected)
+
     def _statement(self, statement, env: dict[str, Symbol]) -> None:
         if isinstance(statement, LetStmt):
-            value_type = self._expr(statement.initializer, env)
-            declared = self._convert_type(statement.type_name) if statement.type_name else value_type
+            declared = self._convert_type(statement.type_name) if statement.type_name else None
+            if declared is not None and isinstance(statement.initializer, LambdaExpr):
+                value_type = self._check_lambda(statement.initializer, env, declared)
+            else:
+                value_type = self._expr(statement.initializer, env)
+            declared = declared or value_type
             if declared in UINT_TYPES and value_type == INT:
                 value = statement.initializer.value if isinstance(statement.initializer, IntLiteral) else None
                 limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[declared.name]
@@ -204,6 +449,7 @@ class TypeChecker:
                     raise LanFlowError(f"integer literal out of range for {declared.name}", statement.span)
                 value_type = declared
             self._require_same(declared, value_type, statement.span)
+            self._refine_expr_type(statement.initializer, declared)
             if statement.name in env:
                 raise LanFlowError(f"duplicate binding {statement.name}", statement.span)
             env[statement.name] = Symbol(declared, statement.mutable)
@@ -212,104 +458,171 @@ class TypeChecker:
             if not symbol.mutable:
                 raise LanFlowError(f"cannot assign to immutable binding {statement.name}", statement.span)
             self._require_same(symbol.type, self._expr(statement.value, env), statement.span)
+            self._refine_expr_type(statement.value, symbol.type)
+            symbol.moved = False
+        elif isinstance(statement, DerefAssignStmt):
+            target_type = self._expr(statement.target, env)
+            if target_type.name != "MutRef" or len(target_type.args) != 1:
+                if target_type.name == "Ref":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                raise LanFlowError("assignment target must be a mutable reference", statement.span)
+            self._require_same(target_type.args[0], self._expr(statement.value, env), statement.span)
         elif isinstance(statement, FieldAssignStmt):
-            if not isinstance(statement.target.target, NameExpr):
-                raise LanFlowError("field assignment target must be a record binding", statement.span)
-            symbol = self._symbol(statement.target.target.name, env, statement.span)
-            if not symbol.mutable:
-                raise LanFlowError(f"cannot assign to field of immutable binding {statement.target.target.name}", statement.span)
+            target_expr = statement.target.target
+            target_type = self._expr(target_expr, env)
+            if isinstance(target_expr, DerefExpr):
+                reference_type = self._expr(target_expr.operand, env)
+                if reference_type.name == "Ref":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                if reference_type.name != "MutRef":
+                    raise LanFlowError("field assignment target must be a mutable reference", statement.span)
+            elif target_type.name == "Ref":
+                raise LanFlowError("cannot assign through immutable reference", statement.span)
+            elif target_type.name != "MutRef":
+                if not isinstance(target_expr, NameExpr):
+                    raise LanFlowError("field assignment target must be a record binding", statement.span)
+                symbol = self._symbol(target_expr.name, env, statement.span)
+                if not symbol.mutable:
+                    raise LanFlowError(f"cannot assign to field of immutable binding {target_expr.name}", statement.span)
             field_type = self._expr(statement.target, env)
             self._require_same(field_type, self._expr(statement.value, env), statement.span)
+            self._refine_expr_type(statement.value, field_type)
         elif isinstance(statement, IndexAssignStmt):
-            if not isinstance(statement.target.collection, NameExpr):
-                raise LanFlowError("index assignment target must be an array or map binding", statement.span)
-            symbol = self._symbol(statement.target.collection.name, env, statement.span)
-            if not symbol.mutable:
-                raise LanFlowError(f"cannot assign through immutable binding {statement.target.collection.name}", statement.span)
+            collection_type = self._expr(statement.target.collection, env)
+            if collection_type == PY_VALUE:
+                idx_t = self._expr(statement.target.index, env)
+                if idx_t not in {INT, TEXT, PY_VALUE}:
+                    raise LanFlowError("PyValue index must be Int32, Text, or PyValue", statement.target.index.span)
+                statement.target.inferred_type = PY_VALUE
+                val_t = self._expr(statement.value, env)
+                if not self._is_py_marshalable(val_t):
+                    raise LanFlowError(f"cannot marshal {val_t} to PyValue", statement.value.span)
+                return
+            if collection_type.name == "Ref":
+                raise LanFlowError("cannot assign through immutable reference", statement.span)
+            if collection_type.name != "MutRef":
+                if not isinstance(statement.target.collection, NameExpr):
+                    raise LanFlowError("index assignment target must be an array or map binding", statement.span)
+                symbol = self._symbol(statement.target.collection.name, env, statement.span)
+                if not symbol.mutable:
+                    raise LanFlowError(f"cannot assign through immutable binding {statement.target.collection.name}", statement.span)
             element_type = self._expr(statement.target, env)
             self._require_same(element_type, self._expr(statement.value, env), statement.span)
+            self._refine_expr_type(statement.value, element_type)
         elif isinstance(statement, ExprStmt):
             self._expr(statement.expression, env)
         elif isinstance(statement, ReturnStmt):
             actual = UNIT if statement.value is None else self._expr(statement.value, env)
-            self._require_same(self.current_return, actual, statement.span)
+            if self.current_return.name == "__AsyncInfer__":
+                self.current_return = actual
+            else:
+                self._require_same(self.current_return, actual, statement.span)
+            if statement.value is not None:
+                self._refine_expr_type(statement.value, self.current_return)
         elif isinstance(statement, IfStmt):
             self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
-            self._block(statement.then_block, dict(env))
+            branch_envs = [self._clone_env(env)]
+            self._block(statement.then_block, branch_envs[0])
             if statement.else_block:
-                self._block(statement.else_block, dict(env))
+                else_env = self._clone_env(env)
+                self._block(statement.else_block, else_env)
+                branch_envs.append(else_env)
+            self._merge_moved(env, branch_envs)
         elif isinstance(statement, WhileStmt):
             self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
+            body_env = self._clone_env(env)
             self.loop_depth += 1
             try:
-                self._block(statement.body, dict(env))
+                self._block(statement.body, body_env)
             finally:
                 self.loop_depth -= 1
+            self._merge_moved(env, [body_env])
         elif isinstance(statement, DoWhileStmt):
+            body_env = self._clone_env(env)
             self.loop_depth += 1
             try:
-                self._block(statement.body, dict(env))
+                self._block(statement.body, body_env)
             finally:
                 self.loop_depth -= 1
-            self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
+            self._require_same(BOOL, self._expr(statement.condition, body_env), statement.condition.span)
+            self._merge_moved(env, [body_env])
         elif isinstance(statement, MatchStmt):
             subject_type = self._expr(statement.subject, env)
             enum = self.enums.get(subject_type.name)
             if enum is None:
                 raise LanFlowError("match subject must have an enum type", statement.subject.span)
-            expected = {variant.name for variant in enum.variants}
-            seen: set[str] = set()
-            for enum_name, variant, body in statement.arms:
-                if enum_name != enum.name:
+            pattern_enum = self._specialize_enum(enum, subject_type)
+            PatternChecker().check(statement.arms, statement.arm_bindings, pattern_enum, statement.span)
+            branch_envs = []
+            for index, (enum_name, variant, body) in enumerate(statement.arms):
+                if enum_name == "_" or variant == "_":
+                    branch_env = self._clone_env(env)
+                    self._block(body, branch_env)
+                    branch_envs.append(branch_env)
+                    continue
+                if enum_name and enum_name != enum.name:
                     raise LanFlowError(f"match arm uses {enum_name}, expected {enum.name}", statement.span)
-                if variant not in expected:
-                    raise LanFlowError(f"unknown variant {enum.name}.{variant}", statement.span)
-                if variant in seen:
-                    raise LanFlowError(f"duplicate match arm {enum.name}.{variant}", statement.span)
-                seen.add(variant)
-                self._block(body, dict(env))
-            if seen != expected:
-                missing = sorted(expected - seen)
-                raise LanFlowError(f"non-exhaustive match, missing {missing}", statement.span)
+                branch_env = self._clone_env(env)
+                payload = next(v for v in pattern_enum.variants if v.name == variant).payload_types
+                bindings = statement.arm_bindings[index] if index < len(statement.arm_bindings) else []
+                for binding, payload_type in zip(bindings, payload):
+                    if binding != "_":
+                        if binding in branch_env:
+                            raise LanFlowError(f"duplicate binding {binding}", statement.span)
+                        branch_env[binding] = Symbol(self._convert_type(payload_type), mutable=False)
+                self._block(body, branch_env)
+                branch_envs.append(branch_env)
+            self._merge_moved(env, branch_envs)
         elif isinstance(statement, SelectStmt):
             self._require_effect("concurrency", statement.span)
+            branch_envs = []
             for case in statement.cases:
                 value_type = self._select_receive_type(case.operation, env)
-                case_env = dict(env)
+                case_env = self._clone_env(env)
                 if case.binding:
                     case_env[case.binding] = Symbol(value_type, mutable=False)
                 self._block(case.body, case_env)
+                branch_envs.append(case_env)
             if statement.default_block:
-                self._block(statement.default_block, dict(env))
+                default_env = self._clone_env(env)
+                self._block(statement.default_block, default_env)
+                branch_envs.append(default_env)
+            self._merge_moved(env, branch_envs)
         elif isinstance(statement, TryCatchStmt):
-            self._block(statement.try_block, dict(env))
-            catch_env = dict(env)
+            try_env = self._clone_env(env)
+            self._block(statement.try_block, try_env)
+            catch_env = self._clone_env(env)
             catch_env[statement.error_name] = Symbol(TEXT, mutable=False)
             self._block(statement.catch_block, catch_env)
+            self._merge_moved(env, [try_env, catch_env])
         elif isinstance(statement, DeferStmt):
             self._block(statement.body, dict(env))
         elif isinstance(statement, ForStmt):
             iterable = self._expr(statement.iterable, env)
             if iterable.name not in {"Array", "Range"} or len(iterable.args) != 1:
                 raise LanFlowError("for-in expects Array<T> or Range<Int32>", statement.iterable.span)
-            loop_env = dict(env)
+            loop_env = self._clone_env(env)
             loop_env[statement.name] = Symbol(iterable.args[0], mutable=False)
             self.loop_depth += 1
             try:
                 self._block(statement.body, loop_env)
             finally:
                 self.loop_depth -= 1
+            self._merge_moved(env, [loop_env])
         elif isinstance(statement, SpawnStmt):
             self._require_effect("concurrency", statement.span)
-            for name in self._spawn_captures(statement.body):
+            captured: list[tuple[str, Type]] = []
+            for name in sorted(self._spawn_captures(statement.body)):
                 if name not in env:
                     continue
                 symbol = self._symbol(name, env, statement.span)
-                if symbol.mutable and symbol.type.name not in {"Channel", "Mutex", "Atomic"}:
+                if symbol.mutable and symbol.type.name not in {"Channel", "Mutex", "Atomic", "CancelToken"}:
                     raise LanFlowError(
-                        f"spawn cannot capture mutable {name}: use Channel, Mutex, or Atomic",
+                        f"spawn cannot capture mutable {name}: use Channel, Mutex, Atomic, or CancelToken",
                         statement.span,
                     )
+                captured.append((name, symbol.type))
+            statement.captured_vars = captured
             self._block(statement.body, dict(env))
         elif isinstance(statement, (BreakStmt, ContinueStmt)):
             if self.loop_depth == 0:
@@ -317,6 +630,11 @@ class TypeChecker:
                 raise LanFlowError(f"{keyword} is only valid inside a loop", statement.span)
 
     def _expr(self, expression: Expr, env: dict[str, Symbol]) -> Type:
+        result = self._expr_inner(expression, env)
+        expression.inferred_type = result
+        return result
+
+    def _expr_inner(self, expression: Expr, env: dict[str, Symbol]) -> Type:
         if isinstance(expression, IntLiteral):
             return INT
         if isinstance(expression, FloatLiteral):
@@ -327,6 +645,20 @@ class TypeChecker:
             return CHAR
         if isinstance(expression, BoolLiteral):
             return BOOL
+        if isinstance(expression, ComptimeExpr):
+            reason = self._comptime_impure_reason(expression.operand, set())
+            if reason:
+                raise LanFlowError(f"comptime expression must be pure: {reason}", expression.span)
+            previous_effects = self.current_effects
+            self.current_effects = set()
+            try:
+                # Only globally visible names (functions, enums) are in scope at compile time.
+                result = self._expr(expression.operand, {})
+            finally:
+                self.current_effects = previous_effects
+            if result not in COMPTIME_RESULT_TYPES:
+                raise LanFlowError(f"comptime result must be a scalar or Text, got {result}", expression.span)
+            return result
         if isinstance(expression, CastExpr):
             source = self._expr(expression.operand, env)
             target = self._convert_type(expression.target_type)
@@ -334,14 +666,16 @@ class TypeChecker:
                 raise LanFlowError(f"unsupported cast from {source} to {target}", expression.span)
             return target
         if isinstance(expression, AsyncExpr):
+            expression.captured_vars = [(name, env[name].type) for name in sorted(self._spawn_captures(expression.body)) if name in env]
             previous_return = self.current_return
             previous_effects = self.current_effects
-            self.current_return = UNIT
+            self.current_return = Type("__AsyncInfer__")
             self.current_effects = None
             self._block(expression.body, dict(env))
+            resolved_ret = UNIT if self.current_return.name == "__AsyncInfer__" else self.current_return
             self.current_return = previous_return
             self.current_effects = previous_effects
-            return Type("Future", (UNIT,))
+            return Type("Future", (resolved_ret,))
         if isinstance(expression, AwaitExpr):
             future = self._expr(expression.operand, env)
             if future.name != "Future" or len(future.args) != 1:
@@ -357,8 +691,11 @@ class TypeChecker:
             return result.args[0]
         if isinstance(expression, IfExpr):
             self._require_same(BOOL, self._expr(expression.condition, env), expression.condition.span)
-            then_type = self._expr(expression.then_expr, dict(env))
-            else_type = self._expr(expression.else_expr, dict(env))
+            then_env = self._clone_env(env)
+            else_env = self._clone_env(env)
+            then_type = self._expr(expression.then_expr, then_env)
+            else_type = self._expr(expression.else_expr, else_env)
+            self._merge_moved(env, [then_env, else_env])
             self._require_same(then_type, else_type, expression.span)
             return then_type
         if isinstance(expression, MatchExpr):
@@ -366,26 +703,60 @@ class TypeChecker:
             enum = self.enums.get(subject_type.name)
             if enum is None:
                 raise LanFlowError("match expression subject must have an enum type", expression.subject.span)
-            expected = {variant.name for variant in enum.variants}
-            seen: set[str] = set()
+            pattern_enum = self._specialize_enum(enum, subject_type)
+            PatternChecker().check(expression.arms, expression.arm_bindings, pattern_enum, expression.span)
+            branch_envs = []
             result_type = None
-            for enum_name, variant, branch in expression.arms:
-                if enum_name != enum.name or variant not in expected or variant in seen:
+            for index, (enum_name, variant, branch) in enumerate(expression.arms):
+                if enum_name == "_" or variant == "_":
+                    branch_env = self._clone_env(env)
+                    branch_type = self._expr(branch, branch_env)
+                    branch_envs.append(branch_env)
+                    result_type = branch_type if result_type is None else result_type
+                    continue
+                branch_env = self._clone_env(env)
+                if enum_name and enum_name != enum.name:
                     raise LanFlowError(f"invalid match expression arm {enum_name}.{variant}", expression.span)
-                seen.add(variant)
-                branch_type = self._expr(branch, dict(env))
+                payload = next(v for v in pattern_enum.variants if v.name == variant).payload_types
+                bindings = expression.arm_bindings[index] if index < len(expression.arm_bindings) else []
+                for binding, payload_type in zip(bindings, payload):
+                    if binding != "_":
+                        if binding in branch_env:
+                            raise LanFlowError(f"duplicate binding {binding}", expression.span)
+                        branch_env[binding] = Symbol(self._convert_type(payload_type), mutable=False)
+                branch_type = self._expr(branch, branch_env)
+                branch_envs.append(branch_env)
                 if result_type is None:
                     result_type = branch_type
                 else:
                     self._require_same(result_type, branch_type, branch.span)
-            if seen != expected:
-                raise LanFlowError(f"non-exhaustive match expression, missing {sorted(expected - seen)}", expression.span)
+            self._merge_moved(env, branch_envs)
             return result_type or UNIT
         if isinstance(expression, NameExpr):
             symbol = self._symbol(expression.name, env, expression.span)
             if symbol.moved:
                 raise LanFlowError(f"use of moved binding {expression.name}", expression.span)
             return symbol.type
+        if isinstance(expression, BorrowExpr):
+            inner = self._expr(expression.operand, env)
+            if expression.mutable:
+                if not isinstance(expression.operand, (NameExpr, FieldExpr, IndexExpr)):
+                    raise LanFlowError("cannot mutably borrow a temporary value", expression.span)
+                root = expression.operand
+                while isinstance(root, (FieldExpr, IndexExpr)):
+                    root = root.target if isinstance(root, FieldExpr) else root.collection
+                if isinstance(root, NameExpr):
+                    symbol = self._symbol(root.name, env, root.span)
+                    if symbol.moved:
+                        raise LanFlowError(f"cannot borrow moved binding {root.name} as mutable", expression.span)
+                    if not symbol.mutable and symbol.type.name != "MutRef":
+                        raise LanFlowError(f"cannot borrow immutable binding {root.name} as mutable", expression.span)
+            return Type("MutRef" if expression.mutable else "Ref", (inner,))
+        if isinstance(expression, DerefExpr):
+            operand = self._expr(expression.operand, env)
+            if operand.name not in {"Ref", "MutRef"} or len(operand.args) != 1:
+                raise LanFlowError("cannot dereference a non-reference value", expression.span)
+            return operand.args[0]
         if isinstance(expression, ArrayLiteral):
             if not expression.elements:
                 return Type("Array", (ANY,))
@@ -411,6 +782,12 @@ class TypeChecker:
         if isinstance(expression, IndexExpr):
             collection = self._expr(expression.collection, env)
             index_type = self._expr(expression.index, env)
+            if collection.name in {"Ref", "MutRef"} and len(collection.args) == 1:
+                collection = collection.args[0]
+            if collection == PY_VALUE:
+                if index_type not in {INT, TEXT, PY_VALUE}:
+                    raise LanFlowError("PyValue index must be Int32, Text, or PyValue", expression.index.span)
+                return PY_VALUE
             if collection.name == "Array" and len(collection.args) == 1:
                 self._require_same(INT, index_type, expression.index.span)
                 return collection.args[0]
@@ -430,7 +807,11 @@ class TypeChecker:
             record = self.records.get(expression.record_name)
             if record is None:
                 raise LanFlowError(f"unknown record {expression.record_name}", expression.span)
-            expected = {field.name: self._convert_type(field.type_name) for field in record.fields}
+            substitutions: dict[str, Type] = {}
+            expected_type = expression.inferred_type
+            if expected_type and expected_type.name == record.name:
+                substitutions.update(zip(record.type_params, expected_type.args))
+            expected = {field.name: self._substitute(self._convert_type(field.type_name), substitutions) for field in record.fields}
             provided = {name: value for name, value in expression.fields}
             if len(provided) != len(expression.fields):
                 raise LanFlowError(f"duplicate field in {expression.record_name} literal", expression.span)
@@ -440,40 +821,40 @@ class TypeChecker:
                 detail = f"missing {missing}" if missing else f"unknown {extra}"
                 raise LanFlowError(f"invalid fields for {expression.record_name}: {detail}", expression.span)
             for name, value in expression.fields:
-                self._require_same(expected[name], self._expr(value, env), value.span)
+                actual = self._expr(value, env)
+                self._match_generic(self._convert_type(record.fields[[f.name for f in record.fields].index(name)].type_name), actual, substitutions, record.type_params, value.span)
+                expected[name] = self._substitute(self._convert_type(record.fields[[f.name for f in record.fields].index(name)].type_name), substitutions)
+                self._require_same(expected[name], actual, value.span)
+                self._refine_expr_type(value, expected[name])
+            if record.type_params:
+                if any(tp not in substitutions for tp in record.type_params):
+                    raise LanFlowError(f"cannot infer generic parameters for record {record.name}", expression.span)
+                return Type(record.name, tuple(substitutions[tp] for tp in record.type_params))
             return Type(expression.record_name)
         if isinstance(expression, FieldExpr):
             if isinstance(expression.target, NameExpr) and expression.target.name in self.enums:
                 enum = self.enums[expression.target.name]
                 if expression.field_name not in {variant.name for variant in enum.variants}:
                     raise LanFlowError(f"enum {enum.name} has no variant {expression.field_name}", expression.span)
-                return Type(enum.name)
+                variant = next(v for v in enum.variants if v.name == expression.field_name)
+                if variant.payload_types:
+                    raise LanFlowError(f"enum variant {enum.name}.{variant.name} requires constructor arguments", expression.span)
+                return Type(enum.name, tuple(ANY for _ in enum.type_params)) if enum.type_params else Type(enum.name)
             record_type = self._expr(expression.target, env)
+            if record_type.name in {"Ref", "MutRef"} and len(record_type.args) == 1:
+                record_type = record_type.args[0]
+            if record_type == PY_VALUE:
+                return PY_VALUE
             record = self.records.get(record_type.name)
             if record is None:
                 raise LanFlowError(f"field access expects a record, got {record_type}", expression.span)
             for field in record.fields:
                 if field.name == expression.field_name:
-                    return self._convert_type(field.type_name)
+                    substitutions = dict(zip(self.records[record.name].type_params, record_type.args))
+                    return self._substitute(self._convert_type(field.type_name), substitutions)
             raise LanFlowError(f"record {record_type.name} has no field {expression.field_name}", expression.span)
         if isinstance(expression, LambdaExpr):
-            previous_return = self.current_return
-            previous_loop_depth = self.loop_depth
-            result = self._convert_type(expression.return_type)
-            self.current_return = result
-            self.loop_depth = 0
-            lambda_env = dict(env)
-            param_types: list[Type] = []
-            for param in expression.params:
-                param_type = self._convert_type(param.type_name)
-                param_types.append(param_type)
-                if param.name in lambda_env:
-                    raise LanFlowError(f"duplicate lambda parameter {param.name}", param.span)
-                lambda_env[param.name] = Symbol(param_type, mutable=False)
-            self._block(expression.body, lambda_env)
-            self.current_return = previous_return
-            self.loop_depth = previous_loop_depth
-            return Type("Fn", tuple(param_types) + (result,))
+            return self._check_lambda(expression, env)
         if isinstance(expression, UnaryExpr):
             actual = self._expr(expression.operand, env)
             if expression.operator == "-" and actual not in {INT, FLOAT}:
@@ -512,9 +893,53 @@ class TypeChecker:
             return self._call(expression, env)
         raise LanFlowError("unsupported expression", expression.span)
 
+    def _is_py_marshalable(self, t: Type) -> bool:
+        if t in {PY_VALUE, INT, FLOAT, BOOL, CHAR, TEXT, UNIT, ANY} or t in UINT_TYPES:
+            return True
+        if t.name == "Array" and len(t.args) == 1:
+            return self._is_py_marshalable(t.args[0])
+        if t.name == "Map" and len(t.args) == 2:
+            return self._is_py_marshalable(t.args[0]) and self._is_py_marshalable(t.args[1])
+        return False
+
     def _call(self, expression: CallExpr, env: dict[str, Symbol]) -> Type:
+        if isinstance(expression.callee, NameExpr) and expression.callee.name in {"py_int", "py_float", "py_bool", "py_text", "py_len"}:
+            if len(expression.arguments) != 1 or self._expr(expression.arguments[0], env) != PY_VALUE:
+                raise LanFlowError(f"{expression.callee.name} expects PyValue", expression.span)
+            return {"py_int": INT, "py_float": FLOAT, "py_bool": BOOL, "py_text": TEXT, "py_len": INT}[expression.callee.name]
+        if isinstance(expression.callee, NameExpr) and expression.callee.name == "py_from":
+            if len(expression.arguments) != 1:
+                raise LanFlowError("py_from expects one argument", expression.span)
+            arg_t = self._expr(expression.arguments[0], env)
+            if not self._is_py_marshalable(arg_t):
+                raise LanFlowError(f"cannot marshal {arg_t} to PyValue", expression.arguments[0].span)
+            return PY_VALUE
         if isinstance(expression.callee, FieldExpr):
+            if isinstance(expression.callee.target, NameExpr) and expression.callee.target.name in self.enums:
+                enum = self.enums[expression.callee.target.name]
+                variant = next((v for v in enum.variants if v.name == expression.callee.field_name), None)
+                if variant is None:
+                    raise LanFlowError(f"enum {enum.name} has no variant {expression.callee.field_name}", expression.span)
+                if len(expression.arguments) != len(variant.payload_types):
+                    raise LanFlowError(f"enum variant {enum.name}.{variant.name} expects {len(variant.payload_types)} arguments", expression.span)
+                substitutions: dict[str, Type] = {}
+                actuals = [self._expr(argument, env) for argument in expression.arguments]
+                for payload, actual in zip(variant.payload_types, actuals):
+                    self._match_generic(self._convert_type(payload), actual, substitutions, enum.type_params, expression.span)
+                for argument, actual in zip(expression.arguments, actuals):
+                    self._refine_expr_type(argument, actual)
+                if enum.type_params:
+                    if any(tp not in substitutions for tp in enum.type_params):
+                        raise LanFlowError(f"cannot infer generic parameters for enum {enum.name}", expression.span)
+                    return Type(enum.name, tuple(substitutions[tp] for tp in enum.type_params))
+                return Type(enum.name)
             receiver_type = self._expr(expression.callee.target, env)
+            if receiver_type == PY_VALUE:
+                for argument in expression.arguments:
+                    at = self._expr(argument, env)
+                    if not self._is_py_marshalable(at):
+                        raise LanFlowError(f"cannot marshal {at} to PyValue", argument.span)
+                return PY_VALUE
             method = self.methods.get((receiver_type.name, expression.callee.field_name))
             if method is None:
                 raise LanFlowError(f"no method {expression.callee.field_name} for {receiver_type}", expression.span)
@@ -526,6 +951,12 @@ class TypeChecker:
             return self._convert_type(method.return_type)
         if not isinstance(expression.callee, NameExpr):
             callee_type = self._expr(expression.callee, env)
+            if callee_type == PY_VALUE:
+                for argument in expression.arguments:
+                    at = self._expr(argument, env)
+                    if not self._is_py_marshalable(at):
+                        raise LanFlowError(f"cannot marshal {at} to PyValue", argument.span)
+                return PY_VALUE
             if callee_type.name != "Fn" or len(callee_type.args) < 1:
                 raise LanFlowError("call target must have a function type", expression.span)
             params, result = callee_type.args[:-1], callee_type.args[-1]
@@ -535,11 +966,69 @@ class TypeChecker:
                 self._require_same(expected, self._expr(argument, env), argument.span)
             return result
         name = expression.callee.name
+        if name in self.pipelines:
+            pipeline = self.pipelines[name]
+            incoming: dict[str, list[tuple[str, str, bool]]] = {}
+            outgoing: dict[str, list[tuple[str, str, bool]]] = {}
+            order: list[str] = []
+            for source, target, feedback in pipeline.edges:
+                if source not in outgoing:
+                    outgoing[source] = []
+                if target not in incoming:
+                    incoming[target] = []
+                outgoing[source].append((source, target, feedback))
+                incoming[target].append((source, target, feedback))
+                if source not in order:
+                    order.append(source)
+                if target not in order:
+                    order.append(target)
+            external: list[tuple[str, Type]] = []
+            for stage_name in order:
+                stage = self.stages[stage_name]
+                in_edges = incoming.get(stage_name, [])
+                out_edges = outgoing.get(stage_name, [])
+                required = len(in_edges) + len(out_edges)
+                if len(stage.params) < required:
+                    raise LanFlowError(
+                        f"stage {stage_name} in pipeline {name} requires at least {required} channel parameters",
+                        stage.span,
+                    )
+                for index, edge in enumerate(in_edges):
+                    param_t = self._convert_type(stage.params[index].type_name)
+                    if param_t.name != "Channel" or len(param_t.args) != 1:
+                        raise LanFlowError(f"stage {stage_name} input parameter {index + 1} must be Channel<T>", stage.params[index].span)
+                for index, edge in enumerate(out_edges):
+                    param_index = len(in_edges) + index
+                    param_t = self._convert_type(stage.params[param_index].type_name)
+                    if param_t.name != "Channel" or len(param_t.args) != 1:
+                        raise LanFlowError(f"stage {stage_name} output parameter {index + 1} must be Channel<T>", stage.params[param_index].span)
+                external.extend((stage_name, self._convert_type(param.type_name)) for param in stage.params[required:])
+            for source, target, _feedback in pipeline.edges:
+                source_stage = self.stages[source]
+                target_stage = self.stages[target]
+                source_out_index = len(incoming.get(source, [])) + outgoing[source].index((source, target, _feedback))
+                target_in_index = incoming[target].index((source, target, _feedback))
+                source_t = self._convert_type(source_stage.params[source_out_index].type_name)
+                target_t = self._convert_type(target_stage.params[target_in_index].type_name)
+                if source_t.name != "Channel" or target_t.name != "Channel" or source_t.args != target_t.args:
+                    raise LanFlowError(
+                        f"pipeline {name} edge {source} -> {target} has mismatched channel element types",
+                        pipeline.span,
+                    )
+            if len(expression.arguments) != len(external):
+                raise LanFlowError(f"{name} expects {len(external)} arguments", expression.span)
+            actuals = [self._expr(argument, env) for argument in expression.arguments]
+            for (_, expected), actual, argument in zip(external, actuals, expression.arguments):
+                self._require_same(expected, actual, argument.span)
+            self._require_effect("concurrency", expression.span)
+            expression.inferred_type = UNIT
+            return UNIT
         builtin = {
             "print": FunctionType((ANY,), UNIT),
             "channel": FunctionType((INT,), Type("Channel", (ANY,))),
             "send": FunctionType((Type("Channel", (ANY,)), ANY), UNIT),
             "recv": FunctionType((Type("Channel", (ANY,)),), ANY),
+            "recv_cancel": FunctionType((Type("Channel", (ANY,)), CANCEL_TOKEN), Type("Option", (ANY,))),
             "select": FunctionType((Type("Channel", (ANY,)),), Type("Option", (ANY,))),
             "close": FunctionType((Type("Channel", (ANY,)),), UNIT),
             "len": FunctionType((Type("Array", (ANY,)),), INT),
@@ -553,11 +1042,24 @@ class TypeChecker:
             "mutex": FunctionType((ANY,), Type("Mutex", (ANY,))),
             "lock": FunctionType((Type("Mutex", (ANY,)),), UNIT),
             "unlock": FunctionType((Type("Mutex", (ANY,)),), UNIT),
+            "mutex_get": FunctionType((Type("Mutex", (ANY,)),), ANY),
+            "mutex_set": FunctionType((Type("Mutex", (ANY,)), ANY), UNIT),
             "atomic": FunctionType((ANY,), Type("Atomic", (ANY,))),
             "atomic_load": FunctionType((Type("Atomic", (ANY,)),), ANY),
             "atomic_store": FunctionType((Type("Atomic", (ANY,)), ANY), UNIT),
+            "atomic_add": FunctionType((Type("Atomic", (INT,)), INT), INT),
+            "cancel_token": FunctionType((), CANCEL_TOKEN),
+            "cancel": FunctionType((CANCEL_TOKEN,), UNIT),
+            "is_cancelled": FunctionType((CANCEL_TOKEN,), BOOL),
             "file_cap": FunctionType((), Type("FileCap")),
             "read_file": FunctionType((Type("FileCap"), TEXT), Type("Result", (TEXT, TEXT))),
+            "write_file": FunctionType((Type("FileCap"), TEXT, TEXT), Type("Result", (UNIT, TEXT))),
+            "text_contains": FunctionType((TEXT, TEXT), BOOL),
+            "text_split": FunctionType((TEXT, TEXT), Type("Array", (TEXT,))),
+            "text_replace": FunctionType((TEXT, TEXT, TEXT), TEXT),
+            "text_join": FunctionType((Type("Array", (TEXT,)), TEXT), TEXT),
+            "int_to_text": FunctionType((INT,), TEXT),
+            "program_args": FunctionType((), Type("Array", (TEXT,))),
             "map_get": FunctionType((Type("Map", (ANY, ANY)), ANY), Type("Option", (ANY,))),
             "map_contains": FunctionType((Type("Map", (ANY, ANY)), ANY), BOOL),
         }
@@ -567,14 +1069,22 @@ class TypeChecker:
                 "channel": "concurrency",
                 "send": "concurrency",
                 "recv": "concurrency",
+                "recv_cancel": "concurrency",
                 "select": "concurrency",
                 "close": "concurrency",
                 "lock": "concurrency",
                 "unlock": "concurrency",
+                "mutex_get": "concurrency",
+                "mutex_set": "concurrency",
                 "atomic": "concurrency",
                 "atomic_load": "concurrency",
                 "atomic_store": "concurrency",
+                "atomic_add": "concurrency",
+                "cancel_token": "concurrency",
+                "cancel": "concurrency",
+                "is_cancelled": "concurrency",
                 "read_file": "io",
+                "write_file": "io",
             }
             if name in builtin_effects:
                 self._require_effect(builtin_effects[name], expression.span)
@@ -600,6 +1110,29 @@ class TypeChecker:
             for expected, actual in zip(signature.params, actuals):
                 if expected != ANY and actual != expected and not (expected.args and actual.name == expected.name):
                     raise LanFlowError(f"argument type {actual} does not match {expected}", expression.span)
+            if name == "recv" and actuals[0].name == "Channel" and actuals[0].args:
+                return actuals[0].args[0]
+            if name == "recv_cancel" and actuals[0].name == "Channel" and actuals[0].args:
+                return Type("Option", (actuals[0].args[0],))
+            if name in {"atomic_load", "mutex_get"} and actuals[0].args:
+                return actuals[0].args[0]
+            if name == "atomic":
+                return Type("Atomic", (actuals[0],))
+            if name == "mutex":
+                return Type("Mutex", (actuals[0],))
+            if name in {"send", "atomic_store", "mutex_set"} and actuals[0].args:
+                self._require_same(actuals[0].args[0], actuals[1], expression.arguments[1].span)
+            if name == "some":
+                return Type("Option", (actuals[0],))
+            if name == "ok":
+                return Type("Result", (actuals[0], ANY))
+            if name == "err":
+                return Type("Result", (ANY, actuals[0]))
+            if name == "unwrap":
+                inner = actuals[0]
+                if inner.name in {"Option", "Result"} and inner.args:
+                    return inner.args[0]
+                return ANY
             if name == "send" and isinstance(expression.arguments[1], NameExpr):
                 symbol = self._symbol(expression.arguments[1].name, env, expression.arguments[1].span)
                 if not symbol.mutable and symbol.type.name not in {"Array", "Text"}:
@@ -609,13 +1142,26 @@ class TypeChecker:
         fn = self.functions.get(name)
         if fn is None and name in env:
             callable_type = env[name].type
+            if callable_type == PY_VALUE:
+                expression.callee.inferred_type = PY_VALUE
+                for argument in expression.arguments:
+                    at = self._expr(argument, env)
+                    if not self._is_py_marshalable(at):
+                        raise LanFlowError(f"cannot marshal {at} to PyValue", argument.span)
+                return PY_VALUE
             if callable_type.name != "Fn" or len(callable_type.args) < 1:
                 raise LanFlowError(f"binding {name} is not callable", expression.span)
+            expression.callee.inferred_type = callable_type
             params, result = callable_type.args[:-1], callable_type.args[-1]
             if len(expression.arguments) != len(params):
                 raise LanFlowError(f"function expects {len(params)} arguments", expression.span)
             for expected, argument in zip(params, expression.arguments):
-                self._require_same(expected, self._expr(argument, env), argument.span)
+                if isinstance(argument, LambdaExpr):
+                    actual = self._check_lambda(argument, env, expected)
+                    argument.inferred_type = actual
+                else:
+                    actual = self._expr(argument, env)
+                self._require_same(expected, actual, argument.span)
             return result
         if fn is None:
             raise LanFlowError(f"unknown function {name}", expression.span)
@@ -623,13 +1169,24 @@ class TypeChecker:
             self._require_effect(effect, expression.span)
         if len(expression.arguments) != len(fn.params):
             raise LanFlowError(f"{name} expects {len(fn.params)} arguments", expression.span)
-        actuals = [self._expr(argument, env) for argument in expression.arguments]
+        actuals: list[Type | None] = [None] * len(expression.arguments)
         substitutions: dict[str, Type] = {}
-        for param, actual in zip(fn.params, actuals):
-            self._match_generic(self._convert_type(param.type_name), actual, substitutions, fn.type_params, expression.span)
-        for param, actual in zip(fn.params, actuals):
+        for idx, (param, argument) in enumerate(zip(fn.params, expression.arguments)):
+            if not isinstance(argument, LambdaExpr):
+                actual = self._expr(argument, env)
+                actuals[idx] = actual
+                self._match_generic(self._convert_type(param.type_name), actual, substitutions, fn.type_params, expression.span)
+        for idx, (param, argument) in enumerate(zip(fn.params, expression.arguments)):
+            if actuals[idx] is None:
+                expected_fn = self._substitute(self._convert_type(param.type_name), substitutions)
+                actual = self._check_lambda(argument, env, expected_fn)
+                argument.inferred_type = actual
+                actuals[idx] = actual
+                self._match_generic(self._convert_type(param.type_name), actual, substitutions, fn.type_params, expression.span)
+        for param, actual, arg_expr in zip(fn.params, actuals, expression.arguments):
             expected = self._substitute(self._convert_type(param.type_name), substitutions)
             self._require_same(expected, actual, expression.span)
+            self._refine_expr_type(arg_expr, expected)
         for parameter, interface in fn.constraints:
             actual = substitutions.get(parameter)
             if actual is None:
@@ -647,6 +1204,87 @@ class TypeChecker:
         if channel_type.name != "Channel" or len(channel_type.args) != 1:
             raise LanFlowError("select case recv expects Channel<T>", operation.span)
         return channel_type.args[0]
+
+    def _specialize_enum(self, enum: EnumDecl, subject_type: Type) -> EnumDecl:
+        if not enum.type_params or not subject_type.args:
+            return enum
+        substitutions = dict(zip(enum.type_params, subject_type.args))
+        variants = [
+            type(variant)(variant.span, variant.name, [
+                TypeName(t.span, value.name, [TypeName(a.span, a.name, a.args) for a in value.args])
+                for t in variant.payload_types
+                for value in [self._substitute(self._convert_type(t), substitutions)]
+            ])
+            for variant in enum.variants
+        ]
+        return EnumDecl(enum.span, enum.name, variants, [])
+
+    def _type_to_typename(self, t: Type, span) -> TypeName:
+        return TypeName(span, t.name, [self._type_to_typename(a, span) for a in t.args])
+
+    def _check_lambda(self, expression: LambdaExpr, env: dict[str, Symbol], expected_fn_type: Type | None = None) -> Type:
+        if expected_fn_type is not None and (expected_fn_type.name != "Fn" or len(expected_fn_type.args) < 1):
+            raise LanFlowError(f"lambda expected a function type, got {expected_fn_type}", expression.span)
+        expected_params = expected_fn_type.args[:-1] if expected_fn_type is not None else ()
+        if expected_fn_type is not None and len(expected_params) != len(expression.params):
+            raise LanFlowError("lambda parameter count does not match expected function type", expression.span)
+        param_types: list[Type] = []
+        for index, param in enumerate(expression.params):
+            if param.type_name is None:
+                if expected_fn_type is None:
+                    raise LanFlowError(f"lambda parameter {param.name} requires a type annotation or function context", param.span)
+                param_type = expected_params[index]
+                param.type_name = self._type_to_typename(param_type, param.span)
+            else:
+                param_type = self._convert_type(param.type_name)
+                if expected_fn_type is not None:
+                    self._require_same(expected_params[index], param_type, param.span)
+            param_types.append(param_type)
+        lambda_env = dict(env)
+        for param, param_type in zip(expression.params, param_types):
+            if param.name in lambda_env:
+                raise LanFlowError(f"duplicate lambda parameter {param.name}", param.span)
+            lambda_env[param.name] = Symbol(param_type, mutable=False)
+        if expression.return_type is None:
+            if expected_fn_type is not None:
+                result = expected_fn_type.args[-1]
+                expression.return_type = self._type_to_typename(result, expression.span)
+            else:
+                returns: list[Type] = []
+
+                def collect(node) -> None:
+                    if isinstance(node, ReturnStmt) and node.value is not None:
+                        returns.append(self._expr(node.value, lambda_env))
+                    elif isinstance(node, (list, tuple)):
+                        for item in node:
+                            collect(item)
+                    elif is_dataclass(node) and not isinstance(node, Type):
+                        for f in fields(node):
+                            if f.name not in {"span", "inferred_type"}:
+                                collect(getattr(node, f.name))
+
+                collect(expression.body)
+                result = returns[0] if returns else UNIT
+                if any(value != result for value in returns[1:]):
+                    raise LanFlowError("lambda return statements have inconsistent types", expression.span)
+                expression.return_type = self._type_to_typename(result, expression.span)
+        else:
+            result = self._convert_type(expression.return_type)
+            if expected_fn_type is not None:
+                self._require_same(expected_fn_type.args[-1], result, expression.span)
+        previous_return, previous_loop = self.current_return, self.loop_depth
+        self.current_return, self.loop_depth = result, 0
+        try:
+            self._block(expression.body, lambda_env)
+        finally:
+            self.current_return, self.loop_depth = previous_return, previous_loop
+        expression.resolved_param_types = [param.type_name for param in expression.params]
+        cap_names = self._spawn_captures(expression.body) - {p.name for p in expression.params}
+        cap_names -= set(self.functions) | set(self.records) | set(self.enums) | set(self.py_imports)
+        expression.captured_vars = [(cname, env[cname].type) for cname in sorted(cap_names) if cname in env]
+        fn_t = Type("Fn", tuple(param_types) + (result,))
+        expression.inferred_type = fn_t
+        return fn_t
 
     @staticmethod
     def _spawn_captures(block: Block) -> set[str]:
@@ -670,6 +1308,9 @@ class TypeChecker:
                 visit(value.iterable)
                 visit(value.body)
                 return
+            if hasattr(value, "arm_bindings"):
+                for blist in value.arm_bindings:
+                    locals_.update(b for b in blist if b != "_")
             if hasattr(value, "binding") and isinstance(getattr(value, "binding"), str):
                 locals_.add(value.binding)
             if isinstance(value, (list, tuple)):
@@ -692,6 +1333,8 @@ class TypeChecker:
     @staticmethod
     def _require_same(expected: Type, actual: Type, span) -> None:
         if expected == ANY or actual == ANY:
+            return
+        if expected.name == "Ref" and actual.name == "MutRef" and expected.args == actual.args:
             return
         if expected.name == actual.name and expected.args and actual.args:
             if any(arg == ANY for arg in expected.args + actual.args):

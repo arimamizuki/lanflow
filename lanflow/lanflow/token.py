@@ -15,6 +15,7 @@ class TokenKind(Enum):
     LET = auto()
     CONST = auto()
     VAR = auto()
+    MUT = auto()
     IF = auto()
     ELIF = auto()
     ELSE = auto()
@@ -30,6 +31,7 @@ class TokenKind(Enum):
     CONTINUE = auto()
     MODULE = auto()
     IMPORT = auto()
+    PY_IMPORT = auto()
     AS = auto()
     RECORD = auto()
     ENUM = auto()
@@ -62,6 +64,7 @@ class TokenKind(Enum):
     WHERE = auto()
     TRAIT = auto()
     MOVE = auto()
+    COMPTIME = auto()
 
     ARROW = auto()
     FAT_ARROW = auto()
@@ -111,6 +114,7 @@ KEYWORDS = {
     "let": TokenKind.LET,
     "const": TokenKind.CONST,
     "var": TokenKind.VAR,
+    "mut": TokenKind.MUT,
     "if": TokenKind.IF,
     "elif": TokenKind.ELIF,
     "else": TokenKind.ELSE,
@@ -126,6 +130,7 @@ KEYWORDS = {
     "continue": TokenKind.CONTINUE,
     "module": TokenKind.MODULE,
     "import": TokenKind.IMPORT,
+    "py_import": TokenKind.PY_IMPORT,
     "as": TokenKind.AS,
     "record": TokenKind.RECORD,
     "enum": TokenKind.ENUM,
@@ -158,6 +163,7 @@ KEYWORDS = {
     "where": TokenKind.WHERE,
     "trait": TokenKind.TRAIT,
     "move": TokenKind.MOVE,
+    "comptime": TokenKind.COMPTIME,
 }
 
 
