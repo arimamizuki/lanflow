@@ -160,6 +160,39 @@ def emit_llvm_file(path: str | Path, target: str = "x86_64-pc-windows-msvc", opt
     return emit_llvm(check_file(path), target=target, optimize=optimize).render()
 
 
+def build_llvm_native_source(
+    source: str,
+    output_path: str | Path,
+    opt_level: int = 2,
+    target: str = "x86_64-w64-windows-gnu",
+) -> Path:
+    """Compile LLVM IR and its optional native ABI shim with Clang."""
+    import shutil
+    import subprocess
+
+    clang = shutil.which("clang") or (r"D:\tools\llvm-mingw\bin\clang.exe" if Path(r"D:\tools\llvm-mingw\bin\clang.exe").exists() else None)
+    if not clang:
+        raise LanFlowError("LLVM native build requires clang")
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ll_path = out.with_suffix(".ll")
+    ir = emit_llvm_source(source, target=target, optimize=opt_level)
+    ll_path.write_text(ir, encoding="utf-8")
+    cmd = [clang, "-std=c11", f"-O{max(0, min(3, opt_level))}", "-Wall", "-Werror", str(ll_path)]
+    if "@lf_llvm_" in ir:
+        from .llvm_rt import LLVM_RUNTIME_C
+        c_path = out.with_name(out.stem + "_llvm_rt.c")
+        c_path.write_text(LLVM_RUNTIME_C, encoding="utf-8")
+        cmd.append(str(c_path))
+        if not target.startswith("x86_64-w64-windows"):
+            cmd.append("-pthread")
+    cmd.extend(["-o", str(out)])
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode:
+        raise LanFlowError(f"LLVM native build failed:\n{result.stderr.strip()}")
+    return out
+
+
 def _compile_c11_binary(
     c_code: str,
     output_path: str | Path,
@@ -205,6 +238,8 @@ def _compile_c11_binary(
         for lib in link_libs or []:
             cmd.append(f"-l{lib}")
         import os as _os
+        if _os.name == "nt" and "<winsock2.h>" in c_code:
+            cmd.append("-lws2_32")
         if _os.name != "nt" and "<pthread.h>" in c_code:
             cmd.append("-lpthread")
         comp = subprocess.run(cmd, capture_output=True, text=True)

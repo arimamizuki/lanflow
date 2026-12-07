@@ -314,3 +314,15 @@ Phase 9A 打通原生流水线语法到 C11 与 SSA 的完整可执行通路，�
   - [ir.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ir.py) `IRInstruction` 新增可选 `span` 字段记录指令源码行号；[backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/backend.py)、[ssa_backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ssa_backend.py)、[compiler.py](file:///D:/autoCompileFuzz/lanflow/lanflow/compiler.py)、[cli.py](file:///D:/autoCompileFuzz/lanflow/lanflow/cli.py) 支持 `--debug` / `-g` 与 `debug_info=True`，按语句/指令去重发射 `#line <line> "<file>"` 并传递 `-g` 给 GCC，实测 `objdump -Wl` 校验 `.debug_line` 段包含原 `.lf` 源码文件名与行号（默认非 debug 模式保持零改动）。
 
 详细验证结果见 `reports/lanflow/lanflow_phase11_update.md`。
+
+## Phase 12–14（Wave 2–4）：异步 Reactor、LLVM 全并发/Map 对齐与自举前端
+
+- **Phase 12（Wave 2：非阻塞系统 I/O Reactor + 定时器 + TCP Socket）**：
+  - [typesys.py](file:///D:/autoCompileFuzz/lanflow/lanflow/typesys.py)、[interpreter.py](file:///D:/autoCompileFuzz/lanflow/lanflow/interpreter.py)、[native_stdlib.py](file:///D:/autoCompileFuzz/lanflow/lanflow/native_stdlib.py)、[backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/backend.py)、[ssa_backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ssa_backend.py)、[compiler.py](file:///D:/autoCompileFuzz/lanflow/lanflow/compiler.py) 接入 `now_ms`、`sleep_ms`、`env_get` 与 8 个 TCP 原语（`tcp_listen` / `tcp_listener_port` / `tcp_accept` / `tcp_connect` / `tcp_read` / `tcp_write` / `tcp_close` 走 4095 槽位安全句柄表，Windows 按需链接 `-lws2_32` 与 `WSAPoll`，POSIX 走 `poll`；纯计算程序零额外依赖）。SSA 无栈协程在 `sleep_ms` 及阻塞 `accept`/`read`/`write` 处挂起并通过独立 Reactor 线程 `_lf_rt_requeue_coro` 唤醒（详见 [PHASE12_REACTOR.md](file:///D:/autoCompileFuzz/lanflow/docs/PHASE12_REACTOR.md)）。
+- **Phase 13（Wave 3：LLVM 后端对齐 `Map` 与 `conc.*` 运行时 ABI）**：
+  - [llvm_backend.py](file:///D:/autoCompileFuzz/lanflow/lanflow/llvm_backend.py)、[llvm_rt.py](file:///D:/autoCompileFuzz/lanflow/lanflow/llvm_rt.py)、[compiler.py](file:///D:/autoCompileFuzz/lanflow/lanflow/compiler.py) 打通 `Map<K, V>`、`Option<T>`、并发任务 (`spawn`/`async`)、`Channel<T>`、`select`、`Atomic<T>`、`Mutex<T>` 到 `@lf_llvm_*` C11 运行时 ABI 与 `build_llvm_native_source`（Clang `-std=c11 -O2 -Wall -Werror` 零警告），同时保持独立纯计算与 `wasm32 -nostdlib` 路径零 `@lf_llvm_*` 引用。
+- **Phase 14（Wave 4：自举第一里程碑 `bootstrap/lanflow_front.lf` 与 SSA LICM 修复）**：
+  - 补全三端一致的 UTF-8 字节原语 `text_len`、`text_byte_at`、`text_slice`；使用纯 LanFlow 写出词法与结构语法前端 [bootstrap/lanflow_front.lf](file:///D:/autoCompileFuzz/lanflow/bootstrap/lanflow_front.lf)，经 AST C11 与 SSA `-O2` 编译后零警告运行并成功解析自身源码（`ok tokens=2931 fns=15 records=2 enums=0 pipelines=0`）与全部 15 个 `examples/*.lf`。
+  - 在自举编译压测中捕获并修复了 [ir.py](file:///D:/autoCompileFuzz/lanflow/lanflow/ir.py) SSA 循环不变量外提（LICM）误将循环外分支块归入循环体的控制流前驱判定缺陷，以及 C11 后端死 `phi` 临时变量声明残留问题。
+
+详细验证与基准结果见 `reports/lanflow/lanflow_phase12_to_14_update.md`。

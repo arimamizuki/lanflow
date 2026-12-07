@@ -67,6 +67,11 @@ def _llvm_ty(name: str, record_names: set[str] | None = None, payload_enums: set
         return _LLVM_TYPES[clean]
     if clean.startswith("Array<"):
         return "{ i32, ptr }"
+    if clean.startswith(("Map<", "Channel<", "Future<", "Atomic<", "Mutex<")):
+        return "ptr"
+    if clean.startswith("Option<") and clean.endswith(">"):
+        elem = _llvm_ty(clean[7:-1], record_names, payload_enums)
+        return f"{{ i1, {elem if elem != 'void' else 'i8'} }}"
     if clean.startswith("Tuple<") and clean.endswith(">"):
         elems = [_llvm_ty(p, record_names, payload_enums) for p in _split_top_args(clean[6:-1])]
         return "{ " + ", ".join(elems) + " }"
@@ -119,8 +124,21 @@ class _LLVMEmitter:
         self.str_index: dict[str, tuple[str, int]] = {}
         self.needs_printf = False
         self.needs_malloc = False
+        self.needs_free = False
+        self.needs_abort = False
+        self.rt_symbols: set[str] = set()
+        self.has_concurrency = any(
+            getattr(fn, "task_kind", "") in {"spawn", "async"}
+            or any(ins.op.startswith("conc.") or ins.op in {
+                "call channel", "call send", "call recv", "call close", "call select",
+                "call atomic", "call atomic_load", "call atomic_store", "call atomic_add",
+                "call mutex", "call lock", "call unlock", "call mutex_get", "call mutex_set",
+            } for block in fn.blocks for ins in block.instructions)
+            for fn in module.functions
+        )
         self.needs_wasm_alloc = False
         self.env_structs: list[tuple[str, str]] = []
+        self.task_structs: list[tuple[str, str]] = []
         self.tmp_idx = 0
         self.fn_sigs: dict[str, tuple[str, list[str]]] = {}
         for ext in module.externs:
@@ -149,6 +167,13 @@ class _LLVMEmitter:
         self.tmp_idx += 1
         return f"%_ll{self.tmp_idx}"
 
+    def _size_of(self, ty: str, lines: list[str]) -> str:
+        ptr = self._next_tmp()
+        size = self._next_tmp()
+        lines.append(f"  {ptr} = getelementptr {ty}, ptr null, i32 1")
+        lines.append(f"  {size} = ptrtoint ptr {ptr} to i32")
+        return size
+
     def _op_arg(self, arg: str, val_types: dict[str, str]) -> tuple[str, str]:
         if arg in val_types:
             return val_types[arg], arg
@@ -167,6 +192,14 @@ class _LLVMEmitter:
 
     def _emit_fn(self, fn: IRFunction, *, is_closure: bool = False) -> list[str]:
         ret_ty = _llvm_ty(fn.return_type, self.record_names, self.payload_enums)
+        is_task = getattr(fn, "task_kind", "") in {"spawn", "async"}
+        is_async_task = is_task and fn.task_kind == "async"
+        is_main = fn.name == "main" and not getattr(fn, "is_task", False) and self.has_concurrency
+        if is_task:
+            fields = (["ptr"] if is_async_task else []) + [
+                _llvm_ty(pt, self.record_names, self.payload_enums) for _, pt in fn.params
+            ]
+            self.task_structs.append((fn.name, "{ " + ", ".join(fields or ["i8"]) + " }"))
         cap_params = list(getattr(fn, "capture_params", []) or []) if is_closure else []
         if is_closure and cap_params:
             env_fields = ", ".join(_llvm_ty(ct, self.record_names, self.payload_enums) for _, ct in cap_params)
@@ -183,7 +216,9 @@ class _LLVMEmitter:
         for reg, rspec in getattr(fn, "value_types", {}).items():
             raw_types[reg] = rspec
             val_types[reg] = _llvm_ty(rspec, self.record_names, self.payload_enums)
-        if is_closure:
+        if is_task:
+            lines = [f"define internal void @{fn.name}(ptr %_raw) {{"]
+        elif is_closure:
             lines = [f"define internal {ret_ty} @{fn.name}({', '.join(param_strs)}) {{"]
         else:
             export_attr = ' "wasm-export-name"="main"' if (self.target.startswith("wasm32") and fn.name == "main") else ""
@@ -205,6 +240,9 @@ class _LLVMEmitter:
                     elif ins.op == "array.make" and ins.args:
                         val_types[ins.result] = "{ i32, ptr }"
                         raw_types[ins.result] = f"Array<{ins.args[0]}>"
+                    elif ins.op == "map.make" and len(ins.args) >= 2:
+                        raw_types[ins.result] = f"Map<{ins.args[0]}, {ins.args[1]}>"
+                        val_types[ins.result] = "ptr"
                     elif ins.op == "tuple.make" and ins.args:
                         arity = len(ins.args) // 2
                         raw_t = "Tuple<" + ", ".join(ins.args[:arity]) + ">"
@@ -269,6 +307,8 @@ class _LLVMEmitter:
                             parts = _split_top_args(arr_raw[6:-1])
                             tidx = int(ins.args[1])
                             elem_raw = parts[tidx] if tidx < len(parts) else "Int32"
+                        elif arr_raw.startswith("Map<"):
+                            elem_raw = _split_top_args(arr_raw[4:-1])[1]
                         else:
                             elem_raw = arr_raw[6:-1].strip() if arr_raw.startswith("Array<") else "Int32"
                         raw_types[ins.result] = elem_raw
@@ -304,7 +344,8 @@ class _LLVMEmitter:
                                 break
                     elif ins.op.startswith("call "):
                         callee = ins.op[5:]
-                        val_types[ins.result] = "i32" if callee == "len" else self.fn_sigs.get(callee, ("i32", []))[0]
+                        if ins.result and ins.result not in val_types:
+                            val_types[ins.result] = "i32" if callee == "len" else self.fn_sigs.get(callee, ("i32", []))[0]
                     elif ins.op in _INT_ARITH or ins.op.startswith("unary."):
                         ty = self._op_arg(ins.args[0], val_types)[0] if ins.args else "i32"
                         val_types[ins.result] = ty
@@ -324,6 +365,7 @@ class _LLVMEmitter:
                         addressable.add(place)
         storage_slots: dict[str, str] = {}
         slot_types: dict[str, str] = {}
+        select_channels: dict[str, tuple[str, ...]] = {}
         current_lines = lines
 
         def load_val(arg: str, _unused=None) -> tuple[str, str]:
@@ -361,9 +403,38 @@ class _LLVMEmitter:
                 slot = ensure_slot(reg, ty, reg, lines_)
             lines_.append(f"  store {ty} {reg}, ptr {slot}")
 
+        def value_slot(arg: str) -> str:
+            ty, value = load_val(arg, val_types)
+            slot = self._next_tmp()
+            lines.append(f"  {slot} = alloca {ty}")
+            lines.append(f"  store {ty} {value}, ptr {slot}")
+            return slot
+
+        def map_parts(arg: str) -> tuple[str, str]:
+            raw = raw_types.get(arg, "")
+            if not raw.startswith("Map<"):
+                raise LanFlowError(f"LLVM map operation needs Map type, got {raw!r}")
+            parts = _split_top_args(raw[4:-1])
+            return parts[0], parts[1]
+
+        def emit_map_get(map_arg: str, key_arg: str, value_raw: str) -> tuple[str, str]:
+            self.rt_symbols.add("map_get")
+            _, m = load_val(map_arg, val_types)
+            key = value_slot(key_arg)
+            val_ty = _llvm_ty(value_raw, self.record_names, self.payload_enums)
+            out = self._next_tmp()
+            found = self._next_tmp()
+            lines.append(f"  {out} = alloca {val_ty}")
+            lines.append(f"  store {val_ty} zeroinitializer, ptr {out}")
+            lines.append(f"  {found} = call i1 @lf_llvm_map_get(ptr {m}, ptr {key}, ptr {out})")
+            return found, out
+
         for bi, blk in enumerate(fn.blocks):
             lines.append(f"{blk.name}:")
             if bi == 0:
+                if is_main:
+                    self.rt_symbols.update({"rt_init", "rt_join_all"})
+                    lines.append("  call void @lf_llvm_rt_init()")
                 # All mutable-place storage belongs to the entry block so LLVM
                 # never sees an alloca created in a branch or phi block.
                 for reg in sorted(addressable):
@@ -377,6 +448,18 @@ class _LLVMEmitter:
                     cep = self._next_tmp()
                     lines.append(f"  {cep} = getelementptr inbounds %env.{fn.name}, ptr %_env, i32 0, i32 {cidx}")
                     lines.append(f"  %{cn} = load {cty}, ptr {cep}")
+                if is_task:
+                    self.needs_free = True
+                    if is_async_task:
+                        fut_ep = self._next_tmp()
+                        lines.append(f"  {fut_ep} = getelementptr inbounds %targs.{fn.name}, ptr %_raw, i32 0, i32 0")
+                        lines.append(f"  %_fut = load ptr, ptr {fut_ep}")
+                    for pidx, (pn, pt) in enumerate(fn.params):
+                        ep = self._next_tmp()
+                        pty = _llvm_ty(pt, self.record_names, self.payload_enums)
+                        lines.append(f"  {ep} = getelementptr inbounds %targs.{fn.name}, ptr %_raw, i32 0, i32 {pidx + int(is_async_task)}")
+                        lines.append(f"  %{pn} = load {pty}, ptr {ep}")
+                    lines.append("  call void @free(ptr %_raw)")
                 for pn, _ in cap_params + fn.params:
                     preg = f"%{pn}"
                     if preg in storage_slots:
@@ -404,7 +487,21 @@ class _LLVMEmitter:
                     lines.append(f"  br i1 {cond_v}, label %{ins.args[1]}, label %{ins.args[2]}")
                     terminated = True
                 elif op == "ret":
-                    if ret_ty == "void" or not ins.args or ins.args[0] == "unit":
+                    if is_main:
+                        self.rt_symbols.add("rt_join_all")
+                        lines.append("  call void @lf_llvm_rt_join_all()")
+                    if is_task:
+                        if is_async_task:
+                            self.rt_symbols.add("future_complete")
+                            if ret_ty == "void" or not ins.args or ins.args[0] == "unit":
+                                slot = self._next_tmp()
+                                lines.append(f"  {slot} = alloca i8")
+                                lines.append(f"  store i8 0, ptr {slot}")
+                            else:
+                                slot = value_slot(ins.args[0])
+                            lines.append(f"  call void @lf_llvm_future_complete(ptr %_fut, ptr {slot})")
+                        lines.append("  ret void")
+                    elif ret_ty == "void" or not ins.args or ins.args[0] == "unit":
                         lines.append("  ret void")
                     else:
                         ty, rv = load_val(ins.args[0], val_types)
@@ -460,6 +557,16 @@ class _LLVMEmitter:
                     t0 = self._next_tmp()
                     lines.append(f"  {t0} = insertvalue {{ i32, ptr }} undef, i32 {n}, 0")
                     lines.append(f"  {ins.result} = insertvalue {{ i32, ptr }} {t0}, ptr {buf}, 1")
+                elif op == "map.make" and ins.result:
+                    self.rt_symbols.update({"map_new", "map_set"})
+                    key_raw, val_raw = ins.args[:2]
+                    vty = _llvm_ty(val_raw, self.record_names, self.payload_enums)
+                    size = self._size_of("i8" if vty == "void" else vty, lines)
+                    lines.append(f"  {ins.result} = call ptr @lf_llvm_map_new(i32 {int(key_raw == 'Text')}, i32 {size})")
+                    for idx in range(2, len(ins.args), 2):
+                        key = value_slot(ins.args[idx])
+                        val = value_slot(ins.args[idx + 1])
+                        lines.append(f"  call void @lf_llvm_map_set(ptr {ins.result}, ptr {key}, ptr {val})")
                 elif op == "tuple.make" and ins.result:
                     arity = len(ins.args) // 2
                     t_ty = val_types[ins.result]
@@ -472,7 +579,13 @@ class _LLVMEmitter:
                     initialize_result(ins.result, lines)
                 elif op in {"index.get", "index.get_unchecked"} and ins.result:
                     coll_raw = raw_types.get(ins.args[0], "")
-                    if coll_raw.startswith("Tuple<") and coll_raw.endswith(">"):
+                    if coll_raw.startswith("Map<"):
+                        _, val_raw = map_parts(ins.args[0])
+                        found, out = emit_map_get(ins.args[0], ins.args[1], val_raw)
+                        self.needs_abort = True
+                        lines.append(f"  call void @lf_option_check_some(i1 {found})")
+                        lines.append(f"  {ins.result} = load {val_types[ins.result]}, ptr {out}")
+                    elif coll_raw.startswith("Tuple<") and coll_raw.endswith(">"):
                         tuple_ty, tv = load_val(ins.args[0], val_types)
                         lines.append(f"  {ins.result} = extractvalue {tuple_ty} {tv}, {int(ins.args[1])}")
                     else:
@@ -486,14 +599,21 @@ class _LLVMEmitter:
                         lines.append(f"  {ins.result} = load {elem_ty}, ptr {ep}")
                     initialize_result(ins.result, lines)
                 elif op in {"index.set", "index.set_unchecked"}:
-                    _, av = load_val(ins.args[0], val_types)
-                    _, iv = load_val(ins.args[1], val_types)
-                    vty, vv = load_val(ins.args[2], val_types)
-                    bp = self._next_tmp()
-                    ep = self._next_tmp()
-                    lines.append(f"  {bp} = extractvalue {{ i32, ptr }} {av}, 1")
-                    lines.append(f"  {ep} = getelementptr inbounds {vty}, ptr {bp}, i32 {iv}")
-                    lines.append(f"  store {vty} {vv}, ptr {ep}")
+                    if raw_types.get(ins.args[0], "").startswith("Map<"):
+                        self.rt_symbols.add("map_set")
+                        _, av = load_val(ins.args[0], val_types)
+                        key = value_slot(ins.args[1])
+                        val = value_slot(ins.args[2])
+                        lines.append(f"  call void @lf_llvm_map_set(ptr {av}, ptr {key}, ptr {val})")
+                    else:
+                        _, av = load_val(ins.args[0], val_types)
+                        _, iv = load_val(ins.args[1], val_types)
+                        vty, vv = load_val(ins.args[2], val_types)
+                        bp = self._next_tmp()
+                        ep = self._next_tmp()
+                        lines.append(f"  {bp} = extractvalue {{ i32, ptr }} {av}, 1")
+                        lines.append(f"  {ep} = getelementptr inbounds {vty}, ptr {bp}, i32 {iv}")
+                        lines.append(f"  store {vty} {vv}, ptr {ep}")
                 elif op == "record.make" and ins.result:
                     rname = ins.args[0]
                     rty = _llvm_ty(rname, self.record_names, self.payload_enums)
@@ -663,7 +783,142 @@ class _LLVMEmitter:
                     elif callee == "len":
                         _, av = load_val(ins.args[0], val_types)
                         if ins.result:
-                            lines.append(f"  {ins.result} = extractvalue {{ i32, ptr }} {av}, 0")
+                            if raw_types.get(ins.args[0], "").startswith("Map<"):
+                                self.rt_symbols.add("map_len")
+                                lines.append(f"  {ins.result} = call i32 @lf_llvm_map_len(ptr {av})")
+                            else:
+                                lines.append(f"  {ins.result} = extractvalue {{ i32, ptr }} {av}, 0")
+                    elif callee in {"map_get", "map_contains"}:
+                        _, value_raw = map_parts(ins.args[0])
+                        found, out = emit_map_get(ins.args[0], ins.args[1], value_raw)
+                        if callee == "map_contains":
+                            lines.append(f"  {ins.result} = xor i1 {found}, false")
+                        else:
+                            opt_ty = _llvm_ty(f"Option<{value_raw}>", self.record_names, self.payload_enums)
+                            val_ty = _llvm_ty(value_raw, self.record_names, self.payload_enums)
+                            val = self._next_tmp()
+                            first = self._next_tmp()
+                            lines.append(f"  {val} = load {val_ty}, ptr {out}")
+                            lines.append(f"  {first} = insertvalue {opt_ty} zeroinitializer, i1 {found}, 0")
+                            lines.append(f"  {ins.result} = insertvalue {opt_ty} {first}, {val_ty} {val}, 1")
+                    elif callee == "is_some":
+                        ty, val = load_val(ins.args[0], val_types)
+                        lines.append(f"  {ins.result} = extractvalue {ty} {val}, 0")
+                    elif callee == "unwrap":
+                        ty, val = load_val(ins.args[0], val_types)
+                        flag = self._next_tmp()
+                        lines.append(f"  {flag} = extractvalue {ty} {val}, 0")
+                        self.needs_abort = True
+                        lines.append(f"  call void @lf_option_check_some(i1 {flag})")
+                        lines.append(f"  {ins.result} = extractvalue {ty} {val}, 1")
+                    elif callee == "some":
+                        ety, val = load_val(ins.args[0], val_types)
+                        if ety == "void":
+                            ety, val = "i8", "0"
+                        opt_ty = f"{{ i1, {ety} }}"
+                        first = self._next_tmp()
+                        lines.append(f"  {first} = insertvalue {opt_ty} zeroinitializer, i1 true, 0")
+                        lines.append(f"  {ins.result} = insertvalue {opt_ty} {first}, {ety} {val}, 1")
+                    elif callee == "channel":
+                        self.rt_symbols.add("chan_new")
+                        elem_raw = _split_top_args(raw_types[ins.result][8:-1])[0]
+                        elem_ty = _llvm_ty(elem_raw, self.record_names, self.payload_enums)
+                        size = self._size_of(elem_ty if elem_ty != "void" else "i8", lines)
+                        _, cap = load_val(ins.args[0], val_types)
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_chan_new(i32 {cap}, i32 {size})")
+                    elif callee == "send":
+                        self.rt_symbols.add("chan_send")
+                        _, ch = load_val(ins.args[0], val_types)
+                        val = value_slot(ins.args[1])
+                        lines.append(f"  call void @lf_llvm_chan_send(ptr {ch}, ptr {val})")
+                    elif callee == "recv":
+                        self.rt_symbols.add("chan_recv")
+                        _, ch = load_val(ins.args[0], val_types)
+                        ty = val_types[ins.result]
+                        slot = self._next_tmp()
+                        lines.append(f"  {slot} = alloca {ty}")
+                        lines.append(f"  call void @lf_llvm_chan_recv(ptr {ch}, ptr {slot})")
+                        lines.append(f"  {ins.result} = load {ty}, ptr {slot}")
+                    elif callee == "close":
+                        self.rt_symbols.add("chan_close")
+                        _, ch = load_val(ins.args[0], val_types)
+                        lines.append(f"  call void @lf_llvm_chan_close(ptr {ch})")
+                    elif callee in {"atomic", "atomic_load", "atomic_store", "atomic_add"}:
+                        symbol = {"atomic": "atomic_new_i32", "atomic_load": "atomic_load_i32", "atomic_store": "atomic_store_i32", "atomic_add": "atomic_add_i32"}[callee]
+                        self.rt_symbols.add(symbol)
+                        args = [load_val(a, val_types)[1] for a in ins.args]
+                        if callee == "atomic":
+                            lines.append(f"  {ins.result} = call ptr @lf_llvm_{symbol}(i32 {args[0]})")
+                        elif callee == "atomic_load":
+                            lines.append(f"  {ins.result} = call i32 @lf_llvm_{symbol}(ptr {args[0]})")
+                        elif callee == "atomic_add":
+                            lines.append(f"  {ins.result} = call i32 @lf_llvm_{symbol}(ptr {args[0]}, i32 {args[1]})")
+                        else:
+                            lines.append(f"  call void @lf_llvm_{symbol}(ptr {args[0]}, i32 {args[1]})")
+                    elif callee in {"mutex", "lock", "unlock", "mutex_get", "mutex_set"}:
+                        symbol = {"mutex": "mutex_new", "lock": "mutex_lock", "unlock": "mutex_unlock", "mutex_get": "mutex_get", "mutex_set": "mutex_set"}[callee]
+                        self.rt_symbols.add(symbol)
+                        _, m = load_val(ins.args[0], val_types)
+                        if callee == "mutex":
+                            slot = value_slot(ins.args[0])
+                            size = self._size_of(val_types.get(ins.args[0], "i32"), lines)
+                            lines.append(f"  {ins.result} = call ptr @lf_llvm_mutex_new(i32 {size}, ptr {slot})")
+                        elif callee in {"lock", "unlock"}:
+                            lines.append(f"  call void @lf_llvm_{symbol}(ptr {m})")
+                        elif callee == "mutex_get":
+                            ty = val_types[ins.result]
+                            slot = self._next_tmp()
+                            lines.append(f"  {slot} = alloca {ty}")
+                            lines.append(f"  call void @lf_llvm_mutex_get(ptr {m}, ptr {slot})")
+                            lines.append(f"  {ins.result} = load {ty}, ptr {slot}")
+                        else:
+                            slot = value_slot(ins.args[1])
+                            lines.append(f"  call void @lf_llvm_mutex_set(ptr {m}, ptr {slot})")
+                    elif callee == "select":
+                        self.rt_symbols.update({"select_pick", "chan_recv"})
+                        arg_raw = raw_types.get(ins.args[0], "")
+                        if arg_raw.startswith("Array<"):
+                            _, arr = load_val(ins.args[0], val_types)
+                            count = self._next_tmp()
+                            data = self._next_tmp()
+                            lines.append(f"  {count} = extractvalue {{ i32, ptr }} {arr}, 0")
+                            lines.append(f"  {data} = extractvalue {{ i32, ptr }} {arr}, 1")
+                            charr, n = data, count
+                        else:
+                            _, ch = load_val(ins.args[0], val_types)
+                            charr = self._next_tmp()
+                            lines.append(f"  {charr} = alloca ptr")
+                            lines.append(f"  store ptr {ch}, ptr {charr}")
+                            n = "1"
+                        picked = self._next_tmp()
+                        lines.append(f"  {picked} = call i32 @lf_llvm_select_pick(ptr {charr}, i32 {n}, i32 1)")
+                        has = self._next_tmp()
+                        lines.append(f"  {has} = icmp sge i32 {picked}, 0")
+                        elem_raw = _split_top_args(raw_types[ins.result][7:-1])[0]
+                        elem_ty = _llvm_ty(elem_raw, self.record_names, self.payload_enums)
+                        slot = self._next_tmp()
+                        opt_tmp = self._next_tmp()
+                        opt_ty = val_types[ins.result]
+                        lines.append(f"  {slot} = alloca {elem_ty}")
+                        lines.append(f"  store {elem_ty} zeroinitializer, ptr {slot}")
+                        # The runtime accepts a null channel for an empty nonblocking poll.
+                        chosen = self._next_tmp()
+                        picked_ch = self._next_tmp()
+                        safe_ch = self._next_tmp()
+                        ep = self._next_tmp()
+                        fallback = self._next_tmp()
+                        lines.append(f"  {fallback} = alloca ptr")
+                        lines.append(f"  store ptr null, ptr {fallback}")
+                        lines.append(f"  {ep} = getelementptr ptr, ptr {charr}, i32 {picked}")
+                        lines.append(f"  {chosen} = select i1 {has}, ptr {ep}, ptr {fallback}")
+                        lines.append(f"  {picked_ch} = load ptr, ptr {chosen}")
+                        lines.append(f"  {safe_ch} = select i1 {has}, ptr {picked_ch}, ptr null")
+                        lines.append(f"  call void @lf_llvm_select_take(ptr {safe_ch}, ptr {slot})")
+                        self.rt_symbols.add("select_take")
+                        val = self._next_tmp()
+                        lines.append(f"  {val} = load {elem_ty}, ptr {slot}")
+                        lines.append(f"  {opt_tmp} = insertvalue {opt_ty} zeroinitializer, i1 {has}, 0")
+                        lines.append(f"  {ins.result} = insertvalue {opt_ty} {opt_tmp}, {elem_ty} {val}, 1")
                     else:
                         sig_ret, sig_params = self.fn_sigs.get(callee, ("i32", []))
                         typed_args = []
@@ -680,6 +935,65 @@ class _LLVMEmitter:
                             lines.append(f"  {self._next_tmp()} = call {sig_ret} @{callee}({', '.join(typed_args)})")
                         if ins.result:
                             initialize_result(ins.result, lines)
+                elif op in {"conc.spawn", "conc.async"}:
+                    task_name = ins.args[0]
+                    is_async = op == "conc.async"
+                    self.rt_symbols.add("rt_spawn")
+                    if is_async:
+                        self.rt_symbols.add("future_new")
+                        elem_ty = _llvm_ty(ins.args[1], self.record_names, self.payload_enums)
+                        size = self._size_of(elem_ty if elem_ty != "void" else "i8", lines)
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_future_new(i32 {size})")
+                    args = ins.args[2:] if is_async else ins.args[1:]
+                    struct_ty = f"%targs.{task_name}"
+                    size_ptr = self._next_tmp()
+                    size64 = self._next_tmp()
+                    raw = self._next_tmp()
+                    self.needs_malloc = True
+                    lines.append(f"  {size_ptr} = getelementptr {struct_ty}, ptr null, i32 1")
+                    lines.append(f"  {size64} = ptrtoint ptr {size_ptr} to i64")
+                    lines.append(f"  {raw} = call ptr @malloc(i64 {size64})")
+                    if is_async:
+                        ep = self._next_tmp()
+                        lines.append(f"  {ep} = getelementptr inbounds {struct_ty}, ptr {raw}, i32 0, i32 0")
+                        lines.append(f"  store ptr {ins.result}, ptr {ep}")
+                    for idx, arg in enumerate(args):
+                        aty, av = load_val(arg, val_types)
+                        ep = self._next_tmp()
+                        lines.append(f"  {ep} = getelementptr inbounds {struct_ty}, ptr {raw}, i32 0, i32 {idx + int(is_async)}")
+                        lines.append(f"  store {aty} {av}, ptr {ep}")
+                    lines.append(f"  call void @lf_llvm_rt_spawn(ptr @{task_name}, ptr {raw})")
+                elif op == "conc.await":
+                    self.rt_symbols.add("future_await")
+                    _, fut = load_val(ins.args[0], val_types)
+                    elem_ty = val_types.get(ins.result, "i32")
+                    slot = self._next_tmp()
+                    lines.append(f"  {slot} = alloca {elem_ty if elem_ty != 'void' else 'i8'}")
+                    lines.append(f"  call void @lf_llvm_future_await(ptr {fut}, ptr {slot})")
+                    if elem_ty != "void":
+                        lines.append(f"  {ins.result} = load {elem_ty}, ptr {slot}")
+                elif op == "conc.select_pick":
+                    self.rt_symbols.add("select_pick")
+                    sid, default = ins.args[:2]
+                    channels = tuple(ins.args[2::2])
+                    select_channels[sid] = channels
+                    arr = self._next_tmp()
+                    lines.append(f"  {arr} = alloca [{max(1, len(channels))} x ptr]")
+                    for idx, ch_arg in enumerate(channels):
+                        _, ch = load_val(ch_arg, val_types)
+                        ep = self._next_tmp()
+                        lines.append(f"  {ep} = getelementptr inbounds [{max(1, len(channels))} x ptr], ptr {arr}, i32 0, i32 {idx}")
+                        lines.append(f"  store ptr {ch}, ptr {ep}")
+                    lines.append(f"  {ins.result} = call i32 @lf_llvm_select_pick(ptr {arr}, i32 {len(channels)}, i32 {default})")
+                elif op == "conc.select_take":
+                    self.rt_symbols.add("select_take")
+                    ch_arg = select_channels[ins.args[0]][int(ins.args[1])]
+                    _, ch = load_val(ch_arg, val_types)
+                    slot = self._next_tmp()
+                    ty = val_types[ins.result]
+                    lines.append(f"  {slot} = alloca {ty}")
+                    lines.append(f"  call void @lf_llvm_select_take(ptr {ch}, ptr {slot})")
+                    lines.append(f"  {ins.result} = load {ty}, ptr {slot}")
                 elif op == "closure.make" and ins.result:
                     tname, _ft_str, cap_args = ins.args[0], ins.args[1], ins.args[2:]
                     if not cap_args:
@@ -740,9 +1054,22 @@ class _LLVMEmitter:
             if not terminated:
                 if bi + 1 < len(fn.blocks):
                     lines.append(f"  br label %{fn.blocks[bi + 1].name}")
+                elif is_task:
+                    if is_async_task:
+                        self.rt_symbols.add("future_complete")
+                        slot = self._next_tmp()
+                        ty = ret_ty if ret_ty != "void" else "i8"
+                        lines.append(f"  {slot} = alloca {ty}")
+                        lines.append(f"  store {ty} zeroinitializer, ptr {slot}")
+                        lines.append(f"  call void @lf_llvm_future_complete(ptr %_fut, ptr {slot})")
+                    lines.append("  ret void")
                 elif ret_ty == "void":
+                    if is_main:
+                        lines.append("  call void @lf_llvm_rt_join_all()")
                     lines.append("  ret void")
                 else:
+                    if is_main:
+                        lines.append("  call void @lf_llvm_rt_join_all()")
                     lines.append(f"  ret {ret_ty} 0")
         lines.append("}")
         return lines
@@ -767,7 +1094,9 @@ class _LLVMEmitter:
             header.append(f"%enum.{ename} = type {ety}")
         for cname, cstruct in self.env_structs:
             header.append(f"%env.{cname} = type {cstruct}")
-        if self.records or self.enum_layouts or self.env_structs:
+        for tname, tstruct in self.task_structs:
+            header.append(f"%targs.{tname} = type {tstruct}")
+        if self.records or self.enum_layouts or self.env_structs or self.task_structs:
             header.append("")
         if self.needs_wasm_alloc:
             header.extend([
@@ -792,11 +1121,47 @@ class _LLVMEmitter:
             header.append("declare i32 @printf(ptr, ...)")
         if self.needs_malloc:
             header.append("declare ptr @malloc(i64)")
+        if self.needs_free:
+            header.append("declare void @free(ptr)")
+        if self.needs_abort:
+            header.extend([
+                "declare void @abort()",
+                "define internal void @lf_option_check_some(i1 %present) {",
+                "entry:",
+                "  br i1 %present, label %ok, label %bad",
+                "bad:",
+                "  call void @abort()",
+                "  unreachable",
+                "ok:",
+                "  ret void",
+                "}",
+            ])
+        rt_decls = {
+            "rt_init": "void @lf_llvm_rt_init()", "rt_join_all": "void @lf_llvm_rt_join_all()",
+            "rt_spawn": "void @lf_llvm_rt_spawn(ptr, ptr)",
+            "map_new": "ptr @lf_llvm_map_new(i32, i32)", "map_set": "void @lf_llvm_map_set(ptr, ptr, ptr)",
+            "map_get": "i1 @lf_llvm_map_get(ptr, ptr, ptr)", "map_len": "i32 @lf_llvm_map_len(ptr)",
+            "chan_new": "ptr @lf_llvm_chan_new(i32, i32)", "chan_send": "void @lf_llvm_chan_send(ptr, ptr)",
+            "chan_recv": "void @lf_llvm_chan_recv(ptr, ptr)", "chan_close": "void @lf_llvm_chan_close(ptr)",
+            "future_new": "ptr @lf_llvm_future_new(i32)", "future_complete": "void @lf_llvm_future_complete(ptr, ptr)",
+            "future_await": "void @lf_llvm_future_await(ptr, ptr)",
+            "select_pick": "i32 @lf_llvm_select_pick(ptr, i32, i32)",
+            "select_take": "void @lf_llvm_select_take(ptr, ptr)",
+            "atomic_new_i32": "ptr @lf_llvm_atomic_new_i32(i32)",
+            "atomic_load_i32": "i32 @lf_llvm_atomic_load_i32(ptr)",
+            "atomic_store_i32": "void @lf_llvm_atomic_store_i32(ptr, i32)",
+            "atomic_add_i32": "i32 @lf_llvm_atomic_add_i32(ptr, i32)",
+            "mutex_new": "ptr @lf_llvm_mutex_new(i32, ptr)",
+            "mutex_lock": "void @lf_llvm_mutex_lock(ptr)", "mutex_unlock": "void @lf_llvm_mutex_unlock(ptr)",
+            "mutex_get": "void @lf_llvm_mutex_get(ptr, ptr)", "mutex_set": "void @lf_llvm_mutex_set(ptr, ptr)",
+        }
+        for symbol in sorted(self.rt_symbols):
+            header.append("declare " + rt_decls[symbol])
         for ext in self.module.externs:
             er = _llvm_ty(ext.get("return_type", "Int32"))
             ep = ", ".join(_llvm_ty(t) for _, t in ext.get("params", []))
             header.append(f"declare {er} @{ext['name']}({ep})")
-        if self.needs_printf or self.needs_malloc or self.module.externs:
+        if self.needs_printf or self.needs_malloc or self.needs_free or self.needs_abort or self.rt_symbols or self.module.externs:
             header.append("")
 
         ir = "\n".join(header + fn_blocks).rstrip() + "\n"

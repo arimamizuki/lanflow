@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import shutil
 import subprocess
 import tempfile
@@ -4254,6 +4255,76 @@ class Phase10LLVMAndWASMExecTests(unittest.TestCase):
             self.assertEqual(proc.stdout.strip(), "111")
 
 
+class Phase13LLVMMapAndConcurrencyTests(unittest.TestCase):
+    @staticmethod
+    def _clang():
+        return shutil.which("clang") or (r"D:\tools\llvm-mingw\bin\clang.exe" if Path(r"D:\tools\llvm-mingw\bin\clang.exe").exists() else None)
+
+    def _execute(self, source: str) -> None:
+        from lanflow.compiler import build_llvm_native_source, run_source
+
+        if not self._clang():
+            self.skipTest("clang not installed")
+        expected = run_source(source)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe = build_llvm_native_source(source, Path(tmpdir) / "wave3.exe")
+            ll_ir = exe.with_suffix(".ll").read_text(encoding="utf-8")
+            self.assertIn("@lf_llvm_", ll_ir)
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, expected, proc.stderr)
+
+    def test_llvm_map_text_and_int_execution(self):
+        source = """
+        fn main() -> Int32 {
+            var words: Map<Text, Int32> = Map{"one": 4, "two": 7}
+            words["one"] = 10
+            let found: Option<Int32> = map_get(words, "one")
+            let missing: Option<Int32> = map_get(words, "absent")
+            var nums: Map<Int32, Int32> = Map{3: 8, 9: 12}
+            nums[3] = 13
+            let present = if map_contains(words, "two") && is_some(found) { 1 } else { 0 }
+            let absent = if !map_contains(nums, 5) && !is_some(missing) { 2 } else { 0 }
+            return words["one"] + unwrap(found) + unwrap(map_get(nums, 3)) + nums[9] + len(words) + len(nums) + present + absent
+        }
+        """
+        self._execute(source)
+        from lanflow.compiler import build_native_source, run_source
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for via_ssa in (False, True):
+                exe = build_native_source(source, Path(tmpdir) / f"map_{via_ssa}.exe", via_ssa=via_ssa)
+                proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, run_source(source), proc.stderr)
+
+    def test_llvm_concurrency_spawn_channel_async_select_atomic_execution(self):
+        source = """
+        async fn inc(ch: Channel<Int32>) -> Int32 effects {concurrency} {
+            return recv(ch) + 1
+        }
+        fn main() -> Int32 effects {concurrency} {
+            let input: Channel<Int32> = channel(2)
+            let done: Channel<Int32> = channel(3)
+            let a: Atomic<Int32> = atomic(0)
+            let m: Mutex<Int32> = mutex(0)
+            spawn { lock(m) mutex_set(m, mutex_get(m) + 2) unlock(m) atomic_add(a, 1) send(done, 7) }
+            spawn { lock(m) mutex_set(m, mutex_get(m) + 2) unlock(m) atomic_add(a, 1) send(done, 8) }
+            spawn { lock(m) mutex_set(m, mutex_get(m) + 2) unlock(m) atomic_add(a, 1) send(done, 9) }
+            let f: Future<Int32> = inc(input)
+            let g: Future<Int32> = async { return recv(input) + 2 }
+            send(input, 5)
+            send(input, 6)
+            let first: Int32 = await f
+            let second: Int32 = await g
+            var total: Int32 = 0
+            select { case x = recv(done) => { total = x } }
+            let next: Option<Int32> = select(done)
+            total = total + unwrap(next) + recv(done)
+            close(done)
+            return first + second + total + mutex_get(m) + atomic_load(a)
+        }
+        """
+        self._execute(source)
+
+
 class Phase11DebugInfoTests(unittest.TestCase):
     _SRC = """
 fn helper(x: Int32) -> Int32 {
@@ -4304,6 +4375,218 @@ fn main() -> Int32 {
             cli_exe = td / "cli_dbg.exe"
             self.assertEqual(cli_main([str(lf_path), "build", "--via-ssa", "--debug", "-o", str(cli_exe)]), 0)
             self.assertEqual(subprocess.run([str(cli_exe)], capture_output=True, timeout=10).returncode, 3)
+
+
+class Phase12ReactorAndStdlibTests(unittest.TestCase):
+    def _three_way(self, source: str, expected: int, timeout: int = 20) -> tuple[str, str]:
+        from lanflow.compiler import build_native_source
+
+        self.assertEqual(run_source(source), expected)
+        generated = []
+        with tempfile.TemporaryDirectory() as directory:
+            for via_ssa in (False, True):
+                c_code = emit_c11_source(source, via_ssa=via_ssa)
+                generated.append(c_code)
+                built = build_native_source(source, Path(directory) / f"phase12_{via_ssa}.exe", via_ssa=via_ssa)
+                completed = subprocess.run([str(built)], capture_output=True, text=True, timeout=timeout)
+                self.assertEqual(completed.returncode, expected, completed.stderr)
+                gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
+                c_path = Path(directory) / f"phase12_{via_ssa}.c"
+                c_path.write_text(c_code, encoding="utf-8")
+                syntax = subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-fsyntax-only", str(c_path)], capture_output=True, text=True)
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                self.assertEqual(syntax.stderr, "")
+        return generated[0], generated[1]
+
+    def test_env_get_and_now_ms_sleep_ms_three_way_equivalence(self):
+        os.environ["LF_WAVE2_TEST_VALUE"] = "wave2-你好"
+        try:
+            source = """
+            fn main() -> Int32 effects {io, concurrency} {
+                let present: Option<Text> = env_get("LF_WAVE2_TEST_VALUE")
+                let missing: Option<Text> = env_get("LF_WAVE2_MISSING_VALUE_827364")
+                let before: Int32 = now_ms()
+                sleep_ms(20)
+                sleep_ms(0)
+                let elapsed: Int32 = now_ms() - before
+                if is_some(present) && !is_some(missing) && unwrap(present) == "wave2-你好" && elapsed >= 15 && elapsed < 2000 {
+                    return 17
+                }
+                return 0
+            }
+            """
+            ast_c, ssa_c = self._three_way(source, 17)
+            self.assertNotIn("<winsock2.h>", ast_c)
+            self.assertNotIn("<winsock2.h>", ssa_c)
+            env_only = '''
+            fn main() -> Int32 effects {io} {
+                if unwrap(env_get("LF_WAVE2_TEST_VALUE")) == "wave2-你好" { return 3 }
+                return 0
+            }
+            '''
+            env_ast, env_ssa = self._three_way(env_only, 3)
+            self.assertNotIn("<time.h>", env_ast)
+            self.assertNotIn("<time.h>", env_ssa)
+            for via_ssa in (False, True):
+                pure_c = emit_c11_source("fn main() -> Int32 { return 1 }", via_ssa=via_ssa)
+                self.assertNotIn("<winsock2.h>", pure_c)
+                self.assertNotIn("<time.h>", pure_c)
+                self.assertNotIn("_lf_reactor_loop", pure_c)
+        finally:
+            del os.environ["LF_WAVE2_TEST_VALUE"]
+
+    def test_ssa_500_concurrent_sleep_ms_timers_on_4_workers(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let done: Channel<Int32> = channel(16)
+            for i in 0..500 {
+                spawn { sleep_ms(30) send(done, 1) }
+            }
+            var total: Int32 = 0
+            for i in 0..500 { total = total + recv(done) }
+            return total
+        }
+        """
+        ssa_c = emit_c11_source(source, via_ssa=True)
+        self.assertIn("_LFCoro_", ssa_c)
+        self.assertIn("lf_sleep_ms_park", ssa_c)
+        self.assertIn("_lf_reactor_loop", ssa_c)
+        self.assertIn("if (lf_rt_blocked && lf_rt_busy", ssa_c)
+        from lanflow.compiler import build_native_source
+        with tempfile.TemporaryDirectory() as directory:
+            c_path = Path(directory) / "timers.c"
+            c_path.write_text(ssa_c, encoding="utf-8")
+            gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
+            syntax = subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-fsyntax-only", str(c_path)], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            self.assertEqual(syntax.stderr, "")
+            exe = build_native_source(source, Path(directory) / "timers.exe", via_ssa=True)
+            started = time.monotonic()
+            completed = subprocess.run([str(exe)], capture_output=True, text=True, timeout=8)
+            elapsed = time.monotonic() - started
+            self.assertEqual(completed.returncode, 500, completed.stderr)
+            self.assertLess(elapsed, 4)
+
+    def test_tcp_loopback_echo_three_way_and_concurrent_clients(self):
+        source = """
+        fn main() -> Int32 effects {io, concurrency} {
+            let listener: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+            let port: Int32 = tcp_listener_port(listener)
+            let done: Channel<Int32> = channel(8)
+            spawn {
+                for i in 0..8 {
+                    let client: Int32 = unwrap(tcp_accept(listener))
+                    spawn {
+                        let request: Text = unwrap(tcp_read(client, 64))
+                        tcp_write(client, request)
+                        tcp_close(client)
+                    }
+                }
+                tcp_close(listener)
+            }
+            for i in 0..8 {
+                spawn {
+                    let client: Int32 = unwrap(tcp_connect("127.0.0.1", port))
+                    let sent: Int32 = unwrap(tcp_write(client, "hello"))
+                    let reply: Text = unwrap(tcp_read(client, 64))
+                    tcp_close(client)
+                    if sent == 5 && reply == "hello" { send(done, 1) }
+                    else { send(done, 0) }
+                }
+            }
+            var total: Int32 = 0
+            for i in 0..8 { total = total + recv(done) }
+            return total
+        }
+        """
+        ast_c, ssa_c = self._three_way(source, 8, timeout=30)
+        self.assertIn("_lf_socks[4096]", ast_c)
+        self.assertIn("lf_net_park_read", ssa_c)
+        self.assertIn("lf_net_park_write", ssa_c)
+        self.assertIn("lf_tcp_accept(_f->_s_listener, 1", ssa_c)
+        self.assertIn("_lf_reactor_loop", ssa_c)
+        self.assertIn("<winsock2.h>", ast_c)
+
+
+class Phase14BootstrapFrontendTests(unittest.TestCase):
+    def test_text_byte_primitives_three_way_and_clean_c11(self):
+        from lanflow.compiler import build_native_source, emit_c11_ssa_source
+
+        source = '''
+        fn main() -> Int32 {
+            let s: Text = "é\\\"\\\\"
+            if text_len(s) != 4 { return 1 }
+            if text_byte_at(s, 0) != 195 || text_byte_at(s, 1) != 169 { return 2 }
+            if text_byte_at(s, -1) != -1 || text_byte_at(s, 4) != -1 { return 3 }
+            if text_slice(s, -5, 2) != "é" { return 4 }
+            if text_slice(s, 2, 100) != "\\\"\\\\" { return 5 }
+            if text_slice(s, 4, 2) != "" { return 6 }
+            let fragment: Text = text_slice(s, 0, 1)
+            if text_len(fragment) != 1 || text_byte_at(fragment, 0) != 195 { return 7 }
+            return 0
+        }
+        '''
+        self.assertEqual(run_source(source), 0)
+        gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
+        with tempfile.TemporaryDirectory() as tmp:
+            for via_ssa in (False, True):
+                c = emit_c11_ssa_source(source, optimize=2) if via_ssa else emit_c11_source(source)
+                self.assertNotIn("#include <winsock2.h>", c)
+                path = Path(tmp) / ("ssa.c" if via_ssa else "ast.c")
+                path.write_text(c, encoding="utf-8")
+                syntax = subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-fsyntax-only", str(path)], capture_output=True, text=True)
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                self.assertEqual(syntax.stderr, "")
+                exe = build_native_source(source, Path(tmp) / ("ssa.exe" if via_ssa else "ast.exe"), via_ssa=via_ssa)
+                self.assertEqual(subprocess.run([str(exe)], capture_output=True, timeout=10).returncode, 0)
+
+    def test_native_bootstrap_parses_examples_and_itself(self):
+        from lanflow.compiler import build_native_file, emit_c11_file
+
+        root = Path(__file__).resolve().parent.parent
+        front = root / "bootstrap" / "lanflow_front.lf"
+        gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
+        with tempfile.TemporaryDirectory() as tmp:
+            for via_ssa in (False, True):
+                c = emit_c11_file(front, via_ssa=via_ssa, optimize=3)
+                path = Path(tmp) / ("front_ssa.c" if via_ssa else "front_ast.c")
+                path.write_text(c, encoding="utf-8")
+                syntax = subprocess.run([gcc, "-std=c11", "-O2", "-Wall", "-fsyntax-only", str(path)], capture_output=True, text=True)
+                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                self.assertEqual(syntax.stderr, "")
+                exe = build_native_file(front, Path(tmp) / ("front_ssa.exe" if via_ssa else "front_ast.exe"), via_ssa=via_ssa, release=True)
+                for sample in [*sorted((root / "examples").glob("*.lf")), front]:
+                    done = subprocess.run([str(exe), str(sample)], capture_output=True, text=True, timeout=15)
+                    self.assertEqual(done.returncode, 0, f"{sample}: {done.stdout} {done.stderr}")
+                    self.assertRegex(done.stdout, r"^ok tokens=\d+ fns=\d+ records=\d+ enums=\d+ pipelines=\d+")
+                bad = Path(tmp) / "bad.lf"
+                for invalid in ('fn broken() -> Int32 { let x = "unfinished', '/* unfinished', 'fn broken() -> Int32 { return (1] }', 'unexpected'):
+                    bad.write_text(invalid, encoding="utf-8")
+                    done = subprocess.run([str(exe), str(bad)], capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertRegex(done.stdout, r"err line=\d+")
+                self.assertNotEqual(subprocess.run([str(exe)], capture_output=True, timeout=10).returncode, 0)
+
+    def test_text_slice_in_concurrent_ssa_worker(self):
+        from lanflow.compiler import build_native_source
+
+        source = '''
+        fn worker(ch: Channel<Int32>) -> Unit effects {concurrency} {
+            let part: Text = text_slice("éx", 0, 2)
+            send(ch, text_len(part) + text_byte_at(part, 1))
+            return
+        }
+        fn main() -> Int32 effects {concurrency} {
+            let ch: Channel<Int32> = channel(1)
+            spawn { worker(ch) }
+            return recv(ch) - 171
+        }
+        '''
+        self.assertEqual(run_source(source), 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            for via_ssa in (False, True):
+                exe = build_native_source(source, Path(tmp) / ("ssa.exe" if via_ssa else "ast.exe"), via_ssa=via_ssa)
+                self.assertEqual(subprocess.run([str(exe)], capture_output=True, timeout=15).returncode, 0)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from .backend import _CEmitter, _sanitize_c_id
 from .errors import LanFlowError
 from .ir import IRBlock, IRFunction, IRInstruction, IRModule, _PURE_OPS, lower_to_ssa, optimize_ssa
 from .monomorph import monomorphize_program
+from .native_stdlib import NATIVE_BUILTINS
 from .typesys import ANY, BOOL, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type
 
 
@@ -98,6 +99,9 @@ class _SSAC11Emitter:
         self.stackless_tasks: set[str] = {
             name for name, tfn in self.task_map.items() if self._can_lower_stackless(tfn)
         }
+        self.ce.uses_reactor = bool(self.stackless_tasks and self.ce.native_builtins & {
+            "sleep_ms", "tcp_accept", "tcp_read", "tcp_write",
+        })
 
     def _next_tmp(self, prefix: str = "_st_") -> str:
         self.tmp_counter += 1
@@ -127,7 +131,7 @@ class _SSAC11Emitter:
                     return False
                 if op.startswith("call ") and op[5:] in self.extern_names:
                     return False
-                if op in {"call recv", "call send", "conc.await"}:
+                if op in {"call recv", "call send", "conc.await", "call sleep_ms", "call tcp_accept", "call tcp_read", "call tcp_write"}:
                     has_suspend = True
         return has_suspend
 
@@ -321,7 +325,17 @@ class _SSAC11Emitter:
                         changed |= record(res, rt)
                     elif op.startswith("call "):
                         cname = op[5:]
-                        if cname in {"len", "py_int", "py_len", "atomic_add"}:
+                        if cname in {"now_ms", "tcp_listener_port"}:
+                            changed |= record(res, INT)
+                        elif cname == "env_get":
+                            changed |= record(res, Type("Option", (TEXT,)))
+                        elif cname in {"tcp_listen", "tcp_connect", "tcp_accept", "tcp_write"}:
+                            changed |= record(res, Type("Result", (INT, TEXT)))
+                        elif cname == "tcp_read":
+                            changed |= record(res, Type("Result", (TEXT, TEXT)))
+                        elif cname in {"sleep_ms", "tcp_close"}:
+                            changed |= record(res, UNIT)
+                        elif cname in {"len", "py_int", "py_len", "atomic_add"}:
                             if cname == "atomic_add":
                                 self.ce.uses_concurrency = True
                             changed |= record(res, INT)
@@ -484,7 +498,7 @@ class _SSAC11Emitter:
                         return True
                 if ins.op in {
                     "call py_text", "call read_file", "call text_split",
-                    "call text_replace", "call text_join", "call int_to_text", "call program_args",
+                    "call text_replace", "call text_join", "call int_to_text", "call program_args", "call text_slice",
                 }:
                     return True
                 if ins.op == "+" and len(ins.args) == 2:
@@ -540,7 +554,10 @@ class _SSAC11Emitter:
                     if dst_t == UNIT:
                         continue
                     dst_c = self._reg_var(ins.result)
-                    src_c = self._fmt_arg(val)
+                    # A variable declared on only one CFG predecessor has no
+                    # incoming value on the other edge. Its phi is dead unless
+                    # later read; use a typed zero for valid C11 in either case.
+                    src_c = f"({self.ce.ctype(dst_t)}){{0}}" if val == "None" else self._fmt_arg(val)
                     if dst_c != src_c:
                         copies.append((dst_c, src_c, self.ce.ctype(dst_t), self._resolve(dst_t) == PY_VALUE))
                     break
@@ -602,7 +619,8 @@ class _SSAC11Emitter:
             else:
                 expr_s = f'printf("%d\\n", (int)({ae}))'
         elif cname == "len":
-            expr_s = f"({fargs[0]}).len"
+            source_type = self._resolve(self._arg_type(args[0], reg_types))
+            expr_s = f"({fargs[0]}).state->len" if source_type.name == "Map" else f"({fargs[0]}).len"
         elif cname == "is_some":
             expr_s = f"({fargs[0]}).is_some"
         elif cname == "is_ok":
@@ -790,6 +808,16 @@ class _SSAC11Emitter:
         elif cname == "text_contains":
             self.ce.uses_stdlib_text = True
             expr_s = f"lf_text_contains({fargs[0]}, {fargs[1]})"
+        elif cname == "text_len":
+            self.ce.uses_text_bytes = True
+            expr_s = f"lf_text_len({fargs[0]})"
+        elif cname == "text_byte_at":
+            self.ce.uses_text_bytes = True
+            expr_s = f"lf_text_byte_at({fargs[0]}, {fargs[1]})"
+        elif cname == "text_slice":
+            self.ce.uses_text_bytes = True
+            self.ce.uses_text_slice = True
+            expr_s = f"lf_text_slice({self.ce._arena_arg()}, {fargs[0]}, {fargs[1]}, {fargs[2]})"
         elif cname == "text_split":
             self.ce.uses_stdlib_text = True
             self.ce.ctype(Type("Array", (TEXT,)))
@@ -808,6 +836,9 @@ class _SSAC11Emitter:
             self.ce.uses_program_args = True
             self.ce.ctype(Type("Array", (TEXT,)))
             expr_s = f"lf_program_args({self.ce._arena_arg()})"
+        elif cname in NATIVE_BUILTINS:
+            extra = ", 0, NULL" if cname in {"tcp_accept", "tcp_read", "tcp_write"} else ""
+            expr_s = f"lf_{cname}({', '.join(fargs)}{extra})"
         else:
             if cname in self.ce.pipelines:
                 self.ce.uses_concurrency = True
@@ -910,10 +941,27 @@ class _SSAC11Emitter:
                     continue
                 if ins.op == "field.get" and ins.args and ins.args[0] in soa_elem_info:
                     continue
+                if ins.op == "phi":
+                    continue
                 for a in ins.args:
-                    val = a.split(":", 1)[1] if (ins.op == "phi" and ":" in a) else a
+                    val = a
                     if val.startswith("%"):
                         read_regs.add(val)
+        # Phi chains created for branch-local variables can be entirely dead.
+        # Trace them only from real consumers so C11 does not declare and set
+        # unused temporaries (and so dead incoming edges stay dead).
+        changed = True
+        while changed:
+            changed = False
+            for b in blocks:
+                for ins in b.instructions:
+                    if ins.op != "phi" or ins.result not in read_regs | pinned:
+                        continue
+                    for arg in ins.args:
+                        val = arg.split(":", 1)[1] if ":" in arg else arg
+                        if val.startswith("%") and val not in read_regs:
+                            read_regs.add(val)
+                            changed = True
         active_regs = read_regs | pinned
 
         self.ce.current_return = ret_t
@@ -1193,6 +1241,33 @@ class _SSAC11Emitter:
                         body_lines.append(f"{r_lbl}:;")
                         body_lines.append(f"{ind}if (!lf_chan_try_send_{ctag}({ch_s}, {val_s})) {{")
                         body_lines.append(f"{ind}    if (lf_chan_park_send_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, {val_s})) return 1;")
+                        body_lines.append(f"{ind}}}")
+                        continue
+                    if is_stackless and cname == "sleep_ms":
+                        st_id = len(coro_states) + 1
+                        resume_label = f"_coro_resume_{st_id}"
+                        coro_states.append((st_id, resume_label))
+                        body_lines.append(f"{ind}_f->_state = {st_id};")
+                        body_lines.append(f"{ind}if (lf_sleep_ms_park({self._fmt_arg(args[0])}, &_f->_waiter, {fn.name}, _f)) return 1;")
+                        body_lines.append(f"{resume_label}:;")
+                        continue
+                    if is_stackless and cname in {"tcp_accept", "tcp_read", "tcp_write"}:
+                        st_id = len(coro_states) + 1
+                        resume_label = f"_coro_resume_{st_id}"
+                        coro_states.append((st_id, resume_label))
+                        body_lines.append(f"{ind}_f->_state = {st_id};")
+                        body_lines.append(f"{resume_label}:; {{")
+                        body_lines.append(f"{ind}    int _wouldblock_{st_id} = 0;")
+                        call_args = ", ".join(self._fmt_arg(arg) for arg in args)
+                        if dst:
+                            body_lines.append(f"{ind}    {dst} = lf_{cname}({call_args}, 1, &_wouldblock_{st_id});")
+                        else:
+                            body_lines.append(f"{ind}    (void)lf_{cname}({call_args}, 1, &_wouldblock_{st_id});")
+                        body_lines.append(f"{ind}    if (_wouldblock_{st_id}) {{")
+                        park = "lf_net_park_write" if cname == "tcp_write" else "lf_net_park_read"
+                        body_lines.append(f"{ind}        if ({park}({self._fmt_arg(args[0])}, &_f->_waiter, {fn.name}, _f)) return 1;")
+                        body_lines.append(f"{ind}        goto {resume_label};")
+                        body_lines.append(f"{ind}    }}")
                         body_lines.append(f"{ind}}}")
                         continue
                     body_lines.append(self._emit_call(ins, reg_types, dst, ind))
@@ -1658,6 +1733,8 @@ class _SSAC11Emitter:
             decls.append(f"{ind}lf_py_init();")
         if self.ce.uses_concurrency and not is_task and fn.name == "main":
             decls.append(f"{ind}lf_runtime_init();")
+        if "now_ms" in self.ce.native_builtins and not is_task and fn.name == "main":
+            decls.append(f"{ind}lf_clock_start();")
 
         if is_stackless:
             self.ce.task_defs.extend([f"static int {fn.name}(void *_raw) {{"] + decls + body_lines + ["}", ""])

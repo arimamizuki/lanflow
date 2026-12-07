@@ -1171,7 +1171,6 @@ def _fold(op: str, args: tuple[str, ...]):
 def _hoist_loop_invariants(function: IRFunction) -> None:
     """Hoist pure non-trapping loop-invariant SSA instructions into a loop's jump preheader."""
     licm_ops = (_PURE_OPS - {"/", "%"}) | {"unary.-", "unary.!", "const.text"}
-    idx_map = {b.name: i for i, b in enumerate(function.blocks)}
     for hi, header in enumerate(function.blocks):
         if not header.name.startswith("loop") or header.name.startswith(("loop_body", "loop_step", "loop_cond", "loop_exit")):
             continue
@@ -1191,8 +1190,26 @@ def _hoist_loop_invariants(function: IRFunction) -> None:
         ]
         if not backedges:
             continue
-        last_back_idx = max(idx_map[b.name] for b in backedges)
-        loop_blocks = function.blocks[hi:last_back_idx + 1]
+        # Block order is not a loop membership test: a nested if may place
+        # unrelated successor blocks between the header and a back edge.
+        preds: dict[str, set[str]] = {b.name: set() for b in function.blocks}
+        for b in function.blocks:
+            if not b.instructions:
+                continue
+            term = b.instructions[-1]
+            targets = term.args[1:3] if term.op == "br_if" else term.args[:1] if term.op == "jump" else ()
+            for target in targets:
+                if target in preds:
+                    preds[target].add(b.name)
+        members = {header.name}
+        pending = [b.name for b in backedges]
+        while pending:
+            name = pending.pop()
+            if name in members:
+                continue
+            members.add(name)
+            pending.extend(preds.get(name, ()))
+        loop_blocks = [b for b in function.blocks if b.name in members]
         changed = True
         while changed:
             changed = False

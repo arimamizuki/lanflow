@@ -12,6 +12,7 @@ from .ast import (
 )
 from .errors import LanFlowError
 from .monomorph import monomorphize_program
+from .native_stdlib import NATIVE_BUILTINS, native_headers, native_runtime
 from .typesys import ANY, BOOL, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type, TypeChecker, convert_type
 
 
@@ -87,12 +88,27 @@ class _CEmitter:
         self.uses_text_concat = False
         self.uses_stdlib_file = False
         self.uses_stdlib_text = False
+        self.uses_text_bytes = False
+        self.uses_text_slice = False
         self.uses_program_args = self._program_uses_args()
         self.py_imports = {d.alias: d for d in getattr(program, "py_imports", [])}
         self.uses_python = bool(self.py_imports)
         self.py_box_types: dict[str, Type] = {}
         self.safe_loop_indices: dict[str, set[str]] = {}
         self.uses_concurrency = self._program_uses_concurrency()
+        self.native_builtins = {
+            name for name in NATIVE_BUILTINS
+            if _node_matches(program, lambda node: isinstance(node, CallExpr)
+                             and isinstance(node.callee, NameExpr) and node.callee.name == name)
+        }
+        self.uses_net = any(name.startswith("tcp_") for name in self.native_builtins)
+        self.uses_clock = self.uses_net or bool(self.native_builtins & {"now_ms", "sleep_ms"})
+        self.uses_reactor = False
+        if self.uses_net:
+            self.ctype(Type("Result", (INT, TEXT)))
+            self.ctype(Type("Result", (TEXT, TEXT)))
+        if "env_get" in self.native_builtins:
+            self.ctype(Type("Option", (TEXT,)))
         self.channels: dict[str, Type] = {}
         self.mutexes: dict[str, Type] = {}
         self.atomics: dict[str, Type] = {}
@@ -743,6 +759,11 @@ class _CEmitter:
                 return self._emit_fn_call(expression.callee, self._resolve_type(callee_inf), expression.arguments, prelude)
             if cname == "file_cap":
                 return "0"
+            if cname in NATIVE_BUILTINS:
+                arguments = ", ".join(self.expr(arg, prelude) for arg in expression.arguments)
+                if cname in {"tcp_accept", "tcp_read", "tcp_write"}:
+                    arguments += ", 0, NULL"
+                return f"lf_{cname}({arguments})"
             if cname == "read_file":
                 self.uses_stdlib_file = True
                 self.ctype(Type("Result", (TEXT, TEXT)))
@@ -761,6 +782,17 @@ class _CEmitter:
                 s_s = self.expr(expression.arguments[0], prelude)
                 sub_s = self.expr(expression.arguments[1], prelude)
                 return f"lf_text_contains({s_s}, {sub_s})"
+            if cname == "text_len":
+                self.uses_text_bytes = True
+                return f"lf_text_len({self.expr(expression.arguments[0], prelude)})"
+            if cname == "text_byte_at":
+                self.uses_text_bytes = True
+                return f"lf_text_byte_at({self.expr(expression.arguments[0], prelude)}, {self.expr(expression.arguments[1], prelude)})"
+            if cname == "text_slice":
+                self.uses_text_bytes = True
+                self.uses_text_slice = True
+                args = [self.expr(arg, prelude) for arg in expression.arguments]
+                return f"lf_text_slice({self._arena_arg()}, {', '.join(args)})"
             if cname == "text_split":
                 self.uses_stdlib_text = True
                 self.ctype(Type("Array", (TEXT,)))
@@ -962,7 +994,11 @@ class _CEmitter:
                     return f'printf("%llu\\n", (unsigned long long)({arg_expr}))'
                 return f'printf("%d\\n", (int)({arg_expr}))'
             if cname == "len":
-                return f"({self.expr(expression.arguments[0], prelude)}).len"
+                target = expression.arguments[0]
+                value = self.expr(target, prelude)
+                if getattr(getattr(target, "inferred_type", None), "name", "") == "Map":
+                    return f"({value}).state->len"
+                return f"({value}).len"
             if cname == "some":
                 opt_t = self._expr_type(expression, expression.span)
                 self.ctype(opt_t)
@@ -1870,6 +1906,7 @@ class _CEmitter:
     def _emit_concurrency_runtime(self) -> list[str]:
         if not self.uses_concurrency:
             return []
+        grow_guard = "lf_rt_blocked && " if self.uses_reactor else ""
         return [
             "#ifdef _WIN32",
             "typedef CRITICAL_SECTION LFMutexBase;",
@@ -1940,7 +1977,8 @@ class _CEmitter:
             "static pthread_once_t lf_rt_once = PTHREAD_ONCE_INIT;",
             "static void *_lf_rt_posix_worker(void *unused);",
             "static void _lf_rt_start_worker_locked(void) {",
-            "    if (lf_rt_workers >= LF_RT_MAX_WORKERS) return; pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);",
+            "    if (lf_rt_workers >= LF_RT_MAX_WORKERS) return;",
+            "    pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);",
             "    pthread_t h; if (pthread_create(&h, &attr, _lf_rt_posix_worker, NULL) == 0) lf_rt_workers++; pthread_attr_destroy(&attr);",
             "}",
             "static void _lf_rt_init_once(void) { lf_mutex_base_init(&lf_rt_mu); lf_cond_init(&lf_rt_cv); lf_mutex_base_lock(&lf_rt_mu); for (size_t i = 0; i < 4u; i++) _lf_rt_start_worker_locked(); lf_mutex_base_unlock(&lf_rt_mu); }",
@@ -1968,7 +2006,7 @@ class _CEmitter:
             "        if (lf_rt_busy) lf_rt_busy--;",
             "        lf_rt_blocked++;",
             "    }",
-            "    if (lf_rt_head && lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
+            f"    if (lf_rt_head && {grow_guard}lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
             "    lf_cond_broadcast(&lf_rt_cv);",
             "    lf_mutex_base_unlock(&lf_rt_mu);",
             "}",
@@ -1986,7 +2024,7 @@ class _CEmitter:
             "    task->fn = fn; task->poll = poll; task->arg = arg; task->next = NULL;",
             "    lf_mutex_base_lock(&lf_rt_mu); if (lf_rt_tail) lf_rt_tail->next = task; else lf_rt_head = task; lf_rt_tail = task;",
             "    if (inc_active) atomic_fetch_add_explicit(&lf_rt_active, 1u, memory_order_acq_rel);",
-            "    if (lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
+            f"    if ({grow_guard}lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
             "    lf_cond_broadcast(&lf_rt_cv); lf_mutex_base_unlock(&lf_rt_mu);",
             "}",
             "static inline void lf_runtime_spawn(void (*fn)(void *), void *arg) { _lf_rt_enqueue(fn, NULL, arg, 1); }",
@@ -2036,7 +2074,7 @@ class _CEmitter:
         uses_heap = bool(
             self.arrays or self.maps or self.uses_text_concat
             or self.any_arena_used or self.arena_needed or self.uses_python
-            or self.uses_stdlib_file or self.uses_stdlib_text or self.uses_program_args
+            or self.uses_stdlib_file or self.uses_stdlib_text or self.uses_program_args or self.uses_text_slice
         )
         if uses_heap:
             lines.extend([
@@ -2728,10 +2766,34 @@ class _CEmitter:
             lines.append("")
         lines.extend(self._emit_cpython_boxers())
         lines.extend(self._emit_stdlib_helpers())
+        lines.extend(native_runtime(self.native_builtins, self.uses_concurrency, self.uses_reactor))
         return lines
 
     def _emit_stdlib_helpers(self) -> list[str]:
         lines: list[str] = []
+        if self.uses_text_bytes:
+            lines.extend([
+                "static inline int32_t lf_text_len(const char *s) { return (int32_t)strlen(s ? s : \"\"); }",
+                "static inline int32_t lf_text_byte_at(const char *s, int32_t idx) {",
+                "    size_t n = strlen(s ? s : \"\");",
+                "    return idx >= 0 && (size_t)idx < n ? (int32_t)(unsigned char)s[idx] : -1;",
+                "}",
+            ])
+            if self.uses_text_slice:
+                lines.extend([
+                    "static inline const char *lf_text_slice(LFArena * restrict arena, const char *s, int32_t start, int32_t end) {",
+                    "    const char *src = s ? s : \"\";",
+                    "    size_t n = strlen(src);",
+                    "    size_t lo = start < 0 ? 0u : ((size_t)start > n ? n : (size_t)start);",
+                    "    size_t hi = end < 0 ? 0u : ((size_t)end > n ? n : (size_t)end);",
+                    "    if (hi < lo) hi = lo;",
+                    "    char *out = (char *)lf_arena_alloc(arena, hi - lo + 1u);",
+                    "    if (hi > lo) memcpy(out, src + lo, hi - lo);",
+                    "    out[hi - lo] = '\\0';",
+                    "    return out;",
+                    "}",
+                ])
+            lines.append("")
         if self.uses_program_args:
             lines.extend([
                 "static int _lf_argc = 0;",
@@ -2968,6 +3030,7 @@ class _CEmitter:
                 "#include <stdatomic.h>",
             ]
             header = conc_headers + header
+        header = native_headers(self.uses_net, self.uses_clock, self.uses_concurrency, "env_get" in self.native_builtins) + header
         helper_lines = self._emit_helpers(record_defs)
         lines = (
             header
@@ -3139,6 +3202,8 @@ class _CEmitter:
                 body_lines.append("    lf_py_init();")
             if self.uses_concurrency and c_name == "main":
                 body_lines.append("    lf_runtime_init();")
+            if "now_ms" in self.native_builtins and c_name == "main":
+                body_lines.append("    lf_clock_start();")
             body_lines.extend(fn_body)
             if self.uses_concurrency and c_name == "main" and self.current_return == UNIT:
                 body_lines.append("    lf_runtime_join_all();")

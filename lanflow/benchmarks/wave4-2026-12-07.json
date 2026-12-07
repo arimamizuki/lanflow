@@ -1,0 +1,176 @@
+﻿{
+  "gcc": "D:\\c++\\bin\\gcc.EXE",
+  "W1_interp_50k": {
+    "median_ms": 97.834,
+    "min_ms": 93.213,
+    "max_ms": 98.879,
+    "result": 175000
+  },
+  "W2_map_interp_300": {
+    "median_ms": 2.447,
+    "min_ms": 2.384,
+    "max_ms": 3.063,
+    "result": 300
+  },
+  "W3_channel_2000": {
+    "median_ms": 24.749,
+    "min_ms": 17.327,
+    "max_ms": 30.083,
+    "result": 2000
+  },
+  "W4_frontend_check_ms": {
+    "median_ms": 1.402,
+    "min_ms": 1.334,
+    "max_ms": 2.113,
+    "result": null
+  },
+  "W4_parse_ms": {
+    "median_ms": 0.639,
+    "min_ms": 0.558,
+    "max_ms": 0.695,
+    "result": null
+  },
+  "W9_bootstrap_parse": {
+    "source": "D:\\autoCompileFuzz\\lanflow\\bootstrap\\lanflow_front.lf",
+    "source_bytes": 10549,
+    "host_parse_source": {
+      "median_ms": 16.301,
+      "min_ms": 13.285,
+      "max_ms": 21.673,
+      "result": null
+    },
+    "native_single_run": {
+      "exe": "D:\\autoCompileFuzz\\lanflow\\bootstrap\\lanflow_front.exe",
+      "elapsed_ms": 19.856,
+      "exit_code": 0,
+      "stdout": "ok tokens=2931 fns=15 records=2 enums=0 pipelines=0",
+      "stderr": ""
+    }
+  },
+  "W1_c11_100M_O3": {
+    "median_ms": 24.975,
+    "min_ms": 20.818,
+    "max_ms": 34.7,
+    "exit_code": 0,
+    "stdout": "350000000"
+  },
+  "W1_c11_bounds_elim_O3": {
+    "median_ms": 15.704,
+    "min_ms": 14.29,
+    "max_ms": 30.232,
+    "exit_code": 0,
+    "stdout": "27200000"
+  },
+  "W1_ssa_c11_100M_O3": {
+    "median_ms": 23.266,
+    "min_ms": 20.604,
+    "max_ms": 24.514,
+    "exit_code": 0,
+    "stdout": "350000000"
+  },
+  "W1_ssa_c11_bounds_elim_O3": {
+    "median_ms": 14.326,
+    "min_ms": 12.009,
+    "max_ms": 17.296,
+    "exit_code": 0,
+    "stdout": "27200000"
+  },
+  "W2_c11_map_300_O3": {
+    "median_ms": 14.019,
+    "min_ms": 12.619,
+    "max_ms": 15.413,
+    "exit_code": 300,
+    "stdout": ""
+  },
+  "W2_c11_hash_heavy_O3": {
+    "median_ms": 14.832,
+    "min_ms": 11.66,
+    "max_ms": 16.271,
+    "exit_code": 0,
+    "stdout": "119980000"
+  },
+  "W3_c11_channel_50k_O3": {
+    "median_ms": 27.26,
+    "min_ms": 20.882,
+    "max_ms": 33.789,
+    "exit_code": 0,
+    "stdout": "50000"
+  },
+  "W3_ssa_c11_channel_50k_O3": {
+    "median_ms": 30.189,
+    "min_ms": 25.629,
+    "max_ms": 35.726,
+    "exit_code": 0,
+    "stdout": "50000"
+  },
+  "W5_aos_bigrecord_64_O3": {
+    "median_ms": 67.117,
+    "min_ms": 64.668,
+    "max_ms": 69.368,
+    "exit_code": 0,
+    "stdout": "-915767296"
+  },
+  "W5_ssa_opt1_aos_64_O3": {
+    "median_ms": 65.256,
+    "min_ms": 64.319,
+    "max_ms": 67.089,
+    "exit_code": 0,
+    "stdout": "-915767296"
+  },
+  "W5_ssa_opt2_autosoa_64_O3": {
+    "median_ms": 42.368,
+    "min_ms": 41.734,
+    "max_ms": 45.207,
+    "exit_code": 0,
+    "stdout": "-915767296"
+  },
+  "W6_ast_arena_arr_O3": {
+    "median_ms": 92.859,
+    "min_ms": 92.258,
+    "max_ms": 99.844,
+    "exit_code": 0,
+    "stdout": "2070514880"
+  },
+  "W6_ssa_opt1_arena_arr_O3": {
+    "median_ms": 93.128,
+    "min_ms": 90.227,
+    "max_ms": 111.986,
+    "exit_code": 0,
+    "stdout": "2070514880"
+  },
+  "W6_ssa_opt2_stack_arr_O3": {
+    "median_ms": 15.92,
+    "min_ms": 14.053,
+    "max_ms": 19.96,
+    "exit_code": 0,
+    "stdout": "2070514880"
+  },
+  "W7_pipeline_c11_O3": {
+    "median_ms": 28.159,
+    "min_ms": 23.483,
+    "max_ms": 47.902,
+    "exit_code": 0,
+    "stdout": "150025000"
+  },
+  "W7_pipeline_ssa_O3": {
+    "median_ms": 24.818,
+    "min_ms": 20.669,
+    "max_ms": 46.617,
+    "exit_code": 0,
+    "stdout": "150025000"
+  },
+  "W8_coro_pool_O3": {
+    "median_ms": 28.802,
+    "min_ms": 17.139,
+    "max_ms": 40.911,
+    "exit_code": 0,
+    "stdout": "26000"
+  },
+  "W8_ssa_stackless_coro_O3": {
+    "median_ms": 30.706,
+    "min_ms": 25.437,
+    "max_ms": 35.261,
+    "exit_code": 0,
+    "stdout": "26000"
+  }
+}

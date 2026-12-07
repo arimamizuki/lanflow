@@ -66,6 +66,8 @@ CANCEL_TOKEN = Type("CancelToken")
 FFI_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT, UNIT, PY_VALUE} | UINT_TYPES
 COMPTIME_RESULT_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT} | UINT_TYPES
 COMPTIME_IMPURE_BUILTINS = {
+    "now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept",
+    "tcp_connect", "tcp_read", "tcp_write", "tcp_close",
     "print", "channel", "send", "recv", "recv_cancel", "select", "close", "mutex", "lock", "unlock",
     "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add",
     "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "program_args",
@@ -1057,16 +1059,39 @@ class TypeChecker:
             "read_file": FunctionType((Type("FileCap"), TEXT), Type("Result", (TEXT, TEXT))),
             "write_file": FunctionType((Type("FileCap"), TEXT, TEXT), Type("Result", (UNIT, TEXT))),
             "text_contains": FunctionType((TEXT, TEXT), BOOL),
+            "text_len": FunctionType((TEXT,), INT),
+            "text_byte_at": FunctionType((TEXT, INT), INT),
+            "text_slice": FunctionType((TEXT, INT, INT), TEXT),
             "text_split": FunctionType((TEXT, TEXT), Type("Array", (TEXT,))),
             "text_replace": FunctionType((TEXT, TEXT, TEXT), TEXT),
             "text_join": FunctionType((Type("Array", (TEXT,)), TEXT), TEXT),
             "int_to_text": FunctionType((INT,), TEXT),
             "program_args": FunctionType((), Type("Array", (TEXT,))),
+            "now_ms": FunctionType((), INT),
+            "sleep_ms": FunctionType((INT,), UNIT),
+            "env_get": FunctionType((TEXT,), Type("Option", (TEXT,))),
+            "tcp_listen": FunctionType((TEXT, INT), Type("Result", (INT, TEXT))),
+            "tcp_listener_port": FunctionType((INT,), INT),
+            "tcp_accept": FunctionType((INT,), Type("Result", (INT, TEXT))),
+            "tcp_connect": FunctionType((TEXT, INT), Type("Result", (INT, TEXT))),
+            "tcp_read": FunctionType((INT, INT), Type("Result", (TEXT, TEXT))),
+            "tcp_write": FunctionType((INT, TEXT), Type("Result", (INT, TEXT))),
+            "tcp_close": FunctionType((INT,), UNIT),
             "map_get": FunctionType((Type("Map", (ANY, ANY)), ANY), Type("Option", (ANY,))),
             "map_contains": FunctionType((Type("Map", (ANY, ANY)), ANY), BOOL),
         }
         if name in builtin:
             builtin_effects = {
+                "now_ms": "io",
+                "sleep_ms": "concurrency",
+                "env_get": "io",
+                "tcp_listen": "io",
+                "tcp_listener_port": "io",
+                "tcp_accept": "io",
+                "tcp_connect": "io",
+                "tcp_read": "io",
+                "tcp_write": "io",
+                "tcp_close": "io",
                 "print": "io",
                 "channel": "concurrency",
                 "send": "concurrency",
@@ -1094,6 +1119,8 @@ class TypeChecker:
             if len(expression.arguments) != len(signature.params):
                 raise LanFlowError(f"{name} expects {len(signature.params)} arguments", expression.span)
             actuals = [self._expr(arg, env) for arg in expression.arguments]
+            if name == "len" and actuals[0].name == "Map":
+                return INT
             if name == "select":
                 actual = actuals[0]
                 if actual.name == "Channel" and len(actual.args) == 1:

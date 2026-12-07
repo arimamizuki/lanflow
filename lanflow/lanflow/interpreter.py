@@ -4,6 +4,9 @@ from collections import deque
 import random
 import threading
 import importlib
+import os
+import socket
+import time
 from pathlib import Path
 from dataclasses import dataclass
 
@@ -237,6 +240,9 @@ class Environment:
 
 class Interpreter:
     def __init__(self, program, seed: int | None = None):
+        self._started = time.monotonic_ns()
+        self._sockets: dict[int, socket.socket] = {}
+        self._socket_lock = threading.Lock()
         self.program = {fn.name: fn for fn in program.functions}
         self.stages = {stage.name: stage for stage in getattr(program, "stages", [])}
         self.pipelines = {pipeline.name: pipeline for pipeline in getattr(program, "pipelines", [])}
@@ -258,6 +264,69 @@ class Interpreter:
                 self.py_modules[decl.alias] = importlib.import_module(decl.module)
             except Exception as error:
                 raise LanFlowError(f"cannot import Python module {decl.module}: {error}") from error
+
+    def _store_socket(self, sock: socket.socket) -> int:
+        with self._socket_lock:
+            for handle in range(1, 4096):
+                if handle not in self._sockets:
+                    self._sockets[handle] = sock
+                    return handle
+        sock.close()
+        return 0
+
+    def _tcp_call(self, name: str, arguments: list[object]):
+        sock = None
+        owned = None
+        try:
+            if name in {"tcp_listen", "tcp_connect"}:
+                host, port = arguments
+                if not 0 <= port <= 65535:
+                    return ResultValue(False, f"{name} failed")
+                owned = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                if name == "tcp_listen":
+                    owned.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    owned.bind((host, port))
+                    owned.listen(socket.SOMAXCONN)
+                else:
+                    owned.connect((host, port))
+                handle = self._store_socket(owned)
+                owned = None
+                return ResultValue(True, handle) if handle else ResultValue(False, "socket table full")
+            with self._socket_lock:
+                if name == "tcp_close":
+                    sock = self._sockets.pop(arguments[0], None)
+                else:
+                    sock = self._sockets.get(arguments[0])
+            if name == "tcp_close":
+                if sock is not None:
+                    sock.close()
+                return None
+            if name == "tcp_listener_port":
+                return sock.getsockname()[1] if sock is not None else 0
+            if name == "tcp_read" and arguments[1] <= 0:
+                return ResultValue(False, "tcp_read failed")
+            if sock is None:
+                return ResultValue(False, f"{name} failed")
+            if name == "tcp_accept":
+                owned, _peer = sock.accept()
+                handle = self._store_socket(owned)
+                owned = None
+                return ResultValue(True, handle) if handle else ResultValue(False, "socket table full")
+            if name == "tcp_read":
+                payload = sock.recv(arguments[1])
+                if b"\0" in payload:
+                    return ResultValue(False, "tcp_read failed")
+                try:
+                    return ResultValue(True, payload.decode("utf-8"))
+                except UnicodeDecodeError:
+                    return ResultValue(False, "tcp_read failed")
+            if name == "tcp_write":
+                return ResultValue(True, sock.send(arguments[1].encode("utf-8")))
+        except (OSError, OverflowError, ValueError):
+            if owned is not None:
+                owned.close()
+            return 0 if name == "tcp_listener_port" else None if name == "tcp_close" else ResultValue(False, f"{name} failed")
+        raise LanFlowError(f"unknown socket builtin {name}")
 
     def _poll_channels(self, channels: list[Channel]):
         if not channels:
@@ -473,6 +542,18 @@ class Interpreter:
             return arguments[0].event.is_set()
         if name == "file_cap":
             return CapabilityValue("FileCap")
+        if name == "now_ms":
+            elapsed = (time.monotonic_ns() - self._started) // 1_000_000
+            return (elapsed + 2**31) % 2**32 - 2**31
+        if name == "sleep_ms":
+            if arguments[0] > 0:
+                time.sleep(arguments[0] / 1000)
+            return None
+        if name == "env_get":
+            value = os.environ.get(arguments[0])
+            return OptionValue(value is not None, value)
+        if name.startswith("tcp_"):
+            return self._tcp_call(name, arguments)
         if name == "read_file":
             if not isinstance(arguments[0], CapabilityValue) or arguments[0].name != "FileCap":
                 raise LanFlowError("read_file requires FileCap")
@@ -490,6 +571,17 @@ class Interpreter:
                 return ResultValue(False, str(error))
         if name == "text_contains":
             return str(arguments[1]) in str(arguments[0])
+        if name == "text_len":
+            return len(arguments[0].encode("utf-8", errors="surrogateescape"))
+        if name == "text_byte_at":
+            raw = arguments[0].encode("utf-8", errors="surrogateescape")
+            idx = arguments[1]
+            return raw[idx] if 0 <= idx < len(raw) else -1
+        if name == "text_slice":
+            raw = arguments[0].encode("utf-8", errors="surrogateescape")
+            start = max(0, min(len(raw), arguments[1]))
+            end = max(0, min(len(raw), arguments[2]))
+            return raw[start:max(start, end)].decode("utf-8", errors="surrogateescape")
         if name == "text_split":
             s = str(arguments[0])
             sep = str(arguments[1])
@@ -1153,7 +1245,7 @@ class Interpreter:
                 return self._call_method(method, [receiver, *args])
             if isinstance(expression.callee, NameExpr):
                 if (expression.callee.name in self.program
-                        or expression.callee.name in {"print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
+                        or expression.callee.name in {"now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect", "tcp_read", "tcp_write", "tcp_close", "print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_len", "text_byte_at", "text_slice", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
                     return self._call(expression.callee.name, args)
                 callee = self._expr(expression.callee, env)
                 if isinstance(callee, FunctionValue):

@@ -1,4 +1,4 @@
-"""Reproducible LanFlow performance benchmark runner (W1-W4)."""
+"""Reproducible LanFlow performance benchmark runner (W1-W9)."""
 
 from __future__ import annotations
 
@@ -301,6 +301,20 @@ def main() -> int:
     report["W3_channel_2000"] = _measure_ms(lambda: run_source(W3_SOURCE), runs=5)
     report["W4_frontend_check_ms"] = _measure_ms(lambda: (check_source(W2_SOURCE), None)[1], runs=5)
     report["W4_parse_ms"] = _measure_ms(lambda: (parse_source(W2_SOURCE), None)[1], runs=5)
+    front_source = ROOT / "bootstrap" / "lanflow_front.lf"
+    if front_source.exists():
+        source = front_source.read_text(encoding="utf-8")
+        w9: dict = {"source": str(front_source), "source_bytes": len(source.encode("utf-8"))}
+        w9["host_parse_source"] = _measure_ms(lambda: (parse_source(source), None)[1], runs=5)
+        native = next((p for p in (ROOT / "bootstrap" / "lanflow_front.exe", ROOT / "bootstrap" / "lanflow_front_ssa.exe", ROOT / "bootstrap" / "lanflow_front_ast.exe") if p.exists()), None)
+        if native is not None:
+            t0 = time.perf_counter()
+            done = subprocess.run([str(native), str(front_source)], capture_output=True, text=True, timeout=30)
+            w9["native_single_run"] = {
+                "exe": str(native), "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "exit_code": done.returncode, "stdout": done.stdout.strip(), "stderr": done.stderr.strip(),
+            }
+        report["W9_bootstrap_parse"] = w9
 
     if gcc:
         report["W1_c11_100M_O3"] = _compile_and_bench_c11(W1_C11_HEAVY, gcc, runs=5)

@@ -1,0 +1,234 @@
+// A self-hosted, streaming LanFlow lexer and structural recursive-descent parser.
+record Tok { kind: Int32, text: Text, next: Int32, line: Int32, next_line: Int32 }
+record State { source: Text, pos: Int32, line: Int32, kind: Int32, word: Text, at: Int32, count: Int32, bad: Int32, fns: Int32, records: Int32, enums: Int32, pipelines: Int32 }
+
+fn letter(c: Int32) -> Bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+}
+fn digit(c: Int32) -> Bool { return c >= 48 && c <= 57 }
+fn ident(c: Int32) -> Bool { return letter(c) || digit(c) }
+fn hex(c: Int32) -> Bool { return digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+fn keyword(w: Text) -> Bool {
+    return w == "fn" || w == "async" || w == "let" || w == "var" || w == "record" || w == "enum" || w == "interface" || w == "impl" || w == "stage" || w == "pipeline" || w == "if" || w == "else" || w == "for" || w == "while" || w == "match" || w == "return" || w == "spawn" || w == "await" || w == "import" || w == "py_import" || w == "extern" || w == "type" || w == "module" || w == "capacity" || w == "effects" || w == "const"
+}
+fn tok(kind: Int32, src: Text, start: Int32, end: Int32, line: Int32, next_line: Int32) -> Tok {
+    return Tok { kind: kind, text: text_slice(src, start, end), next: end, line: line, next_line: next_line }
+}
+fn scan(src: Text, begin: Int32, begin_line: Int32) -> Tok {
+    let n: Int32 = text_len(src)
+    var i: Int32 = begin
+    var line: Int32 = begin_line
+    while i < n {
+        let c: Int32 = text_byte_at(src, i)
+        let d: Int32 = text_byte_at(src, i + 1)
+        if c == 32 || c == 9 || c == 13 { i = i + 1 }
+        else if c == 10 { line = line + 1 i = i + 1 }
+        else if c == 47 && d == 47 {
+            i = i + 2
+            while i < n && text_byte_at(src, i) != 10 { i = i + 1 }
+        }
+        else if c == 47 && d == 42 {
+            let opened: Int32 = line
+            i = i + 2
+            while i < n && !(text_byte_at(src, i) == 42 && text_byte_at(src, i + 1) == 47) {
+                if text_byte_at(src, i) == 10 { line = line + 1 }
+                i = i + 1
+            }
+            if i >= n { return tok(-1, src, i, i, opened, line) }
+            i = i + 2
+        }
+        else { break }
+    }
+    if i >= n { return tok(0, src, n, n, line, line) }
+    let start: Int32 = i
+    let start_line: Int32 = line
+    let c: Int32 = text_byte_at(src, i)
+    if letter(c) {
+        i = i + 1
+        while ident(text_byte_at(src, i)) { i = i + 1 }
+        if keyword(text_slice(src, start, i)) { return tok(5, src, start, i, start_line, line) }
+        return tok(1, src, start, i, start_line, line)
+    }
+    if digit(c) {
+        i = i + 1
+        if c == 48 && (text_byte_at(src, i) == 120 || text_byte_at(src, i) == 88) {
+            i = i + 1
+            if !hex(text_byte_at(src, i)) { return tok(-1, src, start, i, line, line) }
+            while hex(text_byte_at(src, i)) { i = i + 1 }
+        } else {
+            while digit(text_byte_at(src, i)) { i = i + 1 }
+            if text_byte_at(src, i) == 46 && digit(text_byte_at(src, i + 1)) {
+                i = i + 1
+                while digit(text_byte_at(src, i)) { i = i + 1 }
+            }
+            if text_byte_at(src, i) == 101 || text_byte_at(src, i) == 69 {
+                i = i + 1
+                if text_byte_at(src, i) == 43 || text_byte_at(src, i) == 45 { i = i + 1 }
+                if !digit(text_byte_at(src, i)) { return tok(-1, src, start, i, line, line) }
+                while digit(text_byte_at(src, i)) { i = i + 1 }
+            }
+        }
+        return tok(2, src, start, i, start_line, line)
+    }
+    if c == 39 {
+        i = i + 1
+        if i >= n || text_byte_at(src, i) == 10 { return tok(-1, src, start, i, start_line, line) }
+        if text_byte_at(src, i) == 92 { i = i + 2 } else { i = i + 1 }
+        if text_byte_at(src, i) != 39 { return tok(-1, src, start, i, start_line, line) }
+        return tok(3, src, start, i + 1, start_line, line)
+    }
+    if c == 34 {
+        i = i + 1
+        while i < n && text_byte_at(src, i) != c {
+            let b: Int32 = text_byte_at(src, i)
+            if b == 10 || b == 13 { return tok(-1, src, start, i, start_line, line) }
+            if b == 92 {
+                i = i + 1
+                if i >= n || text_byte_at(src, i) == 10 { return tok(-1, src, start, i, start_line, line) }
+            }
+            i = i + 1
+        }
+        if i >= n { return tok(-1, src, start, i, start_line, line) }
+        return tok(3, src, start, i + 1, start_line, line)
+    }
+    let pair: Text = text_slice(src, i, i + 2)
+    if pair == "->" || pair == "=>" || pair == "==" || pair == "!=" || pair == "<=" || pair == ">=" || pair == "&&" || pair == "||" || pair == ".." || pair == "<<" || pair == ">>" || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/=" || pair == "%=" {
+        return tok(4, src, start, i + 2, start_line, line)
+    }
+    if c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 61 || c == 60 || c == 62 || c == 33 || c == 63 || c == 38 || c == 124 || c == 94 || c == 40 || c == 41 || c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 59 || c == 46 {
+        return tok(4, src, start, i + 1, start_line, line)
+    }
+    return tok(-1, src, start, i, start_line, line)
+}
+fn advance(input: State) -> State {
+    var s: State = input
+    let t: Tok = scan(s.source, s.pos, s.line)
+    s.pos = t.next
+    s.line = t.next_line
+    s.at = t.line
+    s.word = t.text
+    s.kind = t.kind
+    if t.kind > 0 { s.count = s.count + 1 }
+    if t.kind < 0 { s.bad = t.line }
+    return s
+}
+fn fail(input: State) -> State { var s: State = input s.bad = s.at return s }
+fn binding(input: State) -> State {
+    var s: State = advance(input)
+    if s.kind != 1 { return fail(s) }
+    s = advance(s)
+    while s.kind != 0 && s.word != "=" && s.word != "}" && s.word != ")" && s.word != "]" {
+        s = advance(s)
+    }
+    if s.word != "=" { return fail(s) }
+    s = advance(s)
+    if s.kind == 0 || s.word == "}" || s.word == ")" || s.word == "]" || s.word == ";" { return fail(s) }
+    return s
+}
+fn group(input: State, closer: Text) -> State {
+    var s: State = input
+    while s.bad == 0 && s.kind != 0 && s.word != closer {
+        let opening: Text = s.word
+        if opening == "let" || opening == "var" || opening == "const" { s = binding(s) }
+        else if opening == "{" || opening == "(" || opening == "[" {
+            let ender: Text = if opening == "{" { "}" } else { if opening == "(" { ")" } else { "]" } }
+            s = advance(s)
+            s = group(s, ender)
+        } else if opening == "}" || opening == ")" || opening == "]" { return fail(s) }
+        else { s = advance(s) }
+    }
+    if s.bad != 0 { return s }
+    if s.word != closer { return fail(s) }
+    return advance(s)
+}
+fn named_block(input: State) -> State {
+    var s: State = input
+    s = advance(s)
+    if s.kind != 1 { return fail(s) }
+    s = advance(s)
+    if s.word == "<" {
+        s = advance(s)
+        while s.kind != 0 && s.word != ">" { s = advance(s) }
+        if s.word != ">" { return fail(s) }
+        s = advance(s)
+    }
+    if s.word != "{" { return fail(s) }
+    return group(advance(s), "}")
+}
+fn function(input: State) -> State {
+    var s: State = input
+    s = advance(s)
+    if s.kind != 1 { return fail(s) }
+    s = advance(s)
+    if s.word == "<" {
+        s = advance(s)
+        while s.kind != 0 && s.word != ">" { s = advance(s) }
+        if s.word != ">" { return fail(s) }
+        s = advance(s)
+    }
+    if s.word != "(" { return fail(s) }
+    s = group(advance(s), ")")
+    if s.bad != 0 || s.word != "->" { return fail(s) }
+    s = advance(s)
+    if s.kind != 1 && s.word != "&" { return fail(s) }
+    var saw_type: Bool = false
+    while s.kind != 0 && s.bad == 0 {
+        if s.word == "{" {
+            if !saw_type { return fail(s) }
+            let body: State = group(advance(s), "}")
+            if body.bad != 0 { return body }
+            // effects {io} precedes the function body.
+            if s.word == "{" && body.word == "{" { return group(advance(body), "}") }
+            return body
+        }
+        if s.word == "(" || s.word == "[" {
+            let close: Text = if s.word == "(" { ")" } else { "]" }
+            s = group(advance(s), close)
+        } else {
+            if s.kind == 1 { saw_type = true }
+            s = advance(s)
+        }
+    }
+    return fail(s)
+}
+fn parse(src: Text) -> State {
+    var s: State = State { source: src, pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0 }
+    s = advance(s)
+    while s.kind != 0 && s.bad == 0 {
+        if s.word == "async" { s = advance(s) }
+        if s.word == "fn" { s.fns = s.fns + 1 s = function(s) }
+        else if s.word == "record" { s.records = s.records + 1 s = named_block(s) }
+        else if s.word == "enum" { s.enums = s.enums + 1 s = named_block(s) }
+        else if s.word == "pipeline" { s.pipelines = s.pipelines + 1 s = named_block(s) }
+        else if s.word == "interface" || s.word == "impl" || s.word == "stage" {
+            s = advance(s)
+            if s.kind != 1 { return fail(s) }
+            while s.kind != 0 && s.word != "{" {
+                if s.word == "(" { s = group(advance(s), ")") }
+                else { s = advance(s) }
+            }
+            if s.word != "{" { return fail(s) }
+            s = group(advance(s), "}")
+            if s.word == "{" { s = group(advance(s), "}") }
+        }
+        else if s.word == "import" || s.word == "py_import" || s.word == "module" || s.word == "type" || s.word == "extern" {
+            let declaration_line: Int32 = s.at
+            s = advance(s)
+            if s.kind == 0 { return fail(s) }
+            while s.kind != 0 && s.at == declaration_line { s = advance(s) }
+        }
+        else { return fail(s) }
+    }
+    return s
+}
+fn main() -> Int32 effects {io} {
+    let args: Array<Text> = program_args()
+    if len(args) == 0 { print("usage: lanflow_front <file.lf>") return 2 }
+    let cap: FileCap = file_cap()
+    let result: Result<Text, Text> = read_file(cap, args[0])
+    if !is_ok(result) { print("err line=1") return 1 }
+    let s: State = parse(unwrap(result))
+    if s.bad != 0 { print("err line=" + int_to_text(s.bad)) return 1 }
+    print("ok tokens=" + int_to_text(s.count) + " fns=" + int_to_text(s.fns) + " records=" + int_to_text(s.records) + " enums=" + int_to_text(s.enums) + " pipelines=" + int_to_text(s.pipelines))
+    return 0
+}
