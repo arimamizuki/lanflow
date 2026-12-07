@@ -3083,6 +3083,48 @@ class Phase7BToolchainTests(unittest.TestCase):
             self.assertEqual(cli_main(["cache", "clear", str(cache_dir)]), 0)
             self.assertEqual(cache.stats().entries, 0)
 
+    def test_incremental_cache_separates_debug_link_libraries_and_source_name(self):
+        from lanflow.cache import IncrementalCache
+        from lanflow.compiler import build_native_file, build_native_source
+
+        source = "fn main() -> Int32 { return 7 }\n"
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            cache = IncrementalCache(root / "cache")
+            base_key = cache.make_key(source=source)
+            self.assertNotEqual(base_key, cache.make_key(source=source, debug_info=True))
+            self.assertNotEqual(base_key, cache.make_key(source=source, link_libs=["m"]))
+            self.assertNotEqual(
+                cache.make_key(source=source, debug_info=True, source_name="first.lf"),
+                cache.make_key(source=source, debug_info=True, source_name="second.lf"),
+            )
+            self.assertEqual(base_key, cache.make_key(source=source))
+            exe = root / "app.exe"
+            build_native_source(source, exe, cache=cache)
+            self.assertEqual((cache.hits, cache.misses), (0, 1))
+            build_native_source(source, exe, cache=cache)
+            self.assertEqual((cache.hits, cache.misses), (1, 1))
+            build_native_source(source, exe, cache=cache, debug_info=True, source_name="first.lf")
+            self.assertEqual((cache.hits, cache.misses), (1, 2))
+            build_native_source(source, exe, cache=cache, debug_info=True, source_name="first.lf")
+            self.assertEqual((cache.hits, cache.misses), (2, 2))
+            build_native_source(source, exe, cache=cache, debug_info=True, source_name="second.lf")
+            self.assertEqual((cache.hits, cache.misses), (2, 3))
+            build_native_source(source, exe, cache=cache, link_libs=["m"])
+            self.assertEqual((cache.hits, cache.misses), (2, 4))
+            build_native_source(source, exe, cache=cache, link_libs=["m"])
+            self.assertEqual((cache.hits, cache.misses), (3, 4))
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 7)
+
+            app = root / "app.lf"
+            app.write_text(source, encoding="utf-8")
+            build_native_file(app, exe, cache=cache)
+            build_native_file(app, exe, cache=cache)
+            build_native_file(app, exe, cache=cache, debug_info=True)
+            build_native_file(app, exe, cache=cache, link_libs=["m"])
+            self.assertEqual((cache.hits, cache.misses), (4, 7))
+            self.assertEqual(subprocess.run([str(exe)]).returncode, 7)
+
     def test_formatter_idempotence_syntax_preservation_and_cli(self):
         from lanflow.cli import main as cli_main
         from lanflow.formatter import format_source
@@ -3114,6 +3156,26 @@ class Phase7BToolchainTests(unittest.TestCase):
             self.assertEqual(cli_main(["fmt", "--check", str(f)]), 1)
             self.assertEqual(cli_main(["fmt", str(f)]), 0)
             self.assertEqual(cli_main(["fmt", "--check", str(f)]), 0)
+
+    def test_formatter_preserves_trailing_comments_and_refuses_block_comments(self):
+        from lanflow.cli import main as cli_main
+        from lanflow.formatter import format_source
+
+        source = 'fn main() -> Int32 {\n    let url: Text = "https://example.test/a//b" // keep url\n    return 3 // keep return\n}\n'
+        formatted = format_source(source)
+        self.assertIn('let url: Text = "https://example.test/a//b" // keep url', formatted)
+        self.assertIn('return 3 // keep return', formatted)
+        self.assertEqual(format_source(formatted), formatted)
+        self.assertEqual(run_source(formatted), 3)
+
+        blocked = "fn main() -> Int32 { /* block */ return 3 }\n"
+        with self.assertRaisesRegex(LanFlowError, "refusing to drop block"):
+            format_source(blocked)
+        with TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "blocked.lf"
+            path.write_text(blocked, encoding="utf-8")
+            self.assertEqual(cli_main(["fmt", str(path)]), 1)
+            self.assertEqual(path.read_text(encoding="utf-8"), blocked)
 
     def test_lsp_server_lifecycle_diagnostics_hover_completion_formatting_and_stdio(self):
         from lanflow.lsp import LspServer

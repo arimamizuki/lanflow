@@ -332,7 +332,8 @@ def main() -> int:
         report["W6_ssa_opt1_arena_arr_O3"] = _compile_and_bench_c11(W6_STACK_ARRAY_SOURCE, gcc, runs=5, via_ssa=True, optimize=1)
         report["W6_ssa_opt2_stack_arr_O3"] = _compile_and_bench_c11(W6_STACK_ARRAY_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
         report["W7_pipeline_c11_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=False)
-        report["W7_pipeline_ssa_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
+        # Stage/pipeline topology generation currently reuses the AST C11 emitter.
+        report["W7_pipeline_via_ssa_fallback_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
         report["W8_coro_pool_O3"] = _compile_and_bench_c11(W8_CORO_SOURCE, gcc, runs=5, via_ssa=False)
         report["W8_ssa_stackless_coro_O3"] = _compile_and_bench_c11(W8_CORO_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 
 from .ast import (
@@ -66,12 +67,15 @@ from .ast import (
     WhileStmt,
 )
 from .lexer import Lexer
+from .errors import LanFlowError
 from .parser import Parser
 
 
-def _extract_line_comments(source: str) -> dict[int, list[str]]:
-    """Collect standalone or trailing ``//`` comments indexed by 1-based line number."""
+def _extract_line_comments(source: str) -> tuple[dict[int, list[str]], dict[int, list[str]], bool]:
+    """Collect ``//`` comments outside literals and detect block comments."""
     comments: dict[int, list[str]] = {}
+    trailing: dict[int, list[str]] = {}
+    has_block = False
     i = 0
     line = 1
     n = len(source)
@@ -104,9 +108,12 @@ def _extract_line_comments(source: str) -> dict[int, list[str]]:
             before = source[source.rfind("\n", 0, i) + 1 : i].strip()
             if not before:
                 comments.setdefault(line, []).append(text)
+            else:
+                trailing.setdefault(line, []).append(text)
             i = end
             continue
         if source.startswith("/*", i):
+            has_block = True
             end = source.find("*/", i + 2)
             if end == -1:
                 end = n
@@ -116,16 +123,23 @@ def _extract_line_comments(source: str) -> dict[int, list[str]]:
             i = end
             continue
         i += 1
-    return comments
+    return comments, trailing, has_block
 
 
 class _AstFormatter:
     """Canonical idempotent source formatter for parsed LanFlow ASTs."""
 
-    def __init__(self, indent_width: int = 4, comments: dict[int, list[str]] | None = None):
+    def __init__(self, indent_width: int = 4, comments: dict[int, list[str]] | None = None,
+                 trailing: dict[int, list[str]] | None = None):
         self.indent = " " * indent_width
         self.comments = dict(comments or {})
+        self.trailing = dict(trailing or {})
         self.last_comment_line = 0
+
+    def _attach_trailing(self, source_line: int, rendered: list[str]) -> list[str]:
+        if source_line in self.trailing and rendered:
+            rendered[0] += " " + " ".join(self.trailing.pop(source_line))
+        return rendered
 
     def _pop_comments_up_to(self, target_line: int, level: int) -> list[str]:
         if target_line <= 0:
@@ -158,11 +172,17 @@ class _AstFormatter:
 
     def _block(self, blk: Block, level: int) -> list[str]:
         lines: list[str] = []
-        for stmt in blk.statements:
+        for index, stmt in enumerate(blk.statements):
             span = getattr(stmt, "span", None)
             if span is not None:
                 lines.extend(self._pop_comments_up_to(span.line, level))
-            lines.extend(self._stmt(stmt, level))
+            rendered = self._stmt(stmt, level)
+            if span is not None and not any(
+                getattr(later, "span", None) is not None and later.span.line == span.line
+                for later in blk.statements[index + 1:]
+            ):
+                self._attach_trailing(span.line, rendered)
+            lines.extend(rendered)
         return lines
 
     def _stmt(self, stmt: Stmt, level: int) -> list[str]:
@@ -449,6 +469,8 @@ class _AstFormatter:
                 out.append(f"{self._fn_header(node)} {{")
                 out.extend(self._block(node.body, 1))
                 out.append("}")
+            if ln in self.trailing:
+                out[-1] = self._attach_trailing(ln, out[-1:])[0]
             if idx < len(decls) - 1:
                 out.append("")
 
@@ -483,9 +505,18 @@ _BIN_PREC = {
 
 def format_source(source: str, indent_width: int = 4) -> str:
     """Format LanFlow source text deterministically and validate syntax."""
+    comments, trailing, has_block = _extract_line_comments(source)
+    if has_block:
+        raise LanFlowError("formatter preserves standalone and trailing // comments only; refusing to drop block /* ... */ comments")
     program = Parser(Lexer(source).tokenize()).parse()
-    comments = _extract_line_comments(source)
-    return _AstFormatter(indent_width=indent_width, comments=comments).format_program(program)
+    formatter = _AstFormatter(indent_width=indent_width, comments=comments, trailing=trailing)
+    formatted = formatter.format_program(program)
+    original_comments = Counter(c for group in (*comments.values(), *trailing.values()) for c in group)
+    result_standalone, result_trailing, _ = _extract_line_comments(formatted)
+    result_comments = Counter(c for group in (*result_standalone.values(), *result_trailing.values()) for c in group)
+    if formatter.trailing or original_comments != result_comments:
+        raise LanFlowError("formatter cannot preserve all // comments; refusing to rewrite source")
+    return formatted
 
 
 def format_file(path: str | Path, *, write: bool = False, indent_width: int = 4) -> tuple[str, bool]:

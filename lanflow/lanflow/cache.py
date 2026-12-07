@@ -59,7 +59,7 @@ def _collect_source_fingerprint(entry_file: Path) -> str:
 class IncrementalCache:
     """Content-addressed disk cache for C11/LLVM/IR artifacts and native binaries."""
 
-    VERSION = "phase7b-v1"
+    VERSION = "phase14-v2"
 
     def __init__(self, cache_dir: str | Path | None = None):
         self.root = Path(cache_dir).resolve() if cache_dir is not None else (Path.cwd() / ".lanflow-cache")
@@ -90,11 +90,18 @@ class IncrementalCache:
         opt_level: int = 2,
         target: str = "native",
         extra_files: list[str | Path] | None = None,
+        link_libs: list[str] | None = None,
+        debug_info: bool = False,
+        source_name: str | None = None,
     ) -> str:
         """Compute deterministic SHA-256 build key across inputs and flags."""
         digest = hashlib.sha256()
         digest.update(self.VERSION.encode("utf-8"))
         digest.update(f"|{backend}|O{opt_level}|{target}|".encode("utf-8"))
+        digest.update(json.dumps(
+            {"link_libs": link_libs or [], "debug_info": debug_info, "source_name": source_name},
+            ensure_ascii=False, sort_keys=True,
+        ).encode("utf-8"))
         if entry_file is not None:
             digest.update(_collect_source_fingerprint(Path(entry_file)).encode("utf-8"))
         elif source is not None:

@@ -122,6 +122,7 @@ def run_file(path: str | Path) -> int:
 def emit_c11_ssa_source(source: str, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
     program = check_source(source)
     if program.stages or program.pipelines:
+        # Topology lowering currently reuses the AST C11 emitter.
         return emit_c11(program, debug_info=debug_info, source_name=source_name)
     return emit_c11_from_ssa(program, optimize=optimize, debug_info=debug_info, source_name=source_name)
 
@@ -129,6 +130,7 @@ def emit_c11_ssa_source(source: str, optimize: int = 2, debug_info: bool = False
 def emit_c11_ssa_file(path: str | Path, optimize: int = 2, debug_info: bool = False, source_name: str | None = None) -> str:
     program = check_file(path)
     if program.stages or program.pipelines:
+        # Topology lowering currently reuses the AST C11 emitter.
         return emit_c11(program, debug_info=debug_info, source_name=source_name)
     return emit_c11_from_ssa(program, optimize=optimize, debug_info=debug_info, source_name=source_name)
 
@@ -268,6 +270,9 @@ def build_native_source(
             backend=("ssa" if via_ssa else "ast") + ("-rel" if release else ""),
             opt_level=eff_opt,
             extra_files=extra_c_files,
+            link_libs=link_libs,
+            debug_info=debug_info,
+            source_name=source_name if debug_info else None,
         )
         hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
         if hit is not None:
@@ -300,6 +305,9 @@ def build_native_file(
             backend=("ssa" if via_ssa else "ast") + ("-rel" if release else ""),
             opt_level=eff_opt,
             extra_files=extra_c_files,
+            link_libs=link_libs,
+            debug_info=debug_info,
+            source_name=(source_name or str(src_path)) if debug_info else None,
         )
         hit = cache.get_binary(key, out, suffix=out.suffix or ".exe")
         if hit is not None:

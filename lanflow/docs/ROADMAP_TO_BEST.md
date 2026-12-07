@@ -16,16 +16,20 @@
 
 ---
 
-## 架构策略：流派 2 筑基 → 流派 3 双后端终局
+## 当前状态（Phase 14）与架构策略
 
-1. **现阶段（Phase 5–6）：流派 2（强前中端 → 极简 C11 + GCC/Clang）**
+Phase 14 基线通过 179 项测试。已验证的执行/编译路径为 Interpreter、FastVM、AST → C11、SSA → C11、LLVM · WASM；实际使用 GCC `-std=c11 -Wall`、Clang 23.1.7、Zig 0.14.0 和 Wasmtime 48.0.11 验证过对应测试程序。`stage`/`pipeline` 的 `--via-ssa` 拓扑代码生成仍复用 AST C11 路径，不能把 W7 回退结果当作独立 SSA 拓扑后端的性能。
+
+Phase 11–14 已加入跨函数嵌套 `async fn`、C11 `#line`/DWARF、Reactor TCP/定时器、LLVM Map/并发 ABI，以及 LanFlow 编写的词法与结构前端 `bootstrap/lanflow_front.lf`。该前端还不能取代完整的宿主解析与类型检查。Phase 15+ 的主要边界是长驻堆释放、完整 `Text`/`Bytes` 分离和完全自举。以下早期阶段保留为设计及实现历史，未列为当前阶段。
+
+1. **早期 Phase 5–6：流派 2（强前中端 → C11 + GCC/Clang）**
    - 把工程投入全部集中在前中端深度（代数类型、双向推导、借用检查、SSA 优化）与 C ABI 生态；后端继续复用 GCC `-O2/-O3`，避免陷入数万行汇编机器码重写的泥潭。
-2. **中后期（Phase 7+）：演化为流派 3（双后端）**
+2. **Phase 7–14：多执行路径与 LLVM/WASM 验证**
    - 开发期 `_FastVM`/轻量快编后端秒级试跑；发布期可选高优化 C11 或扩充 `llvm_backend.py`（解决如 M:N 协程切换、`musttail`、`noalias` 等底层原语需求）。
 
 ---
 
-## 已完成基线（Phase 1–5B，95/95 测试通过）
+## 早期基线（Phase 1–5B；当时 95/95 测试通过）
 
 - **Phase 1–4**：词法/递归下降+Pratt 解析（含完整位运算优先级）、`TypeChecker` 分支收窄与 `inferred_type` 缓存、多基本块 SSA CFG 与常量折叠/DCE、`monomorph.py` 泛型单态化 + `impl` 去虚化、`Option`/`Result`/`?`/`Tuple`/`Array`/`Text` 拼接 C11 值语义、`_FastVM`（含 `SPAWN_COMPILED`）+ `deque/Condition` 通道。
 - **Phase 5A**：开放寻址 `LFMap`（FNV-1a/位混合哈希 + 0.7 负载 `rehash`）、非逃逸函数作用域 `LFArena` 自动释放、`for i in 0..len(arr)` 越界检查消除、`restrict` 提示及 record/泛型辅助类型拓扑排序。
@@ -33,7 +37,7 @@
 
 ---
 
-## Phase 6：前中端深水区（当前重心：先紧着前中端，后端稳用 C11）
+## Phase 6：前中端深水区（历史阶段目标）
 
 ### Phase 6A（代数类型 + 双向推导 + 泛型数据结构）
 - **带载荷代数枚举 `enum` + `match` 穷尽解构**：如 `enum Shape { Circle(Float64), Rect(Float64, Float64), Empty }`，支持构建器调用、`match` 绑定参数解构、穷尽/冗余模式检查（`PatternChecker`），并直接编译为 C11 tagged union（`struct { tag; union { ... }; }`）。
@@ -61,8 +65,7 @@
 
 ---
 
-## Phase 7：Go/Erlang 级原生并发运行时与工程工具链
+## Phase 7：原生并发运行时与工程工具链（历史阶段目标）
 
-- **并发运行时**：C11 原生 `RuntimeChannel<T>`（缓存行对齐无锁 SPSC/MPSC 环形队列）、M:N 任务调度器与取消令牌，让 `stage` / `pipeline`（含 `feedback` 背压）及 `select` 直接原生执行，并支持确定性种子回放。
-- **工程工具链**：`PackageGraph`、`IncrementalCache`、`LspServer`、`Formatter`、`lanflow build --release` 与 `WASM` 导出，适时将 `llvm_backend.py` 扩为全功能发布后端。
-- **验收标准**：原生通道万级压测零丢失、取消延迟 < 10 ms、LSP 补全/诊断 P95 < 100 ms、1,000 文件项目增量构建只重编受影响模块。
+- **已实现**：C11 有界 MPMC Channel、`stage`/`pipeline` 原生执行、`select`、取消令牌、确定性种子回放、无栈协程与后续 Reactor；工程侧已具备 `PackageGraph`、`IncrementalCache`、`LspServer`、`Formatter`、`lanflow build --release` 和 WASM 输出。
+- **未完成的原验收指标**：LSP P95 < 100 ms、1,000 文件项目的模块级增量重编等仍需独立量化，不能仅凭当前内容寻址二进制缓存宣称达标。
