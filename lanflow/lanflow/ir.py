@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 from .ast import (ArrayLiteral, AssignStmt, AsyncExpr, AwaitExpr, BinaryExpr, BoolLiteral, BorrowExpr, BreakStmt, CallExpr, CastExpr, CharLiteral, ComptimeExpr, ContinueStmt, DerefAssignStmt, DerefExpr, DoWhileStmt, ExprStmt, FieldAssignStmt, FieldExpr, FloatLiteral, ForStmt, FunctionDecl, IfExpr, IfStmt, IndexAssignStmt, IndexExpr, IntLiteral, LambdaExpr, LetStmt, MapLiteral, MatchExpr, MatchStmt, NameExpr, Program, RangeExpr, RecordLiteral, ReturnStmt, SelectStmt, SpawnStmt, StringLiteral, TupleLiteral, TryExpr, UnaryExpr, WhileStmt)
 from .errors import LanFlowError
+from .numeric import divide, remainder
 from .typesys import TypeChecker, convert_type
 
 
@@ -45,6 +46,10 @@ class IRFunction:
     task_kind: str = ""
     fut_elem_type: str = ""
     capture_params: list[tuple[str, str]] = field(default_factory=list)
+    stage_outputs: tuple[str, ...] = ()
+    borrow_checked: bool = False
+    vector_latches: set[str] = field(default_factory=set)
+    soa_params: dict[str, dict] = field(default_factory=dict)
 
     @property
     def block(self) -> IRBlock:
@@ -64,6 +69,7 @@ class IRModule:
     type_aliases: list = field(default_factory=list)
     impls: list = field(default_factory=list)
     py_imports: list = field(default_factory=list)
+    stage_tasks: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def render(self) -> str:
         return "\n\n".join(function.render() for function in self.functions) + "\n"
@@ -85,8 +91,10 @@ class Lowerer:
         self.py_import_aliases: set[str] = set()
         self.lifted_tasks: list[IRFunction] = []
 
-    def lower(self, program: Program) -> IRModule:
+    def lower(self, program: Program, *, include_stages: bool = False) -> IRModule:
         TypeChecker(program).check()
+        from .native_try import lower_native_try
+        program = lower_native_try(program)
         self.task_counter = 0
         self.lifted_tasks = []
         self.enum_names = {e.name for e in getattr(program, "enums", [])}
@@ -105,8 +113,49 @@ class Lowerer:
         for impl in getattr(program, "impls", []):
             target = getattr(impl.target_type, "name", str(impl.target_type))
             functions.extend(self._function(method, f"{target}_{method.name}") for method in impl.methods)
+        stage_tasks = self._lower_pipeline_stages(program, functions) if include_stages else {}
         functions.extend(self.lifted_tasks)
-        return IRModule(functions, externs=externs, records=list(getattr(program, "records", [])), enums=list(getattr(program, "enums", [])), type_aliases=list(getattr(program, "type_aliases", [])), impls=list(getattr(program, "impls", [])), py_imports=list(getattr(program, "py_imports", [])))
+        return IRModule(functions, externs=externs, records=list(getattr(program, "records", [])), enums=list(getattr(program, "enums", [])), type_aliases=list(getattr(program, "type_aliases", [])), impls=list(getattr(program, "impls", [])), py_imports=list(getattr(program, "py_imports", [])), stage_tasks=stage_tasks)
+
+    def _lower_pipeline_stages(self, program: Program, functions: list[IRFunction]) -> dict[tuple[str, str], str]:
+        stages = {stage.name: stage for stage in program.stages}
+        pipelines = {pipeline.name: pipeline for pipeline in program.pipelines}
+        pending: dict[str, None] = {}
+        seen: set[str] = set()
+        tasks = {}
+
+        def collect_calls(new_functions: list[IRFunction]) -> None:
+            for fn in new_functions:
+                for block in fn.blocks:
+                    for ins in block.instructions:
+                        if ins.op.startswith("call ") and ins.op[5:] in pipelines and ins.op[5:] not in seen:
+                            pending[ins.op[5:]] = None
+
+        collect_calls(functions)
+        collect_calls(self.lifted_tasks)
+        while pending:
+            pipeline_name, _ = pending.popitem()
+            seen.add(pipeline_name)
+            pipeline = pipelines[pipeline_name]
+            first_new_task = len(self.lifted_tasks)
+            incoming: dict[str, int] = {}
+            outgoing: dict[str, int] = {}
+            members: dict[str, None] = {}
+            for source, target, _ in pipeline.edges:
+                incoming[target] = incoming.get(target, 0) + 1
+                outgoing[source] = outgoing.get(source, 0) + 1
+                members[source] = members[target] = None
+            for name in members:
+                stage = stages[name]
+                params = [(p.name, convert_type(p.type_name)) for p in stage.params]
+                self.names = {param: f"%{param}" for param, _ in params}
+                task, _ = self._lift_task("stage", stage.body, params, None)
+                first = incoming.get(name, 0)
+                last = first + outgoing.get(name, 0)
+                self.lifted_tasks[-1].stage_outputs = tuple(p.name for p in stage.params[first:last])
+                tasks[pipeline.name, name] = task
+            collect_calls(self.lifted_tasks[first_new_task:])
+        return tasks
 
     def _finalize_value_types(self, blocks: list[IRBlock], value_types: dict[str, str]) -> dict[str, str]:
         for b in blocks:
@@ -300,7 +349,10 @@ class Lowerer:
         self._statements(function.body.statements, entry, blocks)
         params = [(p.name, str(convert_type(p.type_name))) for p in function.params]
         value_types = self._finalize_value_types(blocks, dict(self.value_types))
-        return IRFunction(name or function.name, blocks, params=params, return_type=str(convert_type(function.return_type)), value_types=value_types)
+        # Lowerer.lower runs TypeChecker (including Borrowck) before lifting.
+        return IRFunction(name or function.name, blocks, params=params,
+                          return_type=str(convert_type(function.return_type)),
+                          value_types=value_types, borrow_checked=True)
 
     def _statements(self, statements, block: IRBlock, blocks: list[IRBlock]) -> IRBlock:
         current = block
@@ -310,6 +362,10 @@ class Lowerer:
             if isinstance(statement, LetStmt):
                 value, current = self._emit_expr(statement.initializer, current)
                 name = f"%{statement.name}"
+                # Disjoint lexical scopes may reuse a spelling. Generated
+                # temporary names and LLVM SSA definitions are function-wide.
+                if name in self.value_types or (statement.name.startswith("t") and statement.name[1:].isdigit()):
+                    name = self._tmp()
                 current.instructions.append(IRInstruction("move", name, (value,), self._value_moved(value)))
                 self.names[statement.name] = name
                 self.moved[statement.name] = False
@@ -380,6 +436,10 @@ class Lowerer:
             elif isinstance(statement, ForStmt):
                 current, created = self._for_statement(statement, current)
                 blocks.extend(created)
+                owned = getattr(statement, "parallel_owned", ())
+                if owned:
+                    args = tuple(self.names[name] for name in owned)
+                    current.instructions.append(IRInstruction("parallel.release", None, args))
             elif isinstance(statement, SpawnStmt):
                 task_name, cap_args = self._lift_task("spawn", statement.body, getattr(statement, "captured_vars", []), None)
                 current.instructions.append(IRInstruction("conc.spawn", None, (task_name, *cap_args)))
@@ -446,7 +506,9 @@ class Lowerer:
             incoming_paths.append((then_end, then_names, then_moved))
         if else_reaches:
             incoming_paths.append((else_end, else_names, else_moved))
-        for name in sorted(set().union(*(set(path[1]) for path in incoming_paths)) if incoming_paths else set()):
+        # Branch-local bindings cannot escape the join. In particular no
+        # predecessor may contribute a missing value to an LLVM phi.
+        for name in sorted(incoming if incoming_paths else ()):
             if len(incoming_paths) == 1:
                 value = incoming_paths[0][1].get(name)
                 if value is not None:
@@ -585,10 +647,10 @@ class Lowerer:
         induction = self._tmp()
         self.value_types[induction] = "Int32"
         header.instructions.append(IRInstruction("phi", induction, (f"{current.name}:{start}", "pending")))
-        phis = {"__idx" if arr_val is not None else statement.name: header.instructions[0]}
+        phis: dict[str, IRInstruction] = {}
         loop_names = dict(incoming)
         loop_moved = dict(incoming_moved)
-        for name in sorted(tracked & incoming.keys()):
+        for name in sorted((tracked & incoming.keys()) - {statement.name}):
             result = self._tmp()
             phi = IRInstruction("phi", result, (f"{current.name}:{incoming[name]}", "pending"), incoming_moved.get(name, False))
             if incoming[name] in self.value_types:
@@ -597,8 +659,10 @@ class Lowerer:
             phis[name] = phi
             loop_names[name] = result
             loop_moved[name] = incoming_moved.get(name, False)
-        self.names = loop_names
-        self.moved = loop_moved
+        # Keep the header snapshot intact. The false branch (including zero
+        # iterations) must see its phis, never a value defined only in the body.
+        self.names = dict(loop_names)
+        self.moved = dict(loop_moved)
         if arr_val is not None:
             elem_var = self._tmp()
             elem_t = getattr(getattr(statement.iterable, "inferred_type", None), "args", (None,))[0]
@@ -628,18 +692,20 @@ class Lowerer:
         self.value_types[step_value] = "Int32"
         step.instructions.append(IRInstruction("+", step_value, (induction, "1")))
         step.instructions.append(IRInstruction("jump", None, (header.name,)))
-        loop_key = "__idx" if arr_val is not None else statement.name
+        header.instructions[0].args = (f"{current.name}:{start}", f"{step.name}:{step_value}")
         for name, phi in phis.items():
-            if name == loop_key:
-                phi.args = (f"{current.name}:{start}", f"{step.name}:{step_value}")
-            else:
-                value = step_names.get(name, incoming.get(name))
-                phi.args = (phi.args[0], f"{step.name}:{value}")
-                phi.moved = step_moved.get(name, False)
-        exit_paths = [(header, dict(loop_names), dict(loop_moved))] + context["breaks"]
+            value = step_names.get(name, incoming[name])
+            phi.args = (phi.args[0], f"{step.name}:{value}")
+            phi.moved = step_moved.get(name, False)
+        # The induction binding is local even if an outer variable has the same name.
+        exit_paths = [(header, loop_names, loop_moved)]
+        for pred, names, moved in context["breaks"]:
+            names = {k: names.get(k, v) for k, v in loop_names.items() if k != statement.name}
+            if statement.name in incoming:
+                names[statement.name] = incoming[statement.name]
+                moved[statement.name] = incoming_moved.get(statement.name, False)
+            exit_paths.append((pred, names, moved))
         self.names, self.moved = self._merge_exit(exit_block, exit_paths, incoming)
-        self.names.pop(statement.name, None)
-        self.moved.pop(statement.name, None)
         return exit_block, [*nested, header, body, step, exit_block]
 
     def _merge_at_block(self, block, paths, fallback_names, fallback_moved):
@@ -647,14 +713,14 @@ class Lowerer:
             return dict(fallback_names), dict(fallback_moved)
         merged = {}
         moved = {}
-        for name in sorted(set().union(*(set(path[1]) for path in paths))):
-            values = [path[1].get(name) for path in paths]
+        for name in sorted(fallback_names):
+            values = [path[1].get(name, fallback_names[name]) for path in paths]
             if all(value == values[0] for value in values):
                 if values[0] is not None:
                     merged[name] = values[0]
             else:
                 result = self._tmp()
-                block.instructions.append(IRInstruction("phi", result, tuple(f"{path[0].name}:{path[1].get(name)}" for path in paths), any(path[2].get(name, False) for path in paths)))
+                block.instructions.append(IRInstruction("phi", result, tuple(f"{path[0].name}:{value}" for path, value in zip(paths, values)), any(path[2].get(name, False) for path in paths)))
                 merged[name] = result
             moved[name] = any(path[2].get(name, False) for path in paths)
         return merged, moved
@@ -799,6 +865,8 @@ class Lowerer:
 
     def _tmp(self) -> str:
         self.counter += 1
+        while f"%t{self.counter}" in self.value_types:
+            self.counter += 1
         return f"%t{self.counter}"
 
     def _record_expr_type(self, result: str, expression) -> str:
@@ -1128,8 +1196,8 @@ class Lowerer:
         return result
 
 
-def lower_to_ssa(program: Program) -> IRModule:
-    return Lowerer().lower(program)
+def lower_to_ssa(program: Program, *, include_stages: bool = False) -> IRModule:
+    return Lowerer().lower(program, include_stages=include_stages)
 
 
 _PURE_OPS = {"+", "-", "*", "/", "%", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "|", "&", "^", "<<", ">>"}
@@ -1158,7 +1226,7 @@ def _fold(op: str, args: tuple[str, ...]):
         else:
             left, right = values
             result = {"+": lambda: left + right, "-": lambda: left - right, "*": lambda: left * right,
-                      "/": lambda: left / right, "%": lambda: left % right, "<": lambda: left < right,
+                      "/": lambda: divide(left, right), "%": lambda: remainder(left, right), "<": lambda: left < right,
                       "<=": lambda: left <= right, ">": lambda: left > right, ">=": lambda: left >= right,
                       "==": lambda: left == right, "!=": lambda: left != right, "&&": lambda: bool(left and right),
                       "||": lambda: bool(left or right), "|": lambda: int(left) | int(right), "&": lambda: int(left) & int(right),
@@ -1168,47 +1236,169 @@ def _fold(op: str, args: tuple[str, ...]):
         return None
 
 
-def _hoist_loop_invariants(function: IRFunction) -> None:
-    """Hoist pure non-trapping loop-invariant SSA instructions into a loop's jump preheader."""
-    licm_ops = (_PURE_OPS - {"/", "%"}) | {"unary.-", "unary.!", "const.text"}
-    for hi, header in enumerate(function.blocks):
-        if not header.name.startswith("loop") or header.name.startswith(("loop_body", "loop_step", "loop_cond", "loop_exit")):
+def natural_loops(blocks: list[IRBlock]):
+    """Yield structured loop headers, their preheaders, and CFG member names."""
+    by_name = {b.name: b for b in blocks}
+    preds = {b.name: set() for b in blocks}
+    successors = {}
+    for block in blocks:
+        if not block.instructions:
             continue
-        preheaders = [
-            b for b in function.blocks[:hi]
-            if b.instructions and b.instructions[-1].op == "jump" and b.instructions[-1].args == (header.name,)
-        ]
-        if len(preheaders) != 1:
+        term = block.instructions[-1]
+        targets = term.args[1:3] if term.op == "br_if" else term.args[:1] if term.op == "jump" else ()
+        successors[block.name] = targets
+        for target in targets:
+            if target in preds:
+                preds[target].add(block.name)
+
+    for header in blocks:
+        if not header.name.startswith("loop") or not header.name[4:].isdigit():
             continue
-        preheader = preheaders[0]
-        backedges = [
-            b for b in function.blocks[hi:]
-            if b.instructions and any(
-                ins.op in {"jump", "br_if"} and header.name in ins.args
-                for ins in b.instructions
-            )
-        ]
-        if not backedges:
+        # Nested blocks can precede their own preheader in the emitted list.
+        # A predecessor reachable without visiting this header is an entry,
+        # not a back edge. Ignore unreachable or irreducible loops.
+        outside = {header.name}
+        pending = [blocks[0].name]
+        while pending:
+            name = pending.pop()
+            if name not in outside:
+                outside.add(name)
+                pending.extend(successors.get(name, ()))
+        outside.remove(header.name)
+        entries = preds[header.name] & outside
+        if len(entries) != 1:
             continue
-        # Block order is not a loop membership test: a nested if may place
-        # unrelated successor blocks between the header and a back edge.
-        preds: dict[str, set[str]] = {b.name: set() for b in function.blocks}
-        for b in function.blocks:
-            if not b.instructions:
-                continue
-            term = b.instructions[-1]
-            targets = term.args[1:3] if term.op == "br_if" else term.args[:1] if term.op == "jump" else ()
-            for target in targets:
-                if target in preds:
-                    preds[target].add(b.name)
+        preheader = by_name[next(iter(entries))]
+        if preheader.instructions[-1].op != "jump":
+            continue
+        pending = list(preds[header.name] - entries)
+        if not pending:
+            continue
         members = {header.name}
-        pending = [b.name for b in backedges]
         while pending:
             name = pending.pop()
             if name in members:
                 continue
             members.add(name)
             pending.extend(preds.get(name, ()))
+        if members.isdisjoint(outside):
+            yield header, preheader, members
+
+
+_FIELD_SCALARS = {"Int32", "UInt8", "UInt16", "UInt32", "UInt64", "Float64", "Bool", "Char"}
+
+
+def _stable_field(ins, types, records):
+    # Only by-value records. Dereferencing a reference can observe writes.
+    return (ins.op == "field.get" and types.get(ins.args[0]) in records
+            and types.get(ins.result) in _FIELD_SCALARS)
+
+
+def _stable_operands(ins, pinned):
+    # Address-taken registers denote mutable locations even in SSA.
+    return (ins.result not in pinned and not ins.moved
+            and all(arg not in pinned for arg in ins.args))
+
+
+def _inline_leaves(module, records):
+    """Expand small straight-line computations once, before local simplification."""
+    leaves = {}
+    allowed = {"+", "-", "*", "&", "|", "^", "unary.-", "unary.!", "move", "field.get"}
+    for fn in module.functions:
+        if fn.is_task or len(fn.blocks) != 1 or fn.return_type not in _FIELD_SCALARS:
+            continue
+        if any(ty not in _FIELD_SCALARS and ty not in records for _, ty in fn.params):
+            continue
+        code = fn.blocks[0].instructions
+        params = [i.result for i in code if i.op == "param"]
+        body = [i for i in code[:-1] if i.op != "param"]
+        if not 1 <= len(body) <= 12 or code[-1].op != "ret" or code[-1].args != (body[-1].result,):
+            continue
+        if any(i.moved or i.op not in allowed or fn.value_types.get(i.result) not in _FIELD_SCALARS
+               or (i.op == "field.get" and not _stable_field(i, fn.value_types, records))
+               for i in body):
+            continue
+        leaves[fn.name] = (fn, params, body)
+
+    for caller in module.functions:
+        budget = 96
+        serial = 0
+        types = caller.value_types
+        for block in caller.blocks:
+            out = []
+            for call in block.instructions:
+                leaf = leaves.get(call.op[5:]) if call.op.startswith("call ") else None
+                if not leaf or not call.result or call.moved or len(leaf[2]) > budget:
+                    out.append(call)
+                    continue
+                fn, params, body = leaf
+                if len(call.args) != len(params) or types.get(call.result) != fn.return_type:
+                    out.append(call)
+                    continue
+                # No calls, writes, borrows, control transfers or traps in the
+                # template. Arguments have already been evaluated in the caller.
+                rename = dict(zip(params, call.args))
+                for inst in body:
+                    dest = call.result
+                    if inst is not body[-1]:
+                        while True:
+                            serial += 1
+                            dest = f"%t_inline_{serial}"
+                            if dest not in types:
+                                break
+                        types[dest] = fn.value_types[inst.result]
+                    args = tuple(rename.get(a, a) for a in inst.args)
+                    out.append(IRInstruction(inst.op, dest, args, span=call.span))
+                    rename[inst.result] = dest
+                budget -= len(body)
+            block.instructions = out
+
+
+def _dominator_order(blocks, preds):
+    """Find immediate dominators in reverse postorder, including loop joins."""
+    by_name = {b.name: b for b in blocks}
+    successors = {b.name: [] for b in blocks}
+    for child, parents in preds.items():
+        for parent in parents:
+            successors[parent].append(child)
+    root = blocks[0].name
+    pending = [(root, False)]
+    seen, order = set(), []
+    while pending:
+        node, done = pending.pop()
+        if done:
+            order.append(node)
+        elif node not in seen:
+            seen.add(node)
+            pending.append((node, True))
+            pending.extend((child, False) for child in successors[node])
+    order.reverse()
+    rank = {name: i for i, name in enumerate(order)}
+    parent = {root: root}
+    changed = True
+    while changed:
+        changed = False
+        for name in order[1:]:
+            incoming = [p for p in preds[name] if p in parent]
+            common = incoming[0]
+            for other in incoming[1:]:
+                while common != other:
+                    if rank[common] > rank[other]:
+                        common = parent[common]
+                    else:
+                        other = parent[other]
+            if parent.get(name) != common:
+                parent[name] = common
+                changed = True
+    for name in order:
+        yield by_name[name], parent[name]
+
+
+
+def _hoist_loop_invariants(function: IRFunction, pinned, records) -> None:
+    """Hoist pure non-trapping loop-invariant SSA instructions into a loop's jump preheader."""
+    licm_ops = (_PURE_OPS - {"/", "%"}) | {"unary.-", "unary.!", "const.text"}
+    for header, preheader, members in natural_loops(function.blocks):
         loop_blocks = [b for b in function.blocks if b.name in members]
         changed = True
         while changed:
@@ -1220,14 +1410,16 @@ def _hoist_loop_invariants(function: IRFunction) -> None:
                 if ins.result
             }
             for b in loop_blocks:
-                if b is header:
-                    continue
+                # The header condition can contain invariant expressions too.
                 kept: list[IRInstruction] = []
                 for ins in b.instructions:
                     if (
                         ins.result
-                        and not ins.moved
-                        and ins.op in licm_ops
+                        and _stable_operands(ins, pinned)
+                        and (ins.op in licm_ops or _stable_field(ins, function.value_types, records)
+                             or (ins.op == "cast" and ins.args[0] == "Float64"
+                                 and function.value_types.get(ins.args[1]) == "Int32"))
+                        and function.value_types.get(ins.result) != "Text"
                         and not any(arg in loop_defs for arg in ins.args if arg.startswith("%"))
                     ):
                         preheader.instructions.insert(max(0, len(preheader.instructions) - 1), ins)
@@ -1238,7 +1430,7 @@ def _hoist_loop_invariants(function: IRFunction) -> None:
                 b.instructions = kept
 
 
-def _eliminate_common_subexprs(function: IRFunction) -> None:
+def _eliminate_common_subexprs(function: IRFunction, pinned, records) -> None:
     replacements: dict[str, str] = {}
     available_by_block: dict[str, dict[tuple, str]] = {}
     preds: dict[str, list[str]] = {b.name: [] for b in function.blocks}
@@ -1251,17 +1443,21 @@ def _eliminate_common_subexprs(function: IRFunction) -> None:
     def resolve(value: str) -> str:
         while value in replacements and replacements[value] != value: value = replacements[value]
         return value
-    for block in function.blocks:
-        table = {}
-        if len(preds.get(block.name, [])) == 1:
-            table.update(available_by_block.get(preds[block.name][0], {}))
+    # A join inherits only expressions available on every path to it.
+    for block, parent in _dominator_order(function.blocks, preds):
+        table = available_by_block.get(parent, {}).copy()
         for ins in block.instructions:
             if ins.op != "phi":
                 ins.args = tuple(resolve(a) for a in ins.args)
-            if ins.result and not ins.moved and (ins.op in _PURE_OPS or ins.op in {"unary.-", "unary.!"}):
+            if (ins.result and _stable_operands(ins, pinned)
+                    and (ins.op in _PURE_OPS or ins.op in {"unary.-", "unary.!"}
+                         or _stable_field(ins, function.value_types, records))):
                 operands = tuple(resolve(a) for a in ins.args)
-                if ins.op in _COMMUTATIVE_OPS: operands = tuple(sorted(operands))
-                key = (ins.op, operands)
+                result_type = function.value_types.get(ins.result)
+                # Text concatenation is ordered. Only commute numeric addition.
+                if ins.op in _COMMUTATIVE_OPS and (ins.op != "+" or result_type in _FIELD_SCALARS):
+                    operands = tuple(sorted(operands))
+                key = (ins.op, result_type, operands)
                 previous = table.get(key)
                 if previous:
                     replacements[ins.result] = previous
@@ -1279,70 +1475,127 @@ def _eliminate_common_subexprs(function: IRFunction) -> None:
 
 
 def _eliminate_ssa_bounds_checks(function: IRFunction) -> None:
-    """Upgrade index.get/set to _unchecked only when provably within 0 <= idx < len(arr)."""
-    len_of: dict[str, str] = {}
-    less_defs: dict[str, tuple[str, str]] = {}
-    step_defs: dict[str, tuple[str, int]] = {}
+    """Prove array offsets from a guard and a non-wrapping induction phi."""
+    function.vector_latches.clear()
+    defs = {}
+    owners = {}
+    borrowed = set()
+    preds = {b.name: set() for b in function.blocks}
     for block in function.blocks:
         for ins in block.instructions:
-            if ins.op == "call len" and ins.result and len(ins.args) == 1:
-                len_of[ins.result] = ins.args[0]
-            elif ins.op == "move" and ins.result and len(ins.args) == 1 and ins.args[0] in len_of:
-                len_of[ins.result] = len_of[ins.args[0]]
-            elif ins.op == "<" and ins.result and len(ins.args) == 2:
-                less_defs[ins.result] = ins.args
-            elif ins.op == "+" and ins.result and len(ins.args) == 2:
-                inc = _literal(ins.args[1])
-                if isinstance(inc, int) and inc > 0:
-                    step_defs[ins.result] = (ins.args[0], inc)
+            if ins.result:
+                defs[ins.result] = ins
+                owners[ins.result] = block.name
+            if ins.op == "borrow.var":
+                borrowed.add(ins.args[0])
+        if block.instructions:
+            term = block.instructions[-1]
+            targets = term.args[1:3] if term.op == "br_if" else term.args[:1] if term.op == "jump" else ()
+            for target in targets:
+                if target in preds:
+                    preds[target].add(block.name)
 
-    idx_map = {b.name: i for i, b in enumerate(function.blocks)}
-    for hi, header in enumerate(function.blocks):
-        if not header.instructions:
-            continue
+    def source(value):
+        # Follow SSA copies, never a snapshot of an address-taken location.
+        while value in defs and value not in borrowed:
+            ins = defs[value]
+            if ins.moved:
+                return None
+            if ins.op != "move":
+                return ins
+            value = ins.args[0]
+        return None
+
+    def constant(text):
+        if not text.isascii() or not text.isdecimal():
+            return None
+        value = int(text)
+        return value if value <= 2147483647 else None
+
+    for header, preheader, members in natural_loops(function.blocks):
         term = header.instructions[-1]
-        if term.op != "br_if" or not term.args or term.args[0] not in less_defs:
+        if term.op != "br_if":
             continue
-        idx_var, bound_var = less_defs[term.args[0]]
-        if bound_var not in len_of:
+        cond, body, exit_name = term.args
+        # The successful edge must be the only way into the loop body.
+        if body not in members or exit_name in members or preds[body] != {header.name}:
             continue
-        arr_var = len_of[bound_var]
-        phi_ins = next((ins for ins in header.instructions if ins.op == "phi" and ins.result == idx_var), None)
-        if phi_ins is None or len(phi_ins.args) < 2:
+        test = source(cond)
+        if not test or test.op != "<":
             continue
-        # Every incoming value to induction phi must be either a non-negative literal or a positive increment of idx_var.
-        valid_induction = True
-        for incoming in phi_ins.args:
-            val = incoming.split(":", 1)[1] if ":" in incoming else incoming
-            lit = _literal(val)
-            if isinstance(lit, int) and lit >= 0:
+        idx, limit = test.args
+        phi = defs.get(idx)
+        if (not phi or phi.op != "phi" or owners[idx] != header.name or idx in borrowed
+                or function.value_types.get(idx) != "Int32" or len(phi.args) != 2):
+            continue
+        incoming = dict(arg.split(":", 1) for arg in phi.args if ":" in arg)
+        if set(incoming) != preds[header.name] or len(incoming) != 2:
+            continue
+        start = constant(incoming.pop(preheader.name))
+        step = source(next(iter(incoming.values())))
+        # i < length <= INT_MAX guarantees that i+1 cannot wrap. Larger
+        # strides need a separate proof even if the stride is positive.
+        if start is None or not step or step.op != "+" or step.args != (idx, "1"):
+            continue
+        bound = source(limit)
+        width = 1
+        if bound and bound.op == "/":
+            width = constant(bound.args[1])
+            if not width:
                 continue
-            step = step_defs.get(val)
-            if step and step[0] == idx_var and step[1] > 0:
+            bound = source(bound.args[0])
+        if not bound or bound.op != "call len":
+            continue
+        array = bound.args[0]
+        if (owners.get(array) in members or array in borrowed
+                or not function.value_types.get(array, "").startswith("Array<")):
+            continue
+
+        def safe_offset(value):
+            # start <= i < len implies -start <= offset <= 0.
+            # i < len/width implies width*i + (width-1) < len. Each
+            # intermediate fits Int32 even for the last complete group.
+            delta = 0
+            expr = source(value)
+            if expr and expr.op in {"+", "-"}:
+                amount = constant(expr.args[1])
+                if amount is None:
+                    return None
+                delta = amount if expr.op == "+" else -amount
+                value = expr.args[0]
+            if width == 1:
+                return delta if value == idx and -start <= delta <= 0 else None
+            product = source(value)
+            if (product and product.op == "*" and 0 <= delta < width
+                    and product.args in ((idx, str(width)), (str(width), idx))):
+                return delta
+            return None
+
+        # Only hint at SIMD for complete, read-only, straight-line Int32
+        # groups. LLVM still performs its own legality and alias analysis.
+        hint = (width in (3, 4) and start == 0 and len(members) == 3
+                and function.value_types.get(array) == "Array<Int32>")
+        offsets = set()
+        for block in function.blocks:
+            if block.name not in members:
                 continue
-            valid_induction = False
-            break
-        if not valid_induction:
-            continue
-        # Only rewrite blocks inside this loop before the exit target, and only if arr_var is never rebound there.
-        body_name, exit_name = term.args[1], term.args[2]
-        if body_name not in idx_map or exit_name not in idx_map:
-            continue
-        b_start = min(hi, idx_map[body_name])
-        b_end = idx_map[exit_name]
-        loop_region = function.blocks[b_start:b_end]
-        reassigned = {
-            ins.result
-            for b in loop_region
-            for ins in b.instructions
-            if ins.result == arr_var
-        }
-        if reassigned:
-            continue
-        for b in loop_region:
-            for ins in b.instructions:
-                if ins.op in {"index.get", "index.set"} and len(ins.args) >= 2 and ins.args[0] == arr_var and ins.args[1] == idx_var:
-                    ins.op += "_unchecked"
+            for ins in block.instructions:
+                if (block is not header and ins.op in {"index.get", "index.set", "index.get_unchecked"}
+                        and ins.args[0] == array):
+                    offset = safe_offset(ins.args[1])
+                    if offset is not None:
+                        if ins.op == "index.set":
+                            ins.op = "index.set_unchecked"
+                        else:
+                            ins.op = "index.get_unchecked"
+                            offsets.add(offset)
+                            continue
+                if ins.op not in {"phi", "move", "+", "-", "*", "<", "jump", "br_if"}:
+                    hint = False
+                if ins.op == "br_if" and block is not header:
+                    hint = False
+        if hint and len(offsets) == width:
+            function.vector_latches.update(preds[header.name] - {preheader.name})
 
 
 def _analyze_memory_layouts(module: IRModule, function: IRFunction) -> None:
@@ -1379,14 +1632,68 @@ def _analyze_memory_layouts(module: IRModule, function: IRFunction) -> None:
 
     soa_arrays: dict[str, dict] = {}
     stack_arrays: set[str] = set()
+    function.soa_params = {}
+
+    # Parameter layouts are private LLVM scratch copies. Do not speculate
+    # across calls, writes, indirect accesses, concurrency or exceptional exits.
+    readonly_ops = _PURE_OPS | {"param", "phi", "move", "jump", "br_if", "ret",
+                                "call len", "index.get", "index.get_unchecked",
+                                "field.get", "unary.-", "unary.!", "cast"}
+    can_pack = (not function.is_task and function.return_type == "Int32"
+                and len(function.params) == 1 and function.params[0][1].startswith("Array<")
+                and all(i.op in readonly_ops for b in function.blocks for i in b.instructions))
+    loops = None
+
+    def counted_loop(header, preheader):
+        # Match a zero-based unit stride, not merely a large upper bound:
+        # e.g. 127..128 is one iteration and cannot amortize a copy.
+        branch = header.instructions[-1]
+        if branch.op != "br_if" or branch.args[0] not in defs:
+            return None
+        test = defs[branch.args[0]][1]
+        if test.op != "<" or test.args[0] not in defs:
+            return None
+        block, phi = defs[test.args[0]]
+        if block is not header or phi.op != "phi" or len(phi.args) != 2:
+            return None
+        initial = preheader.name + ":0"
+        if initial not in phi.args:
+            return None
+        back = next((a.partition(":")[2] for a in phi.args if a != initial), "")
+        if back not in defs:
+            return None
+        step = defs[back][1]
+        return test if step.op == "+" and step.args == (phi.result, "1") else None
+
+    def repeated_scan(loads, aliases):
+        # This is a profitability heuristic. The separate use checks below
+        # establish that the copy cannot observe writes or escape.
+        nonlocal loops
+        if loops is None:
+            loops = [(counted_loop(h, p), blocks) for h, p, blocks in natural_loops(function.blocks)]
+        for cond, inner in loops:
+            if cond is None or cond.args[1] not in defs:
+                continue
+            length = defs[cond.args[1]][1]
+            if length.op != "call len" or length.args[0] not in aliases:
+                continue
+            if not any(defs[r][0].name in inner and idx == cond.args[0] and safe
+                       for r, (idx, safe) in loads.items()):
+                continue
+            for test, outer in loops:
+                if (test and inner < outer and test.args[1].isdecimal()
+                        and int(test.args[1]) >= 16):
+                    return True
+        return False
 
     for b in function.blocks:
         for ins in b.instructions:
-            if ins.op != "array.make" or not ins.result or len(ins.args) < 2:
+            param = can_pack and ins.op == "param" and ins.result == "%" + function.params[0][0]
+            if not param and (ins.op != "array.make" or not ins.result or len(ins.args) < 2):
                 continue
             arr_reg = ins.result
-            n_elems = len(ins.args) - 1
-            rec_name = ins.args[0]
+            n_elems = 0 if param else len(ins.args) - 1
+            rec_name = function.params[0][1][6:-1] if param else ins.args[0]
             closure = move_closure(arr_reg)
 
             # 1. Try Ownership-Driven Auto-SoA for Array<Record> with >= 2 fields.
@@ -1397,6 +1704,7 @@ def _analyze_memory_layouts(module: IRModule, function: IRFunction) -> None:
                 soa_ok = True
                 used_fields_set: set[str] = set()
                 elem_loads: dict[str, tuple[str, bool]] = {}
+                element_copies: dict[str, str] = {}
 
                 for r in closure:
                     for _, uins in uses_of.get(r, ()):
@@ -1409,11 +1717,22 @@ def _analyze_memory_layouts(module: IRModule, function: IRFunction) -> None:
                             if def_counts.get(ereg, 0) != 1:
                                 soa_ok = False
                                 break
-                            for _, eins in uses_of.get(ereg, ()):
-                                if eins.op == "field.get" and len(eins.args) >= 2 and eins.args[0] == ereg and eins.args[1] in valid_field_set:
-                                    used_fields_set.add(eins.args[1])
-                                else:
-                                    soa_ok = False
+                            # A local copy of a read-only element shares the
+                            # checked index. Any other use requires the full record.
+                            copies = move_closure(ereg)
+                            for copy in copies:
+                                if copy != ereg:
+                                    element_copies[copy] = ereg
+                                for _, eins in uses_of.get(copy, ()):
+                                    if eins.op == "move" and eins.result in copies:
+                                        continue
+                                    if (eins.op == "field.get" and len(eins.args) >= 2
+                                            and eins.args[0] == copy and eins.args[1] in valid_field_set):
+                                        used_fields_set.add(eins.args[1])
+                                    else:
+                                        soa_ok = False
+                                        break
+                                if not soa_ok:
                                     break
                             if not soa_ok:
                                 break
@@ -1427,25 +1746,29 @@ def _analyze_memory_layouts(module: IRModule, function: IRFunction) -> None:
                 if soa_ok and elem_loads:
                     used_fields = [f for f in rec_field_names if f in used_fields_set]
                     elide_records: set[str] = set()
-                    for v_arg in ins.args[1:]:
+                    for v_arg in set(ins.args[1:]):
                         if v_arg.startswith("%") and v_arg in defs and def_counts.get(v_arg, 0) == 1:
                             db, dins = defs[v_arg]
                             if db is b and dins.op == "record.make" and dins.args and dins.args[0] == rec_name:
                                 if all(ui is ins for _, ui in uses_of.get(v_arg, ())):
                                     elide_records.add(v_arg)
-                    soa_arrays[arr_reg] = {
+                    layouts = function.soa_params if param else soa_arrays
+                    layouts[arr_reg] = {
+                        "repeated": (param or n_elems > 256) and repeated_scan(elem_loads, closure),
+                        "entry": b is function.blocks[0],
                         "record": rec_name,
                         "length": n_elems,
                         "aliases": closure,
                         "used_fields": used_fields,
                         "elem_loads": elem_loads,
+                        "element_copies": element_copies,
                         "elide_records": elide_records,
                         "stack_storage": n_elems <= 256,
                     }
                     continue
 
             # 2. Try Escape-Proven Stack Array Promotion for remaining small fixed arrays.
-            if n_elems > 256:
+            if param or n_elems > 256:
                 continue
             stk_ok = True
             for r in closure:
@@ -1473,6 +1796,10 @@ def optimize_ssa(module: IRModule, level: int = 1) -> IRModule:
     """Run conservative SSA simplification passes while preserving ownership boundaries."""
     if level <= 0:
         return module
+    records = {r.name for r in module.records if not r.type_params}
+    if level >= 2:
+        # Preserve record call boundaries at O2. O3 also admits by-value fields.
+        _inline_leaves(module, records if level >= 3 else set())
     for function in module.functions:
         function.stack_arrays = set()
         function.soa_arrays = {}
@@ -1499,17 +1826,30 @@ def optimize_ssa(module: IRModule, level: int = 1) -> IRModule:
                         if ins.args[0].startswith("%"):
                             pinned.add(ins.args[0])
             replacements: dict[str, str] = {}
+            block_names = {b.name for b in function.blocks}
+
             def replace_arg(arg: str) -> str:
-                if ":" in arg and arg.split(":", 1)[0] in {b.name for b in function.blocks}:
-                    block_name, value = arg.split(":", 1)
-                    return f"{block_name}:{replacements.get(value, value)}"
-                return replacements.get(arg, arg)
+                label, sep, value = arg.partition(":")
+                edge = sep and label in block_names
+                if not edge:
+                    value = arg
+                seen = set()
+                while value in replacements and value not in seen:
+                    seen.add(value)
+                    value = replacements[value]
+                return f"{label}:{value}" if edge else value
+
             for block in function.blocks:
                 new_instructions = []
                 for instruction in block.instructions:
                     args = tuple(replace_arg(arg) for arg in instruction.args)
                     instruction.args = args
-                    if instruction.op == "move" and instruction.result and instruction.result not in pinned and not instruction.moved and len(args) == 1 and not args[0].startswith("%t"):
+                    # A copy of address-taken storage snapshots its current value.
+                    # Substituting the source after a later write would alias it.
+                    if (instruction.op == "move" and instruction.result
+                            and instruction.result not in pinned and not instruction.moved
+                            and len(args) == 1 and args[0] not in pinned
+                            and not args[0].startswith("%t")):
                         replacements[instruction.result] = args[0]
                         continue
                     folded = _fold(instruction.op, args) if instruction.result and instruction.result not in pinned and (instruction.op in _PURE_OPS or instruction.op.startswith("unary.")) and not instruction.moved else None
@@ -1518,12 +1858,17 @@ def optimize_ssa(module: IRModule, level: int = 1) -> IRModule:
                         continue
                     new_instructions.append(instruction)
                 block.instructions = new_instructions
-            _hoist_loop_invariants(function)
-            _eliminate_common_subexprs(function)
+            # Phi back edges and nested blocks can use a definition before the
+            # simplifier visits it. Repair those uses before deleting dead inputs.
+            if replacements:
+                for block in function.blocks:
+                    for instruction in block.instructions:
+                        instruction.args = tuple(replace_arg(a) for a in instruction.args)
+            _hoist_loop_invariants(function, pinned, records)
+            _eliminate_common_subexprs(function, pinned, records)
             if level >= 2:
                 _eliminate_ssa_bounds_checks(function)
             uses = set()
-            block_names = {block.name for block in function.blocks}
             for block in function.blocks:
                 for instruction in block.instructions:
                     for arg in instruction.args:

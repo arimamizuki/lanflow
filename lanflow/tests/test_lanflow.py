@@ -531,7 +531,7 @@ class TypeCheckerTests(unittest.TestCase):
         """
         generated = emit_c11_source(source)
         self.assertIn("while ((i < 5)) {", generated)
-        self.assertIn("if ((i == 3)) {", generated)
+        self.assertIn("if (i == 3) {", generated)
         self.assertIn("continue;", generated)
         self.assertIn("do {", generated)
         self.assertIn("} while (false);", generated)
@@ -2245,10 +2245,11 @@ class Phase6CSSAAndUnifiedC11Tests(unittest.TestCase):
             return a * 100 + b
         }
         fn main() -> Int32 {
-            return fib_pair(7)
+            if fib_pair(7) != 813 { return 1 }
+            return 0
         }
         """
-        self._assert_three_way_parity(source, 813)
+        self._assert_three_way_parity(source, 0)
 
     def test_ssa_c11_for_array_impl_and_generics(self):
         source = """
@@ -2398,11 +2399,12 @@ class Phase6DCPythonBridgeTests(unittest.TestCase):
             cmd = [gcc, "-std=c11", "-O2", "-Wall", f'-DLF_PY_HOME=L"{py_home_c}"']
             for inc in dict.fromkeys(filter(None, [sysconfig.get_path("include"), sysconfig.get_path("platinclude")])):
                 cmd.append(f"-I{inc}")
+            cmd.append(str(c_file))
             if os.name == "nt":
                 cmd.append(str(Path(sys.base_prefix) / f"python{sys.version_info.major}{sys.version_info.minor}.dll"))
             else:
                 cmd.extend([f"-L{sysconfig.get_config_var('LIBDIR')}", f"-lpython{sys.version_info.major}.{sys.version_info.minor}"])
-            cmd.extend([str(c_file), "-o", str(exe_file)])
+            cmd.extend(["-o", str(exe_file)])
             comp = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(comp.returncode, 0, msg=comp.stderr + "\n" + c_main)
             self.assertEqual(comp.stderr.strip(), "", msg=f"expected zero GCC warnings, got:\n{comp.stderr}\n{c_main}")
@@ -2735,7 +2737,7 @@ class Phase7ANativeConcurrencyTests(unittest.TestCase):
                     c_path = Path(tmpdir) / f"app_{mode}.c"
                     c_path.write_text(c_code, encoding="utf-8")
                     comp = subprocess.run(
-                        [r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(exe)],
+                        [shutil.which("gcc") or r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(exe)],
                         capture_output=True,
                         text=True,
                     )
@@ -2844,26 +2846,32 @@ class Phase7ANativeConcurrencyTests(unittest.TestCase):
 
     def test_lockfree_channel_mpmc_50k_zero_loss_and_cancel_latency(self):
         from lanflow.compiler import build_native_source
+        # Receiving the final message can precede its producer incrementing done_cnt.
         src = """
         fn main() -> Int32 {
             let ch: Channel<Int32> = channel(256)
+            let finished: Channel<Int32> = channel(2)
             let done_cnt: Atomic<Int32> = atomic(0)
             spawn {
                 for i in 0..25000 {
                     send(ch, 1)
                 }
                 atomic_add(done_cnt, 1)
+                send(finished, 1)
             }
             spawn {
                 for i in 0..25000 {
                     send(ch, 1)
                 }
                 atomic_add(done_cnt, 1)
+                send(finished, 1)
             }
             var total: Int32 = 0
             for _k in 0..50000 {
                 total = total + recv(ch)
             }
+            recv(finished)
+            recv(finished)
             close(ch)
             if atomic_load(done_cnt) == 2 && total == 50000 {
                 return 0
@@ -2874,7 +2882,7 @@ class Phase7ANativeConcurrencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             exe = build_native_source(src, Path(tmpdir) / "mpmc50k.exe", opt_level=2, via_ssa=True)
             t0 = time.perf_counter()
-            proc = subprocess.run([str(exe)], capture_output=True, text=True)
+            proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
             elapsed = time.perf_counter() - t0
             self.assertEqual(proc.returncode, 0)
             self.assertLess(elapsed, 5.0)
@@ -3257,10 +3265,13 @@ class Phase7BToolchainTests(unittest.TestCase):
 
 
 class Phase8ALifetimeAndWakeupTests(unittest.TestCase):
-    def _compile_and_run_both(self, source: str, expected: int, *, optimize: int = 2, check_warnings: bool = True) -> None:
+    def _compile_and_run_both(self, source: str, expected: int, *, optimize: int = 2, check_warnings: bool = True) -> float:
         from lanflow.compiler import build_native_source, emit_c11_source, emit_c11_ssa_source
 
+        # Time execution alone. GCC compiles each backend twice for warning checks.
+        start = time.perf_counter()
         self.assertEqual(run_source(source), expected)
+        elapsed = time.perf_counter() - start
         for mode, c_code in (
             ("ast", emit_c11_source(source)),
             ("ssa", emit_c11_ssa_source(source, optimize=optimize)),
@@ -3272,15 +3283,18 @@ class Phase8ALifetimeAndWakeupTests(unittest.TestCase):
                         raw_exe = Path(tmpdir) / f"app_{mode}.exe"
                         c_path.write_text(c_code, encoding="utf-8")
                         comp = subprocess.run(
-                            [r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(raw_exe)],
+                            [shutil.which("gcc") or r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(raw_exe)],
                             capture_output=True,
                             text=True,
                         )
                         self.assertEqual(comp.returncode, 0, comp.stderr)
                         self.assertEqual(comp.stderr.strip(), "", f"unexpected C11 warnings in {mode}: {comp.stderr}")
                     built = build_native_source(source, Path(tmpdir) / f"native_{mode}.exe", opt_level=optimize, via_ssa=(mode == "ssa"))
+                    start = time.perf_counter()
                     proc = subprocess.run([str(built)], capture_output=True, text=True, timeout=15)
+                    elapsed += time.perf_counter() - start
                     self.assertEqual(proc.returncode, expected, f"mode={mode} stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        return elapsed
 
     def test_preemptive_recv_cancel_wakeup_three_way_parity(self):
         src = """
@@ -3317,9 +3331,155 @@ class Phase8ALifetimeAndWakeupTests(unittest.TestCase):
             return v1 + v2 + v3
         }
         """
-        t0 = time.perf_counter()
-        self._compile_and_run_both(src, 42)
-        self.assertLess(time.perf_counter() - t0, 5.0)
+        self.assertLess(self._compile_and_run_both(src, 42), 5.0)
+
+    def test_stackless_cancel_shared_waiters_and_closed_tail(self):
+        from lanflow.compiler import emit_c11_ssa_source
+
+        source = """
+        fn main() -> Int32 {
+            let data: Channel<Int32> = channel(2)
+            let done: Channel<Int32> = channel(32)
+            let first: CancelToken = cancel_token()
+            let second: CancelToken = cancel_token()
+            for i in 0..16 {
+                spawn {
+                    let value: Option<Int32> = recv_cancel(data, first)
+                    send(done, if is_some(value) { 0 } else { 1 })
+                }
+                spawn {
+                    let value: Option<Int32> = recv_cancel(data, second)
+                    send(done, if is_some(value) { unwrap(value) } else { 0 })
+                }
+            }
+            sleep_ms(20)
+            cancel(first)
+            cancel(first)
+            var total: Int32 = 0
+            for i in 0..16 { total = total + recv(done) }
+            for i in 0..16 { send(data, 2) }
+            for i in 0..16 { total = total + recv(done) }
+
+            spawn {
+                let value: Option<Int32> = recv_cancel(data, second)
+                send(done, if is_some(value) { 0 } else { 4 })
+            }
+            sleep_ms(20)
+            close(data)
+            total = total + recv(done)
+            cancel(second)
+            return total
+        }
+        """
+        generated = emit_c11_ssa_source(source)
+        self.assertIn("lf_runtime_spawn_coro(_lf_ssa_task_spawn_", generated)
+        self.assertIn("&_f->_cancel_waiter", generated)
+        self._compile_and_run_both(source, 52)
+
+    def test_blocking_select_parks_many_mixed_type_waiters(self):
+        from lanflow.compiler import emit_c11_ssa_source
+
+        source = """
+        fn main() -> Int32 {
+            let ints: Channel<Int32> = channel(2)
+            let bools: Channel<Bool> = channel(2)
+            let done: Channel<Int32> = channel(32)
+            let noise: Channel<Int32> = channel(1)
+            for i in 0..24 {
+                spawn {
+                    select {
+                        case value = recv(ints) => { send(done, value) }
+                        case flag = recv(bools) => {
+                            send(done, if flag { 2 } else { 100 })
+                        }
+                    }
+                }
+            }
+            sleep_ms(40)
+            send(noise, 7)
+            let value: Int32 = recv(noise)
+            for i in 0..12 {
+                send(ints, 1)
+                send(bools, true)
+            }
+            var total: Int32 = value
+            for i in 0..24 { total = total + recv(done) }
+            select {
+                case _ = recv(ints) => { return 0 }
+                default => { return total }
+            }
+        }
+        """
+        generated = emit_c11_ssa_source(source)
+        self.assertIn("lf_runtime_spawn_coro(_lf_ssa_task_spawn_", generated)
+        self.assertIn("if (lf_select_park(", generated)
+        self.assertNotIn("lf_thread_yield_backoff(_sspin_", generated)
+        self._compile_and_run_both(source, 43)
+
+    def test_select_notifications_follow_only_subscribed_channels(self):
+        source = """
+        fn main() -> Int32 {
+            let ch: Channel<Int32> = channel(1)
+            select { case value = recv(ch) => { return value } }
+            return 0
+        }
+        """
+        generated = "#define main unused_lanflow_main\n" + emit_c11_source(source, via_ssa=True)
+        harness = """
+#undef main
+int main(void) {
+    lf_runtime_init();
+    LFChannel_Int32 a = lf_chan_scoped_Int32(1);
+    LFChannel_Int32 b = lf_chan_scoped_Int32(1);
+    LFChannel_Int32 noise = lf_chan_scoped_Int32(1);
+    LFSelectWait target, unrelated;
+    LFSelectLink target_links[3], unrelated_links[1];
+    LFSelectSource *targets[] = {&a->select_source, &b->select_source, &a->select_source};
+    LFSelectSource *others[] = {&noise->select_source};
+    lf_select_begin(&target, target_links, targets, 3);
+    lf_select_begin(&unrelated, unrelated_links, others, 1);
+    lf_chan_send_Int32(noise, 1);
+    if (target.notified || !unrelated.notified || target.count != 3) return 1;
+    lf_chan_send_Int32(a, 2);
+    if (!target.notified || target.count || a->select_source.head || b->select_source.head) return 2;
+    lf_select_end(&target);
+    lf_select_end(&unrelated);
+    lf_chan_destroy_Int32(a);
+    lf_chan_destroy_Int32(b);
+    lf_chan_destroy_Int32(noise);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            c_path = Path(directory) / "select.c"
+            exe = Path(directory) / "select.exe"
+            c_path.write_text(generated + harness, encoding="utf-8")
+            gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
+            compiled = subprocess.run([gcc, "-std=c11", "-O3", "-Wall", "-Werror", str(c_path), "-o", str(exe)], capture_output=True, text=True)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(subprocess.run([str(exe)], timeout=8).returncode, 0)
+
+    def test_pipeline_single_case_select_with_batched_sends(self):
+        source = """
+        stage source(out: Channel<Int32>) capacity 4 {
+            sleep_ms(15)
+            for i in 0..80 { send(out, 1) send(out, 2) send(out, 3) }
+        }
+        stage sink(inp: Channel<Int32>, done: Channel<Int32>) capacity 16 {
+            var total: Int32 = 0
+            for i in 0..240 {
+                select { case value = recv(inp) => { total = total + value } }
+            }
+            send(done, total - 480)
+        }
+        pipeline flow { source -> sink }
+        fn main() -> Int32 {
+            let done: Channel<Int32> = channel(1)
+            flow(done)
+            return recv(done)
+        }
+        """
+        self._compile_and_run_both(source, 0, optimize=3)
 
     def test_self_reaping_detached_threads_mass_spawn(self):
         from lanflow.compiler import emit_c11_source, emit_c11_ssa_source
@@ -3459,7 +3619,7 @@ class Phase8BFeaturesTests(unittest.TestCase):
                     raw_exe = Path(tmpdir) / f"app_{mode}.exe"
                     c_path.write_text(c_code, encoding="utf-8")
                     comp = subprocess.run(
-                        [r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(raw_exe)],
+                        [shutil.which("gcc") or r"D:\c++\bin\gcc.exe", "-std=c11", f"-O{optimize}", "-Wall", str(c_path), "-o", str(raw_exe)],
                         capture_output=True,
                         text=True,
                     )
@@ -3727,6 +3887,273 @@ class Phase9APipelineAndPoolTests(unittest.TestCase):
                 expected,
                 f"SSA binary failed: rc={proc.returncode}, stdout={proc.stdout!r}, stderr={proc.stderr!r}",
             )
+
+    def test_pipeline_adjacent_sends_batch_preserves_order_and_backpressure(self):
+        source = """
+        stage source(out: Channel<Int32>) capacity 1 {
+            for i in 0..90 {
+                let first: Int32 = i * 3
+                let second: Int32 = first + 1
+                let third: Int32 = first + 2
+                send(out, first)
+                send(out, second)
+                send(out, third)
+            }
+        }
+        stage sink(inp: Channel<Int32>, result: Channel<Int32>) capacity CAP {
+            var errors: Int32 = 0
+            for i in 0..270 {
+                if recv(inp) != i { errors = errors + 1 }
+            }
+            send(result, errors)
+        }
+        pipeline chain { source -> sink }
+        fn main() -> Int32 {
+            let result: Channel<Int32> = channel(1)
+            chain(result)
+            return recv(result)
+        }
+        """
+        for capacity in (1, 4, 64):
+            program = source.replace("CAP", str(capacity))
+            generated = emit_c11_source(program, via_ssa=True)
+            self.assertIn("goto _lf_batch_sent_", generated)
+            self._compile_and_run_ssa(program, 0)
+
+    def test_pipeline_batch_receive_through_aliases(self):
+        source = """
+        stage producer(out: Channel<Int32>) capacity 1 {
+            send(out, 3)
+            send(out, 7)
+        }
+        stage consumer(inp: Channel<Int32>, result: Channel<Int32>) capacity CAP {
+            let a: Int32 = recv(inp)
+            let b: Int32 = a
+            let c: Int32 = b
+            let d: Int32 = recv(inp)
+            send(result, a + b + c * 10 + d)
+        }
+        pipeline chain { producer -> consumer }
+        fn main() -> Int32 {
+            let result: Channel<Int32> = channel(1)
+            chain(result)
+            return recv(result)
+        }
+        """
+        for capacity in (1, 4):
+            program = source.replace("CAP", str(capacity))
+            generated = emit_c11_source(program, via_ssa=True)
+            self.assertEqual(generated.count("goto _lf_batch_received_"), 1)
+            # Each value goes straight to its live binding on the fast path.
+            for index in (0, 1):
+                self.assertEqual(generated.count(f" = values[{index}];"), 1)
+            self._compile_and_run_both(program, 43)
+
+    def test_pipeline_batch_receive_wrap_and_short_closed_tail(self):
+        source = """
+        stage producer(out: Channel<Int32>) capacity 1 {
+            for i in 1..303 { send(out, i) }
+        }
+        stage consumer(inp: Channel<Int32>, result: Channel<Int32>) capacity CAP {
+            var errors: Int32 = 0
+            for i in 0..100 {
+                let a: Int32 = recv(inp)
+                let b: Int32 = recv(inp)
+                let c: Int32 = recv(inp)
+                if a != i * 3 + 1 || b != i * 3 + 2 || c != i * 3 + 3 {
+                    errors = errors + 1
+                }
+            }
+            recv(inp)
+            let last: Int32 = recv(inp)
+            let eof: Int32 = recv(inp)
+            if last != 302 || eof != 0 { errors = errors + 1 }
+            send(result, errors)
+        }
+        pipeline chain { producer -> consumer }
+        fn main() -> Int32 {
+            let result: Channel<Int32> = channel(1)
+            chain(result)
+            return recv(result)
+        }
+        """
+        for capacity in (1, 3, 8, 64):
+            program = source.replace("CAP", str(capacity))
+            generated = emit_c11_source(program, via_ssa=True)
+            self.assertEqual(generated.count("goto _lf_batch_received_"), 2)
+            self._compile_and_run_ssa(program, 0)
+
+    _fusion_chain = """
+        stage start(out: Channel<Int32>, n: Int32) capacity 1 {
+            for i in 0..n { send(out, i + 1) }
+        }
+        stage scale(inp: Channel<Int32>, out: Channel<Int32>) capacity 3 {
+            for j in 0..4 {
+                let v: Int32 = recv(inp)
+                send(out, v * 2 + j)
+            }
+            close(out)
+            return
+        }
+        stage shift(inp: Channel<Int32>, out: Channel<Int32>) capacity 1 {
+            for k in 0..4 { send(out, recv(inp) + 1) }
+        }
+        stage sink(inp: Channel<Int32>, result: Channel<Int32>) capacity 7 {
+            var _lf_fused_0: Int32 = 0
+            for i in 0..4 {
+                let v: Int32 = recv(inp)
+                _lf_fused_0 = _lf_fused_0 + v + v
+            }
+            send(result, _lf_fused_0)
+        }
+        pipeline chain {
+            start -> scale
+            scale -> shift
+            shift -> sink
+        }
+        fn main() -> Int32 {
+            let result: Channel<Int32> = channel(1)
+            chain(4, result)
+            return recv(result)
+        }
+    """
+
+    def test_fuse_maps_and_reduction(self):
+        from lanflow.compiler import emit_c11_ssa_source
+        source = self._fusion_chain
+        spawn = "lf_runtime_spawn_coro(_lf_ssa_task_stage_"
+        generated = emit_c11_ssa_source(source, fuse_stages=True)
+        self.assertEqual(generated.count(spawn), 2)
+        self.assertIn("_lf_pipe_ch_0 = lf_chan_scoped_Int32(3)", generated)
+        self.assertNotIn("_lf_pipe_ch_1", generated)
+        for opts in (dict(optimize=1, fuse_stages=True), dict(fuse_stages=False), dict(debug_info=True, fuse_stages=True)):
+            self.assertEqual(emit_c11_ssa_source(source, **opts).count(spawn), 4)
+        self._compile_and_run_both(source, 60)
+        # The short source closes. Each subsequent receive still yields zero.
+        self._compile_and_run_both(source.replace("chain(4,", "chain(2,"), 32)
+
+    def test_fuse_fixed_generator_with_maps(self):
+        from lanflow.compiler import emit_c11_ssa_source
+        source = (self._fusion_chain.replace(", n: Int32", "").replace("0..n", "0..4")
+                  .replace("chain(4, result)", "chain(result)")
+                  .replace("var _lf_fused_0", "sleep_ms(1)\n            var _lf_fused_0"))
+        generated = emit_c11_ssa_source(source, fuse_stages=True)
+        self.assertEqual(generated.count("lf_runtime_spawn_coro(_lf_ssa_task_stage_"), 2)
+        self.assertIn("_lf_pipe_ch_0 = lf_chan_scoped_Int32(7)", generated)
+        self._compile_and_run_both(source, 60)
+
+    def test_fusion_rejects_unsafe_transfers(self):
+        from lanflow.compiler import emit_c11_ssa_source
+        for before, after in (
+            ("j in 0..4", "j in 0..3"),
+            ("v * 2", "v / 2"),
+            ("v * 2", "v + recv(inp)"),
+            ("send(out, v * 2 + j)", "send(out, v)\n                send(out, 9)"),
+            ("let v: Int32 = recv(inp)", "sleep_ms(1)\n                let v: Int32 = recv(inp)"),
+            ("send(result, _lf_fused_0)", "send(result, recv(inp))"),
+        ):
+            with self.subTest(after=after):
+                source = self._fusion_chain.replace(before, after, 1)
+                generated = emit_c11_ssa_source(source, fuse_stages=True)
+                self.assertEqual(generated.count("lf_runtime_spawn_coro(_lf_ssa_task_stage_"), 4)
+
+    def test_fusion_keeps_shared_stages_pipeline_local(self):
+        from lanflow.compiler import check_source
+        from lanflow.stage_fusion import fuse_pipeline_stages
+        program = check_source(self._fusion_chain + """
+            pipeline other {
+                start -> scale
+                scale -> sink
+            }
+        """)
+        optimized = fuse_pipeline_stages(program)
+        self.assertEqual([len(p.edges) for p in program.pipelines], [3, 2])
+        self.assertEqual([len(p.edges) for p in optimized.pipelines], [1, 1])
+        self.assertNotEqual(optimized.pipelines[0].edges, optimized.pipelines[1].edges)
+        for edges in ([("start", "scale", False), ("start", "sink", False)],
+                      [("start", "scale", False), ("sink", "scale", False)],
+                      [("start", "scale", False), ("scale", "start", True)]):
+            program.pipelines[0].edges = edges
+            self.assertEqual(fuse_pipeline_stages(program).pipelines[0].edges, edges)
+
+
+    def test_pipeline_progress_with_more_stages_than_workers(self):
+        # With a one-slot buffer the producer must eventually release its worker.
+        stages = [
+            f"""stage relay{i}(inp: Channel<Int32>, out: Channel<Int32>) capacity 1 {{
+                for j in 0..80 {{ send(out, recv(inp) + 1) }}
+                return
+            }}""" for i in range(6)
+        ]
+        edges = [f"relay{i} -> relay{i+1}" for i in range(5)]
+        source = """
+        stage source(out: Channel<Int32>) capacity 1 {
+            for i in 0..80 { send(out, i) }
+            return
+        }
+        stage sink(inp: Channel<Int32>, result: Channel<Int32>) capacity 1 {
+            var errors: Int32 = 0
+            for i in 0..80 {
+                if recv(inp) != i + 6 { errors = errors + 1 }
+            }
+            send(result, errors)
+            return
+        }
+        """ + "\n".join(stages) + """
+        pipeline chain {
+            source -> relay0
+        """ + "\n".join(edges) + """
+            relay5 -> sink
+        }
+        fn main() -> Int32 {
+            let result: Channel<Int32> = channel(1)
+            chain(result)
+            return recv(result)
+        }
+        """
+        # Verify the fixed chain too, then keep all eight stages live
+        # for the original scheduling test by passing a runtime trip count.
+        from lanflow.compiler import emit_c11_ssa_source
+        fused = emit_c11_ssa_source(source, fuse_stages=True)
+        self.assertEqual(fused.count("lf_runtime_spawn_coro(_lf_ssa_task_stage_"), 2)
+        self._compile_and_run_ssa(source, 0)
+        source = (source.replace("stage source(out: Channel<Int32>)", "stage source(out: Channel<Int32>, n: Int32)")
+                  .replace("for i in 0..80 { send(out, i) }", "for i in 0..n { send(out, i) }")
+                  .replace("chain(result)", "chain(80, result)"))
+        generated = emit_c11_source(source, via_ssa=True)
+        self.assertEqual(generated.count("lf_runtime_spawn_coro(_lf_ssa_task_stage_"), 8)
+        self._compile_and_run_ssa(source, 0)
+
+    def test_pipeline_stage_uses_reactor_and_closes_internal_output(self):
+        source = """
+        stage producer(out: Channel<Int32>) capacity 1 effects {concurrency} {
+            sleep_ms(15)
+            send(out, 41)
+        }
+
+        stage consumer(inp: Channel<Int32>, result: Channel<Int32>) capacity 1 effects {concurrency} {
+            let first: Int32 = recv(inp)
+            let token: CancelToken = cancel_token()
+            if is_some(recv_cancel(inp, token)) { send(result, 0) }
+            else { send(result, first + 1) }
+            return
+        }
+
+        pipeline stages { producer -> consumer }
+
+        fn main() -> Int32 effects {concurrency} {
+            let result: Channel<Int32> = channel(1)
+            stages(result)
+            return recv(result)
+        }
+        """
+        self.assertEqual(run_source(source), 42)
+        self._compile_and_run_both(source, 42)
+        c = emit_c11_source(source, via_ssa=True)
+        self.assertIn("lf_runtime_spawn_coro(_lf_ssa_task_stage_", c)
+        self.assertIn("if (lf_sleep_ms_park(15, &_f->_waiter, _lf_ssa_task_stage_", c)
+        self.assertIn("lf_chan_close_Int32(_f->out)", c)
+        self.assertNotIn("_lf_pipeline_stage_", c)
 
     def test_pipeline_serial_three_way_parity_and_zero_warnings(self):
         src = """
@@ -4218,7 +4645,8 @@ class Phase11NestedAsyncFnTests(unittest.TestCase):
             send(trigger, 6)
             var total: Int32 = 0
             for i in 0..500 { total = total + recv(done) }
-            return total
+            if total != 4500 { return 1 }
+            return 0
         }
         """
         ssa_source = emit_c11_source(source, via_ssa=True)
@@ -4228,7 +4656,7 @@ class Phase11NestedAsyncFnTests(unittest.TestCase):
             from lanflow.compiler import build_native_source
             exe = build_native_source(source, Path(tmpdir) / "chains.exe", opt_level=2, via_ssa=True)
             proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
-            self.assertEqual(proc.returncode, 4500, proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class Phase10LLVMAndWASMExecTests(unittest.TestCase):
@@ -4387,6 +4815,208 @@ class Phase13LLVMMapAndConcurrencyTests(unittest.TestCase):
         self._execute(source)
 
 
+class Phase16BLLVMRuntimeTests(unittest.TestCase):
+    MAP = """
+    fn main() -> Int32 {
+        var m: Map<Int32, Int32> = Map{-1: 5}
+        for i in 0..4096 { m[i] = i * 3 }
+        for i in 0..4096 { m[i] = m[i] + 7 }
+        for i in 0..4096 {
+            if m[i] != i * 3 + 7 { return 1 }
+        }
+        if len(m) != 4097 || is_some(map_get(m, 4096)) { return 2 }
+        return m[-1] + 37
+    }
+    """
+
+    SELECT = """
+    fn main() -> Int32 effects {concurrency} {
+        let q: Channel<Int32> = channel(2)
+        let other: Channel<Bool> = channel(1)
+        let a: Atomic<Int32> = atomic(0)
+        let m: Mutex<Int32> = mutex(1)
+        spawn {
+            lock(m)
+            mutex_set(m, mutex_get(m) + 1)
+            unlock(m)
+            atomic_add(a, 3)
+            send(q, 30)
+        }
+        var total = 0
+        select {
+            case flag = recv(other) => { total = 100 }
+            case n = recv(q) => { total = n }
+            case k = recv(q) => { total = k }
+        }
+        let f: Future<Int32> = async { return 7 }
+        let bonus: Int32 = await f
+        send(q, 9)
+        select { case _ = recv(q) => { total = total + 1 } }
+        close(q)
+        if is_some(select(q)) { return 3 }
+        select { case v = recv(q) => { return 4 } default => { total = total - 1 } }
+        return total + bonus + atomic_load(a) + mutex_get(m)
+    }
+    """
+
+    def _native(self, source, repeats=1):
+        from lanflow.compiler import build_llvm_native_source
+        if not Phase13LLVMMapAndConcurrencyTests._clang():
+            self.skipTest("clang not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = build_llvm_native_source(source, Path(tmp) / "native.exe")
+            for _ in range(repeats):
+                done = subprocess.run([exe], capture_output=True, timeout=15)
+                self.assertEqual(done.returncode, 42, done.stderr)
+
+    def test_map_grow_replace_and_lookup(self):
+        self.assertEqual(run_source(self.MAP), 42)
+        self._native(self.MAP)
+
+    def test_select_consumes_under_lock(self):
+        from lanflow.compiler import emit_llvm_source
+        from lanflow.llvm_rt import LLVM_RUNTIME_C
+        self.assertEqual(run_source(self.SELECT), 42)
+        ir = emit_llvm_source(self.SELECT)
+        self.assertIn("@lf_llvm_select_poll", ir)
+        self.assertNotIn("@lf_llvm_select_take", ir)
+        self.assertNotIn("lf_pause", LLVM_RUNTIME_C)
+        self._native(self.SELECT, 12)
+
+    def test_wasi_map_and_cooperative_jobs(self):
+        from lanflow.compiler import build_llvm_wasi_source
+        zig = shutil.which("zig") or r"D:\tools\zig\zig.exe"
+        runtime = shutil.which("wasmtime") or r"D:\tools\wasmtime\wasmtime.exe"
+        if not Path(zig).is_file() or not Path(runtime).is_file():
+            self.skipTest("Zig or Wasmtime not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, source in (("map", self.MAP), ("jobs", self.SELECT)):
+                wasm = build_llvm_wasi_source(source, Path(tmp) / (name + ".wasm"), zig=zig)
+                done = subprocess.run([runtime, "--invoke", "main", wasm],
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(done.stdout.strip(), "42")
+
+
+    def test_select_array_rotation_and_repeated_blocking(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let a: Channel<Int32> = channel(2)
+            let b: Channel<Int32> = channel(2)
+            let inputs: Array<Channel<Int32>> = [a, b]
+            send(a, 1)
+            send(a, 1)
+            send(b, 2)
+            send(b, 2)
+            let first = unwrap(select(inputs))
+            let second = unwrap(select(inputs))
+            if first == second { return 1 }
+            if unwrap(select(inputs)) + unwrap(select(inputs)) != 3 { return 2 }
+            if is_some(select(inputs)) { return 3 }
+            spawn {
+                for i in 0..1000 { send(b, i) }
+            }
+            var errors = 0
+            for i in 0..1000 {
+                select {
+                    case x = recv(a) => { errors = errors + 1 }
+                    case y = recv(b) => {
+                        if y != i { errors = errors + 1 }
+                    }
+                }
+            }
+            return 42 + errors
+        }
+        """
+        self.assertEqual(run_source(source), 42)
+        self._native(source, 3)
+
+    def test_native_subscriptions_and_dense_payloads(self):
+        from lanflow.llvm_rt import LLVM_RUNTIME_C
+        clang = Phase13LLVMMapAndConcurrencyTests._clang()
+        if not clang:
+            self.skipTest("clang not installed")
+        harness = r"""
+#include <assert.h>
+enum { N = 32, CASES = 10 };
+static LFChan *input, *idle;
+static int32_t results[N];
+static void receive_one(void *arg) {
+    LFChan *channels[CASES];
+    void *dest[CASES];
+    for (int i = 0; i < CASES; ++i) {
+        channels[i] = i % 2 ? input : idle;
+        dest[i] = arg;
+    }
+    int pick = lf_llvm_select_pick(channels, CASES, 0, dest);
+    assert(pick >= 0 && pick % 2 == 1);
+}
+static int subscribed(LFChan *c) {
+    int count = 0;
+    lf_mu_lock(&c->mu);
+    for (LFLink *l = c->subscribers; l; l = l->next) ++count;
+    lf_mu_unlock(&c->mu);
+    return count;
+}
+int main(void) {
+    LFMap *m = lf_llvm_map_new(1, 3);
+    char keybuf[32];
+    const char *key = keybuf;
+    for (int i = 0; i < 2048; ++i) {
+        snprintf(keybuf, sizeof keybuf, "k%d", i);
+        unsigned char payload[3] = {(unsigned char)i, (unsigned char)(i >> 8), 77};
+        lf_llvm_map_set(m, &key, payload);
+        if (i == 10) {
+            lf_llvm_map_set(m, &key, payload);
+            assert(m->cap == 16);
+        }
+    }
+    assert(lf_llvm_map_len(m) == 2048);
+    for (int i = 2047; i >= 0; --i) {
+        snprintf(keybuf, sizeof keybuf, "k%d", i);
+        unsigned char got[3];
+        assert(lf_llvm_map_get(m, &key, got));
+        assert(got[0] == (unsigned char)i && got[1] == i >> 8 && got[2] == 77);
+        assert(!memcmp(got, m->values + 3 * i, 3));
+    }
+    lf_llvm_rt_init();
+    input = lf_llvm_chan_new(1, 4);
+    idle = lf_llvm_chan_new(1, 4);
+    LFChan *unrelated = lf_llvm_chan_new(1, 4);
+    for (int i = 0; i < N; ++i) lf_llvm_rt_spawn(receive_one, &results[i]);
+    // Establish actual registration before sending, independent of timing.
+    while (subscribed(input) != N * CASES / 2 || subscribed(idle) != N * CASES / 2) {}
+    int32_t v = 100;
+    lf_llvm_chan_send(unrelated, &v);
+    lf_mu_lock(&idle->mu);
+    for (LFLink *l = idle->subscribers; l; l = l->next) {
+        lf_mu_lock(&l->waiter->mu);
+        assert(!l->waiter->notified);
+        lf_mu_unlock(&l->waiter->mu);
+    }
+    lf_mu_unlock(&idle->mu);
+    for (v = 1; v <= N; ++v) lf_llvm_chan_send(input, &v);
+    lf_llvm_rt_join_all();
+    bool seen[N + 1] = {0};
+    for (int i = 0; i < N; ++i) {
+        assert(results[i] >= 1 && results[i] <= N && !seen[results[i]]);
+        seen[results[i]] = true;
+    }
+    assert(!subscribed(input) && !subscribed(idle));
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "runtime.c"
+            exe = source.with_suffix(".exe")
+            source.write_text(LLVM_RUNTIME_C + harness, encoding="utf-8")
+            flags = [] if os.name == "nt" else ["-pthread"]
+            subprocess.run([clang, "-std=c11", "-O2", "-Wall", "-Werror", *flags,
+                            str(source), "-o", str(exe)], check=True, timeout=60)
+            for _ in range(5):
+                subprocess.run([exe], check=True, timeout=15)
+
+
 class Phase11DebugInfoTests(unittest.TestCase):
     _SRC = """
 fn helper(x: Int32) -> Int32 {
@@ -4506,7 +5136,8 @@ class Phase12ReactorAndStdlibTests(unittest.TestCase):
             }
             var total: Int32 = 0
             for i in 0..500 { total = total + recv(done) }
-            return total
+            if total != 500 { return 1 }
+            return 0
         }
         """
         ssa_c = emit_c11_source(source, via_ssa=True)
@@ -4526,7 +5157,7 @@ class Phase12ReactorAndStdlibTests(unittest.TestCase):
             started = time.monotonic()
             completed = subprocess.run([str(exe)], capture_output=True, text=True, timeout=8)
             elapsed = time.monotonic() - started
-            self.assertEqual(completed.returncode, 500, completed.stderr)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertLess(elapsed, 4)
 
     def test_tcp_loopback_echo_three_way_and_concurrent_clients(self):
@@ -4562,12 +5193,827 @@ class Phase12ReactorAndStdlibTests(unittest.TestCase):
         }
         """
         ast_c, ssa_c = self._three_way(source, 8, timeout=30)
-        self.assertIn("_lf_socks[4096]", ast_c)
+        for generated in (ast_c, ssa_c):
+            self.assertIn("lf_sock_grow", generated)
+            self.assertNotIn("_lf_socks[4096]", generated)
+        self.assertNotIn("lf_tcp_connect_poll", ast_c)
+        self.assertIn("lf_tcp_connect_poll(&_f->_connect", ssa_c)
         self.assertIn("lf_net_park_read", ssa_c)
         self.assertIn("lf_net_park_write", ssa_c)
         self.assertIn("lf_tcp_accept(_f->_s_listener, 1", ssa_c)
         self.assertIn("_lf_reactor_loop", ssa_c)
         self.assertIn("<winsock2.h>", ast_c)
+
+
+class Phase15NetworkTests(unittest.TestCase):
+    _three_way = Phase12ReactorAndStdlibTests._three_way
+
+    GROW = """
+    fn main() -> Int32 effects {io} {
+        let first: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+        let port: Int32 = tcp_listener_port(first)
+        var last: Int32 = first
+        for i in 0..130 {
+            last = unwrap(tcp_listen("127.0.0.1", 0))
+        }
+        if tcp_listener_port(first) != port { return 1 }
+        let client: Int32 = unwrap(tcp_connect("127.0.0.1", tcp_listener_port(last)))
+        let peer: Int32 = unwrap(tcp_accept(last))
+        let sent: Int32 = unwrap(tcp_write(client, "x"))
+        let data: Text = unwrap(tcp_read(peer, 1))
+        tcp_close(peer)
+        tcp_close(client)
+        for id in first..last { tcp_close(id) }
+        tcp_close(last)
+        let fresh: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+        tcp_close(first)
+        let valid: Bool = tcp_listener_port(fresh) > 0 && tcp_listener_port(first) == 0
+        tcp_close(fresh)
+        if valid && sent == 1 && data == "x" { return 42 }
+        return 2
+    }
+    """
+
+    def test_earlier_timer_interrupts_wait(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let done: Channel<Int32> = channel(2)
+            spawn { sleep_ms(400) send(done, 2) }
+            sleep_ms(40)
+            spawn { sleep_ms(15) send(done, 1) }
+            let first: Int32 = recv(done)
+            let second: Int32 = recv(done)
+            return first * 10 + second
+        }
+        """
+        _, ssa = self._three_way(source, 12)
+        self.assertIn("lf_timer_push(node)", ssa)
+        self.assertIn("lf_timer_pop()", ssa)
+        self.assertNotIn("int timeout = 10;", ssa)
+        self.assertNotIn("<winsock2.h>", ssa)
+
+    def test_reactor_close_wakes_parked_read(self):
+        from lanflow.compiler import build_native_source
+
+        source = """
+        fn main() -> Int32 effects {io, concurrency} {
+            let listener: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+            let client: Int32 = unwrap(tcp_connect("127.0.0.1", tcp_listener_port(listener)))
+            let peer: Int32 = unwrap(tcp_accept(listener))
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                if is_ok(tcp_read(peer, 1)) { send(done, 1) }
+                else { send(done, 42) }
+            }
+            sleep_ms(60)
+            tcp_close(peer)
+            let result: Int32 = recv(done)
+            tcp_close(client)
+            tcp_close(listener)
+            return result
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            exe = build_native_source(source, Path(directory) / "close.exe", via_ssa=True)
+            completed = subprocess.run([str(exe)], capture_output=True, text=True, timeout=8)
+            self.assertEqual(completed.returncode, 42, completed.stderr)
+
+    def test_socket_growth_and_stale_close(self):
+        self._three_way(self.GROW, 42)
+
+    def test_connect_refused_then_repeated_success(self):
+        source = """
+        fn main() -> Int32 effects {io, concurrency} {
+            let listener: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+            let port: Int32 = tcp_listener_port(listener)
+            let other: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+            let closed: Int32 = tcp_listener_port(other)
+            tcp_close(other)
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                var count: Int32 = 0
+                if !is_ok(tcp_connect("127.0.0.1", closed)) { count = count + 1 }
+                for i in 0..3 {
+                    let client: Int32 = unwrap(tcp_connect("127.0.0.1", port))
+                    tcp_close(client)
+                    count = count + 1
+                }
+                send(done, count)
+            }
+            for i in 0..3 { tcp_close(unwrap(tcp_accept(listener))) }
+            tcp_close(listener)
+            return recv(done)
+        }
+        """
+        _, ssa = self._three_way(source, 4)
+        self.assertIn("lf_reactor_register(0, 0, _f->_connect.fd, LF_WRITE_EVENT", ssa)
+        self.assertIn("SO_ERROR", ssa)
+
+
+class Phase15BytesTests(unittest.TestCase):
+    _three_way = Phase12ReactorAndStdlibTests._three_way
+
+    CORE = """
+    fn middle(s: Text) -> Bytes {
+        let data: Bytes = bytes_from_text(s)
+        return bytes_slice(data, 1, bytes_len(data) - 1)
+    }
+    fn main() -> Int32 {
+        let a: Bytes = middle("aé世🙂b")
+        if bytes_len(a) != 9 || bytes_at(a, 0) != 195 || bytes_at(a, 8) != 130 { return 1 }
+        if bytes_at(a, -1) != -1 || bytes_at(a, 9) != -1 { return 2 }
+        let part: Bytes = bytes_slice(a, -4, 1)
+        if bytes_len(part) != 1 || bytes_at(part, 0) != 195 { return 3 }
+        let big: Bytes = middle("x0123456789abcdefghijy")
+        if bytes_len(big) != 20 || bytes_at(big, 19) != 106 { return 7 }
+        if bytes_slice(big, 10, 20) != bytes_from_text("abcdefghij") { return 8 }
+        if big != bytes_from_text("0123456789abcdefghij") || part >= a { return 9 }
+        return 42
+    }
+    """
+
+    UTF8_CASE = """
+        fn decode(view: Bytes) -> Result<Text,Text> {
+            let value = text_from_utf8(view)?
+            return ok(value)
+        }
+        fn main() -> Int32 {
+            let a: Bytes = bytes_from_text("é世🙂")
+            let part: Bytes = bytes_slice(a, 0, 1)
+            if is_ok(decode(part)) || is_ok(text_from_utf8(bytes_slice(a, 1, 2))) { return 1 }
+            if unwrap(text_from_utf8(bytes_slice(a, -4, 99))) != "é世🙂" { return 2 }
+            if unwrap(text_from_utf8(bytes_slice(a, 99, 3))) != "" { return 3 }
+            if unwrap(decode(bytes_slice(a, 2, 5))) != "世" { return 4 }
+            return 42
+        }
+        """
+
+    def test_byte_views_and_utf8_boundaries(self):
+        for code in self._three_way(self.UTF8_CASE, 42) + self._three_way(self.CORE, 42):
+            for header in ("winsock2.h", "windows.h", "pthread.h", "stdatomic.h", "Python.h"):
+                self.assertNotIn(header, code)
+
+    def test_bytes_require_explicit_conversion_and_io(self):
+        for call in ('bytes_len("s")', 'text_len(bytes_from_text("s"))', 'tcp_write_bytes(0, "s")',
+                     'tcp_write(0, bytes_from_text("s"))', 'print(bytes_from_text("s"))'):
+            with self.subTest(call=call), self.assertRaisesRegex(LanFlowError, "Bytes"):
+                check_source("fn main() -> Int32 effects {io} { " + call + " return 0 }")
+        for call in ('tcp_read_bytes(1, 1)', 'tcp_write_bytes(1, bytes_from_text("s"))'):
+            with self.subTest(call=call), self.assertRaisesRegex(LanFlowError, "effect io"):
+                check_source("fn main() -> Int32 effects {cpu} { " + call + " return 0 }")
+
+    def test_binary_echo_and_eof_with_reactor(self):
+        source = """
+        fn main() -> Int32 effects {io, concurrency} {
+            let listener: Int32 = unwrap(tcp_listen("127.0.0.1", 0))
+            let port: Int32 = tcp_listener_port(listener)
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                let conn: Int32 = unwrap(tcp_accept(listener))
+                let data: Bytes = unwrap(tcp_read_bytes(conn, 64))
+                let sent: Int32 = unwrap(tcp_write_bytes(conn, data))
+                tcp_close(conn)
+                tcp_close(listener)
+                send(done, sent)
+            }
+            let client: Int32 = unwrap(tcp_connect("127.0.0.1", port))
+            let raw: Bytes = bytes_slice(bytes_from_text("é"), 1, 2)
+            let count: Int32 = unwrap(tcp_write_bytes(client, raw))
+            let response: Bytes = unwrap(tcp_read_bytes(client, 1))
+            let eof: Bytes = unwrap(tcp_read_bytes(client, 1))
+            tcp_close(client)
+            let sent: Int32 = recv(done)
+            if count == 1 && sent == 1 && response == raw && bytes_len(eof) == 0 && !is_ok(text_from_utf8(response)) { return 17 }
+            return 0
+        }
+        """
+        ast, ssa = self._three_way(source, 17)
+        self.assertIn("lf_arena_free(&_arena);", ast)
+        self.assertIn("lf_arena_free(&_f->_bytes_arena);", ssa)
+        self.assertRegex(ssa, r"lf_tcp_read_bytes\([^;]*, 1, &_wouldblock_")
+        self.assertRegex(ssa, r"lf_tcp_write_bytes\([^;]*, 1, &_wouldblock_")
+        self.assertIn("if (lf_net_park_read(", ssa)
+        self.assertIn("if (lf_net_park_write(", ssa)
+
+    def test_decoded_text_survives_suspend_and_escaping_bytes(self):
+        local = """
+        fn main() -> Int32 effects {concurrency} {
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                let decoded: Text = unwrap(text_from_utf8(bytes_from_text("0123456789abcdefghij")))
+                let view: Bytes = bytes_slice(bytes_from_text(decoded), 2, 20)
+                sleep_ms(5)
+                send(done, bytes_at(view, 17))
+            }
+            return recv(done)
+        }
+        """
+        _, ssa = self._three_way(local, 106)
+        self.assertIn("lf_text_from_utf8(&_f->_bytes_arena", ssa)
+        self.assertIn("lf_sleep_ms_park(", ssa)
+        escaping = """
+        fn main() -> Int32 effects {concurrency} {
+            let out: Channel<Bytes> = channel(1)
+            spawn {
+                let decoded: Text = unwrap(text_from_utf8(bytes_from_text("0123456789abcdefghij")))
+                send(out, bytes_from_text(decoded))
+            }
+            sleep_ms(5)
+            let view: Bytes = recv(out)
+            return bytes_at(view, 19)
+        }
+        """
+        for code in self._three_way(escaping, 106):
+            self.assertIn("lf_message_copy(v.storage.ptr", code)
+            self.assertIn("lf_message_take(arena, slot->payload)", code)
+            self.assertNotIn("lf_text_from_utf8(NULL,", code)
+
+    def test_nul_and_non_utf8_wire_bytes(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Read one octet per call so a fragmented TCP stream is equally valid.
+        payload = b"\x00\xff\x80\xc0"
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(10)
+            server.listen()
+            source = """
+            fn main() -> Int32 effects {io} {
+                let fd: Int32 = unwrap(tcp_connect("127.0.0.1", PORT))
+                if is_ok(tcp_read_bytes(fd, 0)) { return 1 }
+                var total: Int32 = 0
+                for i in 0..4 {
+                    let raw: Bytes = unwrap(tcp_read_bytes(fd, 1))
+                    if is_ok(text_from_utf8(raw)) { return 2 }
+                    total = total + bytes_at(raw, 0)
+                    if unwrap(tcp_write_bytes(fd, raw)) != 1 { return 3 }
+                }
+                tcp_close(fd)
+                if is_ok(tcp_write_bytes(fd, bytes_from_text("a"))) { return 4 }
+                return total - 533
+            }
+            """.replace("PORT", str(server.getsockname()[1]))
+
+            def peer():
+                for _ in range(3):
+                    client, _addr = server.accept()
+                    with client:
+                        client.settimeout(10)
+                        client.sendall(payload)
+                        echo = b"".join(client.recv(1) for _ in payload)
+                        self.assertEqual(echo, payload)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(peer)
+                self._three_way(source, 42)
+                result.result(timeout=10)
+
+    def test_bytes_llvm(self):
+        from lanflow.compiler import build_llvm_native_source, emit_llvm_source
+
+        self.assertIn("call ptr @lf_llvm_text_from_utf8", emit_llvm_source(self.UTF8_CASE))
+        with tempfile.TemporaryDirectory() as directory:
+            if not Phase13LLVMMapAndConcurrencyTests._clang():
+                self.skipTest("clang not installed")
+            for level in (0, 3):
+                exe = build_llvm_native_source(self.UTF8_CASE, Path(directory) / f"utf8{level}.exe", opt_level=level)
+                self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+            exe = build_llvm_native_source(self.CORE, Path(directory) / "bytes.exe")
+            self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+
+    def test_bytes_wasm(self):
+        from lanflow.compiler import emit_llvm_source
+
+        with tempfile.TemporaryDirectory() as directory:
+            ir = emit_llvm_source(self.CORE, target="wasm32-unknown-unknown")
+            self.assertNotIn("@lf_llvm_", ir)
+            self.assertNotIn("@malloc", ir)
+            zig = shutil.which("zig") or r"D:\tools\zig\zig.exe"
+            wasmtime = shutil.which("wasmtime") or r"D:\tools\wasmtime\wasmtime.exe"
+            if not Path(zig).is_file() or not Path(wasmtime).is_file():
+                self.skipTest("zig or wasmtime not installed")
+            ll = Path(directory) / "bytes.ll"
+            wasm = ll.with_suffix(".wasm")
+            ll.write_text(ir, encoding="utf-8")
+            subprocess.run([zig, "build-exe", ll, "-target", "wasm32-freestanding", "-O",
+                            "ReleaseSmall", "-fno-entry", f"-femit-bin={wasm}"], check=True, timeout=60)
+            proc = subprocess.run([wasmtime, "--invoke", "main", wasm], capture_output=True,
+                                  text=True, check=True, timeout=10)
+            self.assertEqual(proc.stdout.strip(), "42")
+
+
+class Phase15BufferLifetimeTests(unittest.TestCase):
+    _three_way = Phase12ReactorAndStdlibTests._three_way
+
+    def test_nested_iteration_cleanup_and_live_prefix(self):
+        source = """
+        fn main() -> Int32 {
+            let prefix: Text = text_slice("abcdefgh", 2, 6)
+            var total: Int32 = 0
+            for i in 0..4 {
+                let outer: Text = text_slice("0123456789", i, i + 2)
+                for j in 0..8 {
+                    let tmp: Text = text_slice("abcdef", j % 3, 5)
+                    if j == 2 { continue }
+                    if j == 5 { break }
+                    total = total + text_len(tmp)
+                }
+                total = total + text_byte_at(outer, 0) - 48
+            }
+            if prefix != "cdef" { return 1 }
+            return total
+        }
+        """
+        _, ssa = self._three_way(source, 78)
+        self.assertGreaterEqual(ssa.count("lf_arena_rewind(&_arena,"), 2)
+
+    def test_zero_trip_loop_preserves_initial_buffer(self):
+        source = """
+        fn size(n: Int32) -> Int32 {
+            var keep: Text = "initial"
+            for i in 0..n {
+                keep = text_slice("012345678", i, 9)
+            }
+            return text_len(keep)
+        }
+        fn main() -> Int32 { return size(0) * 10 + size(2) }
+        """
+        self._three_way(source, 78)
+
+    def test_loop_carried_text_is_not_rewound(self):
+        source = """
+        fn main() -> Int32 {
+            var keep: Text = "init"
+            for i in 0..8 {
+                let next: Text = text_slice("123456789", i, 9)
+                keep = next
+            }
+            let tail: Text = text_slice("abc", 0, 3)
+            if keep == "89" && tail == "abc" { return 42 }
+            return 1
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertNotIn("lf_arena_rewind(&_arena,", code)
+
+    def test_bounded_bytes_channel_across_suspensions(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Bytes> = channel(1)
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                for i in 0..400 {
+                    let t: Text = text_slice("0123456789abcdefghijklmnopqrstuv", i % 2, 30)
+                    send(q, bytes_slice(bytes_from_text(t), 1, 28))
+                }
+                close(q)
+            }
+            spawn {
+                var sum: Int32 = 0
+                for i in 0..400 {
+                    let data: Bytes = recv(q)
+                    if i == 0 { sleep_ms(5) }
+                    sum = sum + bytes_at(data, 0) - 48
+                }
+                send(done, sum % 127)
+            }
+            return recv(done)
+        }
+        """
+        ast, ssa = self._three_way(source, 92)
+        self.assertIn("lf_arena_rewind(&_arena,", ast)
+        self.assertGreaterEqual(ssa.count("lf_arena_rewind(&_f->_bytes_arena,"), 2)
+        self.assertIn("lf_chan_park_send_Bytes(", ssa)
+        self.assertIn("lf_chan_park_recv_Bytes(", ssa)
+
+    def test_text_channel_select_cancel_and_undrained_close(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Text> = channel(4)
+            let tok: CancelToken = cancel_token()
+            send(q, text_slice("abcdefgh", 0, 3))
+            send(q, "second")
+            send(q, "third")
+            send(q, "unread")
+            let a: Text = unwrap(select(q))
+            let b: Text = unwrap(recv_cancel(q, tok))
+            var total: Int32 = 0
+            select { case item = recv(q) => { total = text_len(item) } }
+            close(q)
+            if a == "abc" && b == "second" { return total }
+            return 0
+        }
+        """
+        for code in self._three_way(source, 5):
+            self.assertIn("free(ch->slots[i].payload)", code)
+            self.assertIn("lf_register_resource(&ch->resource", code)
+
+    def test_escaped_receive_lives_until_join(self):
+        source = """
+        fn take(q: Channel<Bytes>) -> Bytes effects {concurrency} {
+            return recv(q)
+        }
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Bytes> = channel(1)
+            send(q, bytes_from_text("abcdef0123456789XYZ"))
+            let first: Bytes = take(q)
+            send(q, bytes_from_text("short"))
+            let second: Bytes = take(q)
+            send(q, bytes_from_text("0123456789abcdefxyz"))
+            close(q)
+            if bytes_at(first, 18) == 90 && bytes_len(second) == 5 { return 42 }
+            return 0
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertIn("lf_arena_free(&lf_rt_messages)", code)
+
+
+class Phase15NestedMessageTests(unittest.TestCase):
+    _three_way = Phase12ReactorAndStdlibTests._three_way
+
+    def test_channel_record_snapshot(self):
+        source = """
+        record Packet { title: Text, body: Bytes, seq: Int32 }
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Packet> = channel(2)
+            let done: Channel<Int32> = channel(1)
+            spawn {
+                for i in 0..400 {
+                    let s: Text = text_slice("0123456789abcdefghijklmnopqrstuv", i % 2, 30)
+                    let b: Bytes = bytes_slice(bytes_from_text(s), 1, 28)
+                    send(q, Packet { title: s, body: b, seq: i })
+                }
+            }
+            spawn {
+                var total: Int32 = 0
+                for i in 0..400 {
+                    let p: Packet = recv(q)
+                    if i < 1 { sleep_ms(5) }
+                    if text_byte_at(p.title, 0) == 48 + i % 2 && bytes_at(p.body, 0) == 49 + i % 2 && p.seq == i {
+                        total = total + 1
+                    }
+                }
+                send(done, total % 127)
+            }
+            return recv(done)
+        }
+        """
+        for code in self._three_way(source, 19):
+            self.assertIn("slot->payload = total ? lf_message_alloc(total)", code)
+            self.assertGreaterEqual(code.count("lf_arena_rewind(&"), 2)
+
+    def test_channel_option_snapshot(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Option<Bytes>> = channel(3)
+            spawn {
+                let a: Option<Bytes> = none()
+                send(q, a)
+                let t: Text = text_slice("0123456789abcdefghij", 1, 20)
+                send(q, some(bytes_from_text(t)))
+                send(q, some(bytes_from_text("hi")))
+            }
+            let empty: Option<Bytes> = recv(q)
+            let first: Bytes = unwrap(recv(q))
+            let last: Bytes = unwrap(recv(q))
+            if !is_some(empty) && bytes_at(first, 18) == 106 && bytes_len(last) == 2 { return 42 }
+            return 0
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertIn("slot->payload = total ? lf_message_alloc(total)", code)
+
+    def test_channel_result_snapshot(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Result<Bytes, Text>> = channel(3)
+            spawn {
+                let t: Text = text_slice("0123456789abcdefghij", 1, 20)
+                let good: Result<Bytes, Text> = ok(bytes_from_text(t))
+                let bad: Result<Bytes, Text> = err(t)
+                send(q, good)
+                send(q, bad)
+                let unread: Result<Bytes, Text> = err(t)
+                send(q, unread)
+            }
+            let a: Result<Bytes, Text> = recv(q)
+            let b: Result<Bytes, Text> = recv(q)
+            if is_ok(a) && !is_ok(b) && bytes_at(unwrap(a), 18) == 106 { return 42 }
+            return 0
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertIn("slot->payload = total ? lf_message_alloc(total)", code)
+
+    def test_channel_tuple_snapshot(self):
+        source = """
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Tuple<Text, Option<Bytes>>> = channel(1)
+            spawn {
+                let t: Text = text_slice("0123456789abcdefghij", 1, 20)
+                let pair: Tuple<Text, Option<Bytes>> = (t, some(bytes_from_text(t)))
+                send(q, pair)
+            }
+            let a: Tuple<Text, Option<Bytes>> = recv(q)
+            if a[0] == "123456789abcdefghij" && bytes_at(unwrap(a[1]), 18) == 106 { return 42 }
+            return 0
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertIn("slot->payload = total ? lf_message_alloc(total)", code)
+
+    def test_channel_variant_snapshot(self):
+        source = """
+        enum Event { Payload(Text, Bytes), Failure(Text), Empty }
+        fn score(e: Event) -> Int32 {
+            return match e {
+                Event.Payload(s, b) => text_len(s) + bytes_len(b)
+                Event.Failure(s) => text_len(s)
+                _ => 0
+            }
+        }
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Event> = channel(3)
+            spawn {
+                let t: Text = text_slice("0123456789abcdefghij", 1, 20)
+                send(q, Event.Payload(t, bytes_from_text(t)))
+                send(q, Event.Failure(text_slice(t, 0, 4)))
+                send(q, Event.Empty)
+            }
+            let first: Event = recv(q)
+            let second: Event = recv(q)
+            let third: Event = recv(q)
+            return score(first) + score(second) + score(third)
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertIn("slot->payload = total ? lf_message_alloc(total)", code)
+            self.assertIn("v.tag == Event_TAG_Payload && v.as.Payload._1.len", code)
+
+    def test_mixed_mutable_payload_keeps_conservative_lifetime(self):
+        source = """
+        record Mixed { name: Text, data: Array<Int32> }
+        fn main() -> Int32 effects {concurrency} {
+            let q: Channel<Mixed> = channel(1)
+            spawn {
+                let t: Text = text_slice("abcdef", 1, 4)
+                send(q, Mixed { name: t, data: [39, 0] })
+            }
+            let item: Mixed = recv(q)
+            return text_len(item.name) + item.data[0]
+        }
+        """
+        for code in self._three_way(source, 42):
+            self.assertNotIn("lf_message_take(", code)
+            self.assertIn("lf_text_slice(NULL,", code)
+
+
+class Phase15ArrayReferenceTests(unittest.TestCase):
+    _three_way = Phase12ReactorAndStdlibTests._three_way
+
+    MUTATE = """
+    fn change(p: &mut Array<Int32>, i: Int32) -> Unit {
+        (*p)[i] = p[i] + 20
+        p[i] = (*p)[i] + 20
+    }
+    fn main() -> Int32 {
+        var a: Array<Int32> = [1, 2, 3]
+        change(&mut a, 1)
+        return a[1]
+    }
+    """
+    SHADOW = """
+    fn main() -> Int32 {
+        var sum: Int32 = 0
+        for i in 0..3 {
+            for i in 0..4 { sum = sum + i }
+            sum = sum + i
+        }
+        return sum
+    }
+    """
+
+    def test_mutable_array_references_and_shadowed_induction(self):
+        from lanflow.formatter import format_source
+
+        source = format_source(self.MUTATE)
+        self.assertIn("(*p)[i]", source)
+        self._three_way(source, 42)
+        self._three_way(self.SHADOW, 21)
+        self._three_way("""
+        fn main() -> Int32 {
+            var a: Array<Int32> = [0, 1]
+            let p: MutRef<Array<Int32>> = &mut a
+            (*p)[1] = 42
+            return p[1]
+        }
+        """, 42)
+
+    def test_immutable_array_references_cannot_write(self):
+        for lhs in ("p[i]", "(*p)[i]"):
+            with self.subTest(lhs=lhs), self.assertRaisesRegex(LanFlowError, "immutable reference"):
+                check_source("fn bad(p: &Array<Int32>, i: Int32) -> Unit { " + lhs + " = 1 }")
+
+    def test_indirect_array_bounds(self):
+        from lanflow.compiler import build_native_source, emit_llvm_source
+
+        with tempfile.TemporaryDirectory() as directory:
+            for index in (-1, 3):
+                source = self.MUTATE.replace("change(&mut a, 1)", f"change(&mut a, {index})")
+                with self.assertRaisesRegex(LanFlowError, "index out of bounds"):
+                    run_source(source)
+                ir = emit_llvm_source(source)
+                self.assertIn("icmp ult i32 %index, %length", ir)
+                self.assertGreaterEqual(ir.count("call void @lf.check_index"), 4)
+                for ssa in (False, True):
+                    exe = build_native_source(source, Path(directory) / f"bounds_{index}_{ssa}.exe", via_ssa=ssa)
+                    done = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("index out of bounds", done.stderr)
+
+    def test_array_ref_wasm_bounds(self):
+        from lanflow.compiler import emit_llvm_source
+
+        zig = shutil.which("zig") or r"D:\tools\zig\zig.exe"
+        wasmtime = shutil.which("wasmtime") or r"D:\tools\wasmtime\wasmtime.exe"
+        if not Path(zig).is_file() or not Path(wasmtime).is_file():
+            self.skipTest("zig or wasmtime not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            for index in (1, -1, 3):
+                source = self.MUTATE.replace("change(&mut a, 1)", f"change(&mut a, {index})")
+                ll = Path(directory) / f"array_{index}.ll"
+                wasm = ll.with_suffix(".wasm")
+                ll.write_text(emit_llvm_source(source, target="wasm32-unknown-unknown"), encoding="utf-8")
+                subprocess.run([zig, "build-exe", ll, "-target", "wasm32-freestanding", "-O",
+                                "ReleaseSmall", "-fno-entry", f"-femit-bin={wasm}"], check=True, timeout=60)
+                done = subprocess.run([wasmtime, "--invoke", "main", wasm], capture_output=True,
+                                      text=True, timeout=10)
+                if index == 1:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(done.stdout.strip(), "42")
+                else:
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("unreachable", done.stderr.lower())
+
+    def test_array_ref_llvm(self):
+        from lanflow.compiler import build_llvm_native_source
+
+        if not Phase13LLVMMapAndConcurrencyTests._clang():
+            self.skipTest("clang not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            for source, expected in ((self.MUTATE, 42), (self.SHADOW, 21)):
+                exe = build_llvm_native_source(source, Path(directory) / f"array_{expected}.exe")
+                self.assertEqual(subprocess.run([exe], timeout=10).returncode, expected)
+
+
+class Phase16ALayoutTests(unittest.TestCase):
+    _assert_four_way_parity = Phase6EInnovationGateTests._assert_four_way_parity
+    _compile_and_run_wall = Phase6EInnovationGateTests._compile_and_run_wall
+
+    ROWS = """
+    record Row { flag: Bool, weight: Float64, cold: Int32, id: Int32 }
+    fn main() -> Int32 {
+        let a = Row { flag: true, weight: 1.5, cold: 91, id: 21 }
+        let b = Row { flag: false, weight: 3.5, cold: 81, id: 42 }
+        let data: Array<Row> = [ITEMS]
+        let row = data[len(data) - 1]
+        let copy = row
+        if copy.flag && row.weight == 1.5 { return copy.id }
+        return row.id
+    }
+    """
+
+    def test_odd_length_slab_alignment_aliases_and_threshold(self):
+        for size, expected in ((256, 42), (257, 21), (512, 42)):
+            source = self.ROWS.replace("ITEMS", ", ".join((["a", "b"] * size)[:size]))
+            c = emit_c11_source(source, via_ssa=True)
+            body = c[c.rindex("int32_t main(void) {"):]
+            self.assertNotIn("_soa_1_cold", body)
+            self.assertEqual(body.count("lf_arena_alloc("), int(size > 256))
+            if size > 256:
+                self.assertIn("sizeof(*_soa_block_1)", body)
+                self.assertIn(f"double col_weight[{size}]", body)
+                self.assertIn("restrict _soa_1_id", body)
+                self.assertIn("lf_arena_free(&_arena)", body)
+                if size == 512:
+                    self.assertIn("_base += 2", body)
+            else:
+                self.assertIn("_soa_1_weight[256]", body)
+            self._assert_four_way_parity(source, expected)
+
+    def test_record_copy_escape_preserves_aos_and_bounds(self):
+        source = self.ROWS.replace("ITEMS", ", ".join(["a", "b"] * 160))
+        escape = ("fn read(r: Row) -> Int32 { return r.id }\n" +
+                  source.replace("return copy.id", "return read(copy)"))
+        c = emit_c11_source(escape, via_ssa=True)
+        self.assertNotIn("_soa_block_", c)
+        self.assertIn("lf_arr_alloc_Row(&_arena, 320, NULL)", c)
+        self._assert_four_way_parity(escape, 42)
+        bad = source.replace("len(data) - 1", "len(data)")
+        with self.assertRaisesRegex(LanFlowError, "index out of bounds"):
+            run_source(bad)
+        result = self._compile_and_run_wall(emit_c11_source(bad, via_ssa=True))
+        if result is not None:
+            self.assertNotEqual(result[0], 0)
+            self.assertIn("index out of bounds", result[2])
+
+    SORT = """
+    fn sort(p: &mut Array<Int32>) -> Unit {
+        for i in 0..4 {
+            for i in 0..(4 - i) {
+                if (*p)[i] > p[i + 1] {
+                    let temp = p[i]
+                    (*p)[i] = p[i + 1]
+                    p[i + 1] = temp
+                }
+            }
+        }
+    }
+    fn read(p: &Array<Int32>, i: Int32) -> Int32 { return p[i] }
+    fn main() -> Int32 {
+        var data: Array<Int32> = [5, 2, -1, 2, 0]
+        sort(&mut data)
+        if data[0] != -1 || data[1] != 0 || data[2] != 2 || data[3] != 2 { return 1 }
+        return read(&data, 4) + 37
+    }
+    """
+
+    def test_shadowed_sort_and_reference_attributes(self):
+        from lanflow.compiler import emit_llvm_source, build_llvm_native_source
+        self._assert_four_way_parity(self.SORT, 42)
+        for level in (0, 2, 3):
+            ir = emit_llvm_source(self.SORT, optimize=level)
+            self.assertIn("@sort(ptr noalias %p)", ir)
+            self.assertIn("@read(ptr readonly %p, i32 %i)", ir)
+            if Phase13LLVMMapAndConcurrencyTests._clang():
+                with tempfile.TemporaryDirectory() as folder:
+                    exe = build_llvm_native_source(self.SORT, Path(folder) / "sort.exe", opt_level=level)
+                    self.assertEqual(subprocess.run([exe], timeout=10).returncode, 42)
+
+    def test_range_bounds_precede_inner_binding(self):
+        source = """
+        fn main() -> Int32 {
+            var total: Int32 = 0
+            for i in 0..3 {
+                for i in i..(4 - i) { total = total + i }
+                total = total + i
+            }
+            return total
+        }
+        """
+        self._assert_four_way_parity(source, 12)
+        # The outer proof for data[i] must not leak into the inner loop.
+        bad = """
+        fn main() -> Int32 {
+            let data: Array<Int32> = [1, 2]
+            var total = 0
+            for i in 0..len(data) {
+                for i in 0..3 { total = total + data[i] }
+            }
+            return total
+        }
+        """
+        for ssa in (False, True):
+            result = self._compile_and_run_wall(emit_c11_source(bad, via_ssa=ssa))
+            if result is not None:
+                self.assertNotEqual(result[0], 0)
+                self.assertIn("index out of bounds", result[2])
+
+    def test_branch_local_ssa_definitions_are_distinct(self):
+        from lanflow.compiler import emit_llvm_source
+        source = """
+        fn choose(t1: Int32) -> Int32 {
+            var result = 0
+            if t1 > 0 {
+                let x = t1 + 1
+                result = x
+            } else {
+                let x = 20 - t1
+                result = x
+            }
+            return result
+        }
+        fn main() -> Int32 { return choose(19) + choose(-2) }
+        """
+        self._assert_four_way_parity(source, 42)
+        ir = emit_llvm_source(source)
+        self.assertNotIn("None", ir)
+        self.assertEqual(ir.count("  %x ="), 1)
+
+    def test_no_llvm_noalias_for_unproven_inputs(self):
+        from lanflow.compiler import emit_llvm_source
+        ir = emit_llvm_source("""
+        fn pair(p: &mut Int32, q: &Int32) -> Unit { *p = *q }
+        fn forward(p: &mut Int32) -> Unit { inc(p) }
+        fn inc(p: &mut Int32) -> Unit { *p = *p + 1 }
+        fn main() -> Int32 { return 0 }
+        """)
+        self.assertIn("@pair(ptr %p, ptr readonly %q)", ir)
+        self.assertIn("@forward(ptr %p)", ir)
+        self.assertIn("@inc(ptr noalias %p)", ir)
+
 
 
 class Phase14BootstrapFrontendTests(unittest.TestCase):
@@ -4606,7 +6052,9 @@ class Phase14BootstrapFrontendTests(unittest.TestCase):
         from lanflow.compiler import build_native_file, emit_c11_file
 
         root = Path(__file__).resolve().parent.parent
+        from bootstrap.check_front import generated, samples, verify
         front = root / "bootstrap" / "lanflow_front.lf"
+        builds = []
         gcc = shutil.which("gcc") or r"D:\c++\bin\gcc.exe"
         with tempfile.TemporaryDirectory() as tmp:
             for via_ssa in (False, True):
@@ -4617,6 +6065,7 @@ class Phase14BootstrapFrontendTests(unittest.TestCase):
                 self.assertEqual(syntax.returncode, 0, syntax.stderr)
                 self.assertEqual(syntax.stderr, "")
                 exe = build_native_file(front, Path(tmp) / ("front_ssa.exe" if via_ssa else "front_ast.exe"), via_ssa=via_ssa, release=True)
+                builds.append(exe)
                 for sample in [*sorted((root / "examples").glob("*.lf")), front]:
                     done = subprocess.run([str(exe), str(sample)], capture_output=True, text=True, timeout=15)
                     self.assertEqual(done.returncode, 0, f"{sample}: {done.stdout} {done.stderr}")
@@ -4628,6 +6077,114 @@ class Phase14BootstrapFrontendTests(unittest.TestCase):
                     self.assertNotEqual(done.returncode, 0)
                     self.assertRegex(done.stdout, r"err line=\d+")
                 self.assertNotEqual(subprocess.run([str(exe)], capture_output=True, timeout=10).returncode, 0)
+
+            valid, invalid = verify(builds, [*samples(root), *generated(17, 64)])
+            self.assertGreater(valid, 250)
+            self.assertGreater(invalid, 0)
+
+            from bootstrap import check_semantics
+            inputs, _ = check_semantics.corpus()
+            accepted, rejected = check_semantics.verify(builds, inputs)
+            self.assertGreater(accepted, 200)
+            self.assertGreater(rejected, 50)
+
+            from bootstrap import check_borrows, check_codegen
+            good, errors = check_borrows.verify(builds, check_borrows.corpus())
+            self.assertGreater(good, 200)
+            self.assertGreater(errors, 20)
+            programs, size, _ = check_codegen.verify(builds, gcc)
+            self.assertGreaterEqual(programs, 28)
+            self.assertGreater(size, 0)
+
+    def test_bootstrap_borrow_and_codegen_fixtures(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from bootstrap.check_borrows import cases, result
+
+        borrows = list(cases())
+        self.assertGreaterEqual(len(borrows), 16)
+        self.assertEqual(len({s for _, s in borrows}), len(borrows))
+        self.assertTrue(any(result(s) == "ok" for _, s in borrows))
+        self.assertTrue(any(result(s) != "ok" for _, s in borrows))
+        fixture = Path(__file__).resolve().parents[1] / "bootstrap" / "codegen_cases.json"
+        rows = json.loads(fixture.read_text(encoding="utf8"))
+        self.assertEqual(len({r["name"] for r in rows}), len(rows))
+        for row in rows:
+            with self.subTest(name=row["name"]):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    status = run_source(row["source"])
+                self.assertEqual((output.getvalue(), status), (row["stdout"], row["status"]))
+                if row["name"] == "record_copy_update":
+                    output = io.StringIO()
+                    with patch("lanflow.interpreter.try_compile_function", return_value=None), redirect_stdout(output):
+                        status = run_source(row["source"])
+                    self.assertEqual((output.getvalue(), status), (row["stdout"], row["status"]))
+
+    def test_native_borrow_storage_regressions(self):
+        """Copies survive writes through loans and map references survive rehash."""
+        import json
+        from lanflow.compiler import build_native_file
+
+        fixture = Path(__file__).resolve().parents[1] / "bootstrap" / "codegen_cases.json"
+        rows = {row["name"]: row for row in json.loads(fixture.read_text(encoding="utf8"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "borrow.lf"
+            for name in ("record_projection_preserves_sibling", "map_growth", "map_reference_update"):
+                case = rows[name]
+                src.write_text(case["source"], encoding="utf8")
+                for via_ssa in (False, True):
+                    with self.subTest(name=name, via_ssa=via_ssa):
+                        exe = build_native_file(src, Path(tmp) / "borrow.exe", via_ssa=via_ssa, release=True)
+                        run = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+                        self.assertEqual(run.returncode, case["status"], run.stderr)
+                        self.assertEqual(run.stdout, case["stdout"])
+
+    def test_bootstrap_semantic_contract(self):
+        from bootstrap.check_semantics import cases, host
+
+        fixtures = list(cases())
+        self.assertGreaterEqual(len(fixtures), 30)
+        self.assertEqual(len({name for name, _ in fixtures}), len(fixtures))
+        self.assertEqual(len({source for _, source in fixtures}), len(fixtures))
+        # The self-hosted type pass deliberately stops before borrow checking.
+        source = "fn main() -> Int32 { var x = 1 let p = &x x = 2 return *p }"
+        self.assertEqual(host(source), "ok")
+        with self.assertRaisesRegex(LanFlowError, "borrow"):
+            check_source(source)
+
+    def test_bootstrap_syntax_and_error_parity(self):
+        from bootstrap.check_front import verify
+        from lanflow.compiler import build_native_file
+
+        front = Path(__file__).resolve().parents[1] / "bootstrap" / "lanflow_front.lf"
+        good = [
+            "fn f() -> Int32 { return 1 + 2 * 3 << 2 & 7 ^ 1 | 2 }",
+            "fn f() -> Unit { return\nlet n = 0xFE }",
+            "fn f() -> Char { return '澜' }",
+            "fn f() -> Int32 { var 数 = 4 数 += 1 return 数 }",
+            "fn f(p: &mut Array<Array<Int32>>) -> Unit { (*p)[0][1] = 3 }",
+            'fn f() -> Text { return "a (b) ~ \\n" }',
+            "fn f(x: E) -> Int32 { return match x { E.A(v) => v _ => 0 } }",
+            "fn f() -> Int32 { if true { return 1 } elif false { return 2 } else { return 3 } }",
+        ]
+        bad = [
+            "fn f() -> Int32 { return 1 + }",
+            "fn f() -> Unit { let a: Array<Int32 = [1] }",
+            "fn f() -> Unit { var x = f(1,) }",
+            "fn f() -> Unit { match x { E.A(v) { return } } }",
+            "fn f() -> Unit { select { default => {} default => {} } }",
+            "fn f() -> Unit { 1 + 2 = 3 }",
+            "record Empty {}",
+            "pipeline Broken { a => b }",
+            "fn f() -> Int32 { if true { return 3 } else }",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            exe = build_native_file(front, Path(folder) / "syntax.exe", via_ssa=True, release=True)
+            cases = [(str(i), src) for i, src in enumerate(good + bad)]
+            self.assertEqual(verify([exe], cases), (len(good), len(bad)))
 
     def test_text_slice_in_concurrent_ssa_worker(self):
         from lanflow.compiler import build_native_source

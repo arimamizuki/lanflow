@@ -44,9 +44,10 @@ class Borrowck:
             self._function(fn, facts)
         for impl in program.impls:
             for fn in impl.methods:
-                self._function(fn, facts)
+                self._function(fn, facts, f"{impl.target_type.name}.{fn.name}")
         for stage in program.stages:
-            self._block(stage.body, {}, [], facts, stage.name, None)
+            facts.function_borrows[stage.name] = []
+            self._block(stage.body, {}, facts.function_borrows[stage.name], facts, stage.name, None)
         return facts
 
     def _resolve_type_name(self, type_name, seen: set[str] | None = None) -> str | None:
@@ -57,12 +58,13 @@ class Borrowck:
             return self._resolve_type_name(self._aliases[type_name.name], seen | {type_name.name})
         return type_name.name
 
-    def _function(self, fn, facts):
+    def _function(self, fn, facts, name=None):
+        name = name or fn.name
         active: dict[str, list[_Borrow]] = {}
-        facts.function_borrows[fn.name] = []
+        facts.function_borrows[name] = []
         params = {p.name for p in fn.params}
         ret_resolved = self._resolve_type_name(fn.return_type)
-        self._block(fn.body, active, facts.function_borrows[fn.name], facts,
+        self._block(fn.body, active, facts.function_borrows[name], facts,
                     fn.name, ret_resolved, params)
 
     def _block(self, block: Block, active, records, facts, fn_name,
@@ -147,6 +149,11 @@ class Borrowck:
             self._check_expr(stmt.value, active, facts)
             return
         if isinstance(stmt, IndexAssignStmt):
+            self._check_expr(stmt.target.index, active, facts)
+            if isinstance(stmt.target.collection, DerefExpr):
+                self._check_expr(stmt.target.collection, active, facts)
+                self._check_expr(stmt.value, active, facts)
+                return
             owner, path = self._place(stmt.target, active)
             if owner:
                 self._check_direct_place(owner, path, active, stmt.span, facts, "write")

@@ -187,6 +187,12 @@ class _AstFormatter:
 
     def _stmt(self, stmt: Stmt, level: int) -> list[str]:
         pad = self.indent * level
+        if hasattr(stmt, "parallel_syntax"):
+            loop, count = stmt.parallel_syntax
+            lines = self._stmt(loop, level)
+            keyword = "parallel" if count is None else f"parallel({count})"
+            lines[0] = pad + keyword + " " + lines[0][len(pad):]
+            return lines
         if isinstance(stmt, LetStmt):
             kw = "var" if stmt.mutable else "let"
             ty = f": {self._type(stmt.type_name)}" if stmt.type_name is not None else ""
@@ -209,7 +215,7 @@ class _AstFormatter:
             lines = [f"{pad}if {self._expr(stmt.condition)} {{"]
             lines.extend(self._block(stmt.then_block, level + 1))
             else_b = stmt.else_block
-            while else_b is not None and len(else_b.statements) == 1 and isinstance(else_b.statements[0], IfStmt):
+            while else_b is not None and len(else_b.statements) == 1 and isinstance(else_b.statements[0], IfStmt) and not hasattr(else_b.statements[0], "parallel_syntax"):
                 inner = else_b.statements[0]
                 lines.append(f"{pad}}} elif {self._expr(inner.condition)} {{")
                 lines.extend(self._block(inner.then_block, level + 1))
@@ -363,7 +369,7 @@ class _AstFormatter:
 
     def _fn_header(self, fn: FunctionDecl) -> str:
         tparams = f"<{', '.join(fn.type_params)}>" if fn.type_params else ""
-        effects = f" effects {{{', '.join(fn.effects)}}}" if fn.effects else ""
+        effects = f" effects {{{', '.join(fn.effects)}}}" if fn.effects or fn.effects_declared else ""
         where = ""
         if fn.constraints:
             grouped: dict[str, list[str]] = {}
@@ -453,7 +459,7 @@ class _AstFormatter:
                 out.append("}")
             elif kind == "stage":
                 assert isinstance(node, StageDecl)
-                eff = f" effects {{{', '.join(node.effects)}}}" if node.effects else ""
+                eff = f" effects {{{', '.join(node.effects)}}}" if node.effects or node.effects_declared else ""
                 out.append(f"stage {node.name}({self._params(node.params)}) capacity {node.capacity}{eff} {{")
                 out.extend(self._block(node.body, 1))
                 out.append("}")

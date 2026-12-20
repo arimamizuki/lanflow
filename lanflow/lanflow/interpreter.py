@@ -18,6 +18,8 @@ from .ast import (
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError
+from .numeric import divide, remainder
+from .typesys import INT
 from .fastvm import CompiledFunction, try_compile_function
 
 
@@ -29,6 +31,15 @@ class Channel:
         self._items: deque = deque()
         self._closed = False
         self._cond = threading.Condition()
+        self._selectors: set[threading.Event] = set()
+
+    def register_select(self, event: threading.Event) -> None:
+        with self._cond:
+            self._selectors.add(event)
+
+    def unregister_select(self, event: threading.Event) -> None:
+        with self._cond:
+            self._selectors.discard(event)
 
     def send(self, value) -> None:
         with self._cond:
@@ -40,6 +51,8 @@ class Channel:
                 raise LanFlowError("send on closed channel")
             self._items.append(value)
             self._cond.notify_all()
+            for event in self._selectors:
+                event.set()
 
     def recv(self):
         with self._cond:
@@ -172,6 +185,13 @@ class RecordValue:
     fields: dict[str, object]
 
 
+def _binding_value(value):
+    """Record slots are values. Explicit references and container handles stay shared."""
+    if isinstance(value, RecordValue):
+        return RecordValue(value.name, value.fields.copy())
+    return value
+
+
 @dataclass(frozen=True)
 class EnumValue:
     enum_name: str
@@ -228,7 +248,7 @@ class Environment:
         self.values: dict[str, Cell] = {}
 
     def define(self, name: str, value) -> None:
-        self.values[name] = Cell(value)
+        self.values[name] = Cell(_binding_value(value))
 
     def find(self, name: str) -> Cell:
         if name in self.values:
@@ -242,6 +262,7 @@ class Interpreter:
     def __init__(self, program, seed: int | None = None):
         self._started = time.monotonic_ns()
         self._sockets: dict[int, socket.socket] = {}
+        self._next_socket = 1
         self._socket_lock = threading.Lock()
         self.program = {fn.name: fn for fn in program.functions}
         self.stages = {stage.name: stage for stage in getattr(program, "stages", [])}
@@ -267,7 +288,9 @@ class Interpreter:
 
     def _store_socket(self, sock: socket.socket) -> int:
         with self._socket_lock:
-            for handle in range(1, 4096):
+            while len(self._sockets) < 0x7fffffff:
+                handle = self._next_socket
+                self._next_socket = 1 if handle == 0x7fffffff else handle + 1
                 if handle not in self._sockets:
                     self._sockets[handle] = sock
                     return handle
@@ -303,8 +326,8 @@ class Interpreter:
                 return None
             if name == "tcp_listener_port":
                 return sock.getsockname()[1] if sock is not None else 0
-            if name == "tcp_read" and arguments[1] <= 0:
-                return ResultValue(False, "tcp_read failed")
+            if name in {"tcp_read", "tcp_read_bytes"} and arguments[1] <= 0:
+                return ResultValue(False, f"{name} failed")
             if sock is None:
                 return ResultValue(False, f"{name} failed")
             if name == "tcp_accept":
@@ -312,6 +335,10 @@ class Interpreter:
                 handle = self._store_socket(owned)
                 owned = None
                 return ResultValue(True, handle) if handle else ResultValue(False, "socket table full")
+            if name == "tcp_read_bytes":
+                return ResultValue(True, sock.recv(arguments[1]))
+            if name == "tcp_write_bytes":
+                return ResultValue(True, sock.send(arguments[1]))
             if name == "tcp_read":
                 payload = sock.recv(arguments[1])
                 if b"\0" in payload:
@@ -342,6 +369,22 @@ class Interpreter:
                 self._select_cursors[key] = (index + 1) % len(channels)
                 return True, value, index
         return False, None, None
+
+    def _wait_for_select(self, channels: list[Channel]):
+        event = threading.Event()
+        distinct = set(channels)
+        for channel in distinct:
+            channel.register_select(event)
+        try:
+            while True:
+                event.clear()
+                result = self._poll_channels(channels)
+                if result[0]:
+                    return result
+                event.wait()
+        finally:
+            for channel in distinct:
+                channel.unregister_select(event)
 
     def run(self) -> int:
         if "main" not in self.program:
@@ -421,7 +464,7 @@ class Interpreter:
             raise errors[0]
         return None
 
-    def _call(self, name: str, arguments: list[object]):
+    def _call(self, name: str, arguments: list[object], *, result_type=None):
         if name in self.pipelines:
             return self._run_pipeline(name, arguments)
         if name == "py_int":
@@ -437,7 +480,8 @@ class Interpreter:
         if name == "py_from":
             return arguments[0]
         if name == "print":
-            print(arguments[0])
+            value = arguments[0]
+            print(int(value) if isinstance(value, bool) else value)
             return None
         if name == "channel":
             return Channel(int(arguments[0]))
@@ -445,7 +489,9 @@ class Interpreter:
             arguments[0].send(arguments[1])
             return None
         if name == "recv":
-            return arguments[0].recv()
+            value = arguments[0].recv()
+            # Closed, drained Int32 channels yield the C11 zero value.
+            return 0 if value is None and result_type == INT else value
         if name == "recv_cancel":
             if not isinstance(arguments[0], Channel) or not isinstance(arguments[1], CancelToken):
                 raise LanFlowError("recv_cancel expects (Channel<T>, CancelToken)")
@@ -571,6 +617,24 @@ class Interpreter:
                 return ResultValue(False, str(error))
         if name == "text_contains":
             return str(arguments[1]) in str(arguments[0])
+        if name == "bytes_from_text":
+            return arguments[0].encode("utf-8", errors="surrogateescape")
+        if name == "bytes_len":
+            return len(arguments[0])
+        if name == "bytes_at":
+            data, index = arguments
+            return data[index] if 0 <= index < len(data) else -1
+        if name == "bytes_slice":
+            data, start, end = arguments
+            return data[max(start, 0):max(end, 0)]
+        if name == "text_from_utf8":
+            data = arguments[0]
+            if b"\0" not in data:
+                try:
+                    return ResultValue(True, data.decode("utf-8"))
+                except UnicodeDecodeError:
+                    pass
+            return ResultValue(False, "invalid UTF-8 text")
         if name == "text_len":
             return len(arguments[0].encode("utf-8", errors="surrogateescape"))
         if name == "text_byte_at":
@@ -635,7 +699,7 @@ class Interpreter:
         locals_ = [None] * compiled.num_slots
         moved = [False] * compiled.num_slots
         for slot, argument in zip(compiled.param_slots, arguments):
-            locals_[slot] = argument
+            locals_[slot] = _binding_value(argument)
         stack: list[object] = []
         code = compiled.code
         code_len = len(code)
@@ -661,11 +725,11 @@ class Interpreter:
                 if limit is not None and (not isinstance(val, int) or isinstance(val, bool) or not 0 <= val < limit):
                     raise LanFlowError(f"value out of range for {instr[3]}", instr[4])
                 slot = instr[1]
-                locals_[slot] = val
+                locals_[slot] = _binding_value(val)
                 moved[slot] = False
             elif op == "STORE_ASSIGN":
                 slot = instr[1]
-                locals_[slot] = pop()
+                locals_[slot] = _binding_value(pop())
                 moved[slot] = False
             elif op == "STORE_RAW":
                 locals_[instr[1]] = pop()
@@ -680,9 +744,9 @@ class Interpreter:
                 elif bop == "*":
                     append(left * right)
                 elif bop == "/":
-                    append(left // right if isinstance(left, int) and isinstance(right, int) else left / right)
+                    append(divide(left, right))
                 elif bop == "%":
-                    append(left % right)
+                    append(remainder(left, right))
                 elif bop == "<":
                     append(left < right)
                 elif bop == "<=":
@@ -740,7 +804,7 @@ class Interpreter:
                     pc = instr[4]
                 else:
                     item_slot = instr[3]
-                    locals_[item_slot] = arr[idx]
+                    locals_[item_slot] = _binding_value(arr[idx])
                     moved[item_slot] = False
             elif op == "POP":
                 pop()
@@ -907,7 +971,7 @@ class Interpreter:
             env.define(statement.name, value)
         elif isinstance(statement, AssignStmt):
             cell = env.find(statement.name)
-            cell.value = self._expr(statement.value, env)
+            cell.value = _binding_value(self._expr(statement.value, env))
             cell.moved = False
         elif isinstance(statement, DerefAssignStmt):
             reference = self._expr(statement.target, env)
@@ -1010,7 +1074,11 @@ class Interpreter:
                 if not isinstance(channel, Channel):
                     raise LanFlowError("select case recv expects Channel<T>", statement.span)
                 cases.append((case, channel))
-            present, value, index = self._poll_channels([channel for _, channel in cases])
+            channels = [channel for _, channel in cases]
+            if channels and statement.default_block is None:
+                present, value, index = self._wait_for_select(channels)
+            else:
+                present, value, index = self._poll_channels(channels)
             if present:
                 case = cases[index][0]
                 case_env = Environment(env)
@@ -1066,7 +1134,7 @@ class Interpreter:
         target = reference.target
         if isinstance(target, Cell):
             if reference.field is None:
-                target.value = value
+                target.value = _binding_value(value)
                 target.moved = False
                 return
             target = target.value
@@ -1245,8 +1313,8 @@ class Interpreter:
                 return self._call_method(method, [receiver, *args])
             if isinstance(expression.callee, NameExpr):
                 if (expression.callee.name in self.program
-                        or expression.callee.name in {"now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect", "tcp_read", "tcp_write", "tcp_close", "print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_len", "text_byte_at", "text_slice", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
-                    return self._call(expression.callee.name, args)
+                        or expression.callee.name in {"now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect", "tcp_read", "tcp_write", "tcp_read_bytes", "tcp_write_bytes", "tcp_close", "print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_len", "text_byte_at", "text_slice", "bytes_from_text", "bytes_len", "bytes_at", "bytes_slice", "text_from_utf8", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
+                    return self._call(expression.callee.name, args, result_type=expression.inferred_type)
                 callee = self._expr(expression.callee, env)
                 if isinstance(callee, FunctionValue):
                     return self._call_function_value(callee, args)
@@ -1310,9 +1378,9 @@ class Interpreter:
         if operator == "*":
             return left_value * right_value
         if operator == "/":
-            return left_value // right_value if isinstance(left_value, int) and isinstance(right_value, int) else left_value / right_value
+            return divide(left_value, right_value)
         if operator == "%":
-            return left_value % right_value
+            return remainder(left_value, right_value)
         if operator == "<":
             return left_value < right_value
         if operator == "<=":

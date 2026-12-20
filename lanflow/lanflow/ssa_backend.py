@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import ast
-from collections import deque
+from collections import Counter, deque
 
 from .backend import _CEmitter, _sanitize_c_id
 from .errors import LanFlowError
-from .ir import IRBlock, IRFunction, IRInstruction, IRModule, _PURE_OPS, lower_to_ssa, optimize_ssa
+from .stage_fusion import DEFAULT_STAGE_FUSION, fuse_pipeline_stages
+from .ir import IRBlock, IRFunction, IRInstruction, IRModule, _PURE_OPS, lower_to_ssa, natural_loops, optimize_ssa
 from .monomorph import monomorphize_program
-from .native_stdlib import NATIVE_BUILTINS
-from .typesys import ANY, BOOL, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type
+from .native_stdlib import NATIVE_BUILTINS, SUSPENDING_TCP
+from .typesys import ANY, BOOL, BYTES, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type
+
+REACTOR_TCP = SUSPENDING_TCP | {"tcp_connect"}
 
 
 def _parse_type_str(spec: str) -> Type:
@@ -84,6 +87,7 @@ class _SSAC11Emitter:
         self.dbg_file = (source_name or "main.lf").replace("\\", "/").replace('"', '\\"')
         self.module = module
         self.ce = _CEmitter(program)
+        self.ce.used_pipelines.clear()
         if any(getattr(fn, "is_async", False) for fn in getattr(program, "functions", [])) or any(
             getattr(method, "is_async", False)
             for impl in getattr(program, "impls", [])
@@ -99,9 +103,7 @@ class _SSAC11Emitter:
         self.stackless_tasks: set[str] = {
             name for name, tfn in self.task_map.items() if self._can_lower_stackless(tfn)
         }
-        self.ce.uses_reactor = bool(self.stackless_tasks and self.ce.native_builtins & {
-            "sleep_ms", "tcp_accept", "tcp_read", "tcp_write",
-        })
+        self.ce.uses_reactor = bool(self.stackless_tasks and self.ce.native_builtins & (REACTOR_TCP | {"sleep_ms"}))
 
     def _next_tmp(self, prefix: str = "_st_") -> str:
         self.tmp_counter += 1
@@ -111,7 +113,7 @@ class _SSAC11Emitter:
         return f"{self._reg_prefix}{_sanitize_c_id(reg.lstrip('%'))}"
 
     def _can_lower_stackless(self, fn: IRFunction) -> bool:
-        if not getattr(fn, "is_task", False) or getattr(fn, "task_kind", "") not in {"spawn", "async"}:
+        if not getattr(fn, "is_task", False) or getattr(fn, "task_kind", "") not in {"spawn", "async", "stage"}:
             return False
         if getattr(fn, "stack_arrays", set()) or getattr(fn, "soa_arrays", {}):
             return False
@@ -125,13 +127,15 @@ class _SSAC11Emitter:
                 op = ins.op
                 if op.startswith(("py.", "borrow.", "deref.")) or op == "field.set":
                     return False
-                if op in {"conc.select_pick", "conc.select_take"}:
-                    return False
-                if op in {"call py_int", "call py_float", "call py_bool", "call py_text", "call py_len", "call py_from", "call recv_cancel", "call lock"}:
+                if op == "conc.select_pick" and ins.args[1] == "0":
+                    has_suspend = True
+                if op in {"call py_int", "call py_float", "call py_bool", "call py_text", "call py_len", "call py_from", "call lock"}:
                     return False
                 if op.startswith("call ") and op[5:] in self.extern_names:
                     return False
-                if op in {"call recv", "call send", "conc.await", "call sleep_ms", "call tcp_accept", "call tcp_read", "call tcp_write"}:
+                if op in {"call recv", "call recv_cancel", "call send", "conc.await", "call sleep_ms"} or (
+                    op.startswith("call ") and op[5:] in REACTOR_TCP
+                ):
                     has_suspend = True
         return has_suspend
 
@@ -276,8 +280,8 @@ class _SSAC11Emitter:
                     elif op == "borrow.index" and len(args) >= 3:
                         ct = self._resolve(self._arg_type(args[0], reg_types))
                         self.ce.ctype(ct)
-                        if ct.name == "Array" and ct.args:
-                            elem = INT if ct.args[0] == ANY else ct.args[0]
+                        if (ct.name == "Array" and ct.args) or (ct.name == "Map" and len(ct.args) == 2):
+                            elem = INT if ct.args[-1] == ANY else ct.args[-1]
                             wrap = "MutRef" if args[2] == "mut" else "Ref"
                             changed |= record(res, Type(wrap, (elem,)))
                     elif op == "deref.get" and args:
@@ -325,13 +329,17 @@ class _SSAC11Emitter:
                         changed |= record(res, rt)
                     elif op.startswith("call "):
                         cname = op[5:]
-                        if cname in {"now_ms", "tcp_listener_port"}:
+                        if cname in {"bytes_from_text", "bytes_slice"}:
+                            changed |= record(res, BYTES)
+                        elif cname == "tcp_read_bytes":
+                            changed |= record(res, Type("Result", (BYTES, TEXT)))
+                        elif cname in {"now_ms", "tcp_listener_port", "bytes_len", "bytes_at"}:
                             changed |= record(res, INT)
                         elif cname == "env_get":
                             changed |= record(res, Type("Option", (TEXT,)))
-                        elif cname in {"tcp_listen", "tcp_connect", "tcp_accept", "tcp_write"}:
+                        elif cname in {"tcp_listen", "tcp_connect", "tcp_accept", "tcp_write", "tcp_write_bytes"}:
                             changed |= record(res, Type("Result", (INT, TEXT)))
-                        elif cname == "tcp_read":
+                        elif cname in {"tcp_read", "text_from_utf8"}:
                             changed |= record(res, Type("Result", (TEXT, TEXT)))
                         elif cname in {"sleep_ms", "tcp_close"}:
                             changed |= record(res, UNIT)
@@ -433,6 +441,8 @@ class _SSAC11Emitter:
                         elif cname == "err" and args:
                             at = self._arg_type(args[0], reg_types)
                             changed |= record(res, Type("Result", (INT, at)))
+                        elif cname == "$result_error":
+                            changed |= record(res, TEXT)
                         elif cname == "unwrap" and args:
                             it = self._resolve(self._arg_type(args[0], reg_types))
                             self.ce.ctype(it)
@@ -498,7 +508,7 @@ class _SSAC11Emitter:
                         return True
                 if ins.op in {
                     "call py_text", "call read_file", "call text_split",
-                    "call text_replace", "call text_join", "call int_to_text", "call program_args", "call text_slice",
+                    "call text_replace", "call text_join", "call int_to_text", "call program_args",
                 }:
                     return True
                 if ins.op == "+" and len(ins.args) == 2:
@@ -507,6 +517,35 @@ class _SSAC11Emitter:
                     if lt == TEXT or rt == TEXT:
                         return True
         return False
+
+    def _buffer_alloc(self, ins: IRInstruction, types: dict[str, Type]) -> bool:
+        if ins.op in {"call text_from_utf8", "call tcp_read_bytes", "call text_slice"}:
+            return True
+        if ins.op in {"call recv", "call recv_cancel", "call select", "conc.select_take"}:
+            t = types.get(ins.result, UNIT)
+            return bool(self.ce._message_fields(t))
+        return False
+
+    def _rewindable_loops(self, blocks: list[IRBlock], types: dict[str, Type]) -> dict[str, set[str]]:
+        """Rewind on back edges only. An exit may still consume the last iteration."""
+        plans = {}
+        for header, _, members in natural_loops(blocks):
+            instructions = [i for b in blocks if b.name in members for i in b.instructions]
+            if not any(self._buffer_alloc(i, types) for i in instructions):
+                continue
+            # Reject loop-carried views, aliases, indirect stores and calls that
+            # could retain a pointer. Scalar phis are copied before the rewind.
+            if any(i.op == "phi" and (i.result not in types or types[i.result].name in {"Ref", "MutRef"}
+                                       or not self.ce._is_heap_free_type(types[i.result]))
+                   for i in header.instructions):
+                continue
+            if any(i.op.startswith(("borrow.", "deref.", "field.set", "index.set", "closure.", "py."))
+                   or i.op in {"conc.spawn", "conc.async", "call mutex_set", "call atomic_store"}
+                   or (i.op.startswith("call ") and i.op[5:] in self.fn_sigs)
+                   for i in instructions):
+                continue
+            plans[header.name] = members
+        return plans
 
     def _fn_escapes_concurrency(self, fn: IRFunction, blocks: list[IRBlock], reg_types: dict[str, Type]) -> bool:
         for b in blocks:
@@ -517,7 +556,13 @@ class _SSAC11Emitter:
                     return True
                 if ins.op in {"call send", "call mutex_set", "call atomic_store"} and len(ins.args) >= 2:
                     vt = self._resolve(self._arg_type(ins.args[1], reg_types))
+                    ch = self._resolve(self._arg_type(ins.args[0], reg_types))
+                    if ins.op == "call send" and ch.args and self.ce._message_fields(ch.args[0]):
+                        continue
                     if not self.ce._is_heap_free_type(vt):
+                        return True
+                if self.ce.uses_concurrency and ins.op.startswith("call ") and ins.op[5:] in self.fn_sigs:
+                    if any(not self.ce._is_heap_free_type(self._arg_type(a, reg_types)) for a in ins.args):
                         return True
                 if ins.op.startswith("call ") and ins.op[5:] in self.ce.pipelines:
                     return True
@@ -590,6 +635,9 @@ class _SSAC11Emitter:
                 out.append(f"{indent}{d} = {tmp};")
         return out
 
+    def _channel_arena(self, elem: Type) -> str:
+        return f", {self._bytes_arena}" if self.ce._message_fields(elem) else ""
+
     def _emit_call(
         self,
         ins: IRInstruction,
@@ -623,6 +671,8 @@ class _SSAC11Emitter:
             expr_s = f"({fargs[0]}).state->len" if source_type.name == "Map" else f"({fargs[0]}).len"
         elif cname == "is_some":
             expr_s = f"({fargs[0]}).is_some"
+        elif cname == "$result_error":
+            expr_s = f"({fargs[0]}).err"
         elif cname == "is_ok":
             expr_s = f"({fargs[0]}).is_ok"
         elif cname == "map_contains":
@@ -707,13 +757,13 @@ class _SSAC11Emitter:
             ch_t = self._resolve(self._arg_type(args[0], reg_types))
             elem = INT if not ch_t.args or ch_t.args[0] == ANY else ch_t.args[0]
             self.ce.ctype(Type("Channel", (elem,)))
-            expr_s = f"lf_chan_recv_{self.ce._mangle(elem)}({fargs[0]})"
+            expr_s = f"lf_chan_recv_{self.ce._mangle(elem)}({fargs[0]}{self._channel_arena(elem)})"
         elif cname == "recv_cancel":
             self.ce.uses_concurrency = True
             ch_t = self._resolve(self._arg_type(args[0], reg_types))
             elem = INT if not ch_t.args or ch_t.args[0] == ANY else ch_t.args[0]
             self.ce.ctype(Type("Channel", (elem,)))
-            expr_s = f"lf_chan_recv_cancel_{self.ce._mangle(elem)}({fargs[0]}, {fargs[1]})"
+            expr_s = f"lf_chan_recv_cancel_{self.ce._mangle(elem)}({fargs[0]}, {fargs[1]}{self._channel_arena(elem)})"
         elif cname == "close":
             self.ce.uses_concurrency = True
             ch_t = self._resolve(self._arg_type(args[0], reg_types))
@@ -727,11 +777,11 @@ class _SSAC11Emitter:
             if arg_t.name == "Array" and arg_t.args and arg_t.args[0].name == "Channel":
                 ch_t = arg_t.args[0]
                 elem = INT if not ch_t.args or ch_t.args[0] == ANY else ch_t.args[0]
-                expr_s = f"lf_chan_select_arr_{self.ce._mangle(elem)}({fargs[0]})"
+                expr_s = f"lf_chan_select_arr_{self.ce._mangle(elem)}({fargs[0]}{self._channel_arena(elem)})"
             else:
                 elem = INT if not arg_t.args or arg_t.args[0] == ANY else arg_t.args[0]
                 self.ce.ctype(Type("Channel", (elem,)))
-                expr_s = f"lf_chan_select_one_{self.ce._mangle(elem)}({fargs[0]})"
+                expr_s = f"lf_chan_select_one_{self.ce._mangle(elem)}({fargs[0]}{self._channel_arena(elem)})"
         elif cname == "mutex":
             self.ce.uses_concurrency = True
             m_t = self._resolve(reg_types.get(ins.result or "", Type("Mutex", (self._arg_type(args[0], reg_types),))))
@@ -817,7 +867,7 @@ class _SSAC11Emitter:
         elif cname == "text_slice":
             self.ce.uses_text_bytes = True
             self.ce.uses_text_slice = True
-            expr_s = f"lf_text_slice({self.ce._arena_arg()}, {fargs[0]}, {fargs[1]}, {fargs[2]})"
+            expr_s = f"lf_text_slice({self._bytes_arena}, {fargs[0]}, {fargs[1]}, {fargs[2]})"
         elif cname == "text_split":
             self.ce.uses_stdlib_text = True
             self.ce.ctype(Type("Array", (TEXT,)))
@@ -836,8 +886,12 @@ class _SSAC11Emitter:
             self.ce.uses_program_args = True
             self.ce.ctype(Type("Array", (TEXT,)))
             expr_s = f"lf_program_args({self.ce._arena_arg()})"
+        elif cname == "text_from_utf8":
+            expr_s = f"lf_text_from_utf8({self._bytes_arena}, {fargs[0]})"
+        elif cname == "tcp_read_bytes":
+            expr_s = f"lf_tcp_read_bytes({fargs[0]}, {fargs[1]}, {self._bytes_arena}, 0, NULL)"
         elif cname in NATIVE_BUILTINS:
-            extra = ", 0, NULL" if cname in {"tcp_accept", "tcp_read", "tcp_write"} else ""
+            extra = ", 0, NULL" if cname in SUSPENDING_TCP else ""
             expr_s = f"lf_{cname}({', '.join(fargs)}{extra})"
         else:
             if cname in self.ce.pipelines:
@@ -856,13 +910,80 @@ class _SSAC11Emitter:
             return f"{ind}Py_XDECREF({expr_s});"
         return f"{ind}{expr_s};"
 
+    @staticmethod
+    def _array_period(values):
+        """Bound emitted C size for repeated, already evaluated SSA operands."""
+        n = len(values)
+        if n > 256:
+            for width in range(1, min(64, n // 2) + 1):
+                if n % width == 0 and values[width] == values[0] and values[:width] * (n // width) == values:
+                    return width
+        return n
+
+    def _stage_batch(self, instructions, start, reg_types, active_regs, uses, ind):
+        """Return the exclusive end, success label and C fast path for adjacent channel calls."""
+        first = instructions[start]
+        if first.op not in {"call send", "call recv"}:
+            return None
+        channel = first.args[0]
+        if self._resolve(self._arg_type(channel, reg_types)) != Type("Channel", (INT,)):
+            return None
+        ch = self._fmt_arg(channel)
+        if first.op == "call send":
+            values = []
+            for candidate in instructions[start:start + 16]:
+                if candidate.op != first.op or candidate.args[0] != channel:
+                    break
+                values.append(self._fmt_arg(candidate.args[1]))
+            if len(values) < 2:
+                return None
+            label = self._next_tmp("_lf_batch_sent_")
+            array = "(const int32_t[]){" + ", ".join(values) + "}"
+            call = f"lf_chan_try_send_batch_Int32({ch}, {array}, {len(values)})"
+            return start + len(values), label, [f"{ind}if ({call}) goto {label};"]
+
+        # A let binding can add one move between receives. Replay only direct
+        # copies of the preceding result, preserving the scalar resumption path.
+        cursor = start
+        destinations = []
+        while cursor < len(instructions) and len(destinations) < 16:
+            call = instructions[cursor]
+            if call.op != first.op or call.args != first.args:
+                break
+            targets = [call.result]
+            cursor += 1
+            if cursor < len(instructions):
+                move = instructions[cursor]
+                if move.op == "move" and move.args == (call.result,) and move.result != channel:
+                    # The fast path inlines the copy. Other readers, including
+                    # phi nodes, still need the original frame slot.
+                    if uses[call.result] == 1:
+                        targets.clear()
+                    targets.append(move.result)
+                    cursor += 1
+            destinations.append([reg for reg in targets if reg in active_regs])
+        count = len(destinations)
+        if count < 2:
+            return None
+        label = self._next_tmp("_lf_batch_received_")
+        lines = [f"{ind}{{", f"{ind}    int32_t values[{count}];",
+                 f"{ind}    if (lf_chan_try_recv_batch_Int32({ch}, values, {count})) {{"]
+        for offset, targets in enumerate(destinations):
+            for reg in targets:
+                lines.append(f"{ind}        {self._reg_var(reg)} = values[{offset}];")
+        lines.extend([f"{ind}        goto {label};", f"{ind}    }}", f"{ind}}}"])
+        return cursor, label, lines
+
     def _emit_function(self, fn: IRFunction) -> tuple[str | None, list[str]]:
         reg_types = self._infer_fn_types(fn)
         is_task = bool(getattr(fn, "is_task", False))
         task_kind = getattr(fn, "task_kind", "")
-        is_conc_task = is_task and task_kind in {"spawn", "async"}
+        is_conc_task = is_task and task_kind in {"spawn", "async", "stage"}
         is_stackless = is_conc_task and (fn.name in self.stackless_tasks)
         is_closure = is_task and task_kind == "closure"
+        is_stage = is_task and task_kind == "stage"
+        # Only stages retry briefly. A blocked consumer may share its worker with the producer.
+        channel_retries = "LF_STAGE_RETRIES" if is_stage else "0"
         ret_t = self._resolve(_parse_type_str(fn.return_type))
         ret_ctype = self.ce.ctype(ret_t)
         fut_elem_t = self._resolve(_parse_type_str(getattr(fn, "fut_elem_type", "Unit"))) if (is_task and task_kind == "async") else UNIT
@@ -875,6 +996,7 @@ class _SSAC11Emitter:
             pt = self._resolve(_parse_type_str(ptype))
             param_type_objs.append(pt)
             param_strs.append(f"{self.ce._param_ctype(pt)} {pname}")
+        task_storage = "static inline" if is_stage else "static"
         if is_closure:
             sig_params = ", ".join(["void *_raw"] + param_strs)
             proto = f"static {ret_ctype} {fn.name}({sig_params});"
@@ -884,10 +1006,17 @@ class _SSAC11Emitter:
             else:
                 sig_params = ", ".join(param_strs) or "void"
             if is_stackless:
-                proto = f"static int {fn.name}(void *_raw);"
+                proto = f"{task_storage} int {fn.name}(void *_raw);"
             else:
-                proto = f"static void {fn.name}(void *_raw);" if is_task else f"{ret_ctype} {fn.name}({sig_params});"
+                proto = f"{task_storage} void {fn.name}(void *_raw);" if is_task else f"{ret_ctype} {fn.name}({sig_params});"
 
+        stage_finish = []
+        if is_stage:
+            frame = "_f->" if is_stackless else ""
+            for (param, _), pt in zip(fn.params, param_type_objs):
+                if param in fn.stage_outputs:
+                    stage_finish.append(f"lf_chan_close_{self.ce._mangle(pt.args[0])}({frame}{param});")
+            stage_finish.append(f"lf_wait_group_done({frame}_lf_pipeline_group);")
         blocks = self._reachable_blocks(fn)
         block_map = {b.name: b for b in blocks}
 
@@ -902,8 +1031,13 @@ class _SSAC11Emitter:
             soa_meta[idx_s] = plan
             for alias in plan["aliases"]:
                 soa_alias_to_plan[alias] = idx_s
+            for copy, root in plan["element_copies"].items():
+                if copy in field_read_regs:
+                    field_read_regs.add(root)
             for ereg in plan["elem_loads"]:
                 soa_elem_info[ereg] = (idx_s, self._next_tmp("_soa_idx_") if ereg in field_read_regs else "")
+            for copy, root in plan["element_copies"].items():
+                soa_elem_info[copy] = soa_elem_info[root]
             for rreg in plan["elide_records"]:
                 elided_rec_plan[rreg] = idx_s
 
@@ -926,7 +1060,7 @@ class _SSAC11Emitter:
                         if ins.args[i] in used and ins.args[i + 1].startswith("%"):
                             read_regs.add(ins.args[i + 1])
                     continue
-                if ins.op == "move" and ins.result in soa_alias_to_plan:
+                if ins.op == "move" and (ins.result in soa_alias_to_plan or ins.result in soa_elem_info):
                     continue
                 if ins.op == "array.make" and ins.result in soa_plans:
                     for v_arg in ins.args[1:]:
@@ -966,20 +1100,39 @@ class _SSAC11Emitter:
 
         self.ce.current_return = ret_t
         cap_params = [self._resolve(_parse_type_str(ct)) for _, ct in getattr(fn, "capture_params", [])]
-        self.ce.use_local_arena = (
-            (not is_closure)
-            and (not is_stackless)
-            and (not self._fn_escapes_concurrency(fn, blocks, reg_types))
+        # Buffer operations may allocate, but can suspend safely
+        # when the arena lives in the coroutine frame instead of the C stack.
+        allocates_bytes = any(
+            self._buffer_alloc(ins, reg_types) for b in blocks for ins in b.instructions
+        )
+        arena_safe = (
+            not is_closure
+            and not self._fn_escapes_concurrency(fn, blocks, reg_types)
             and self.ce._is_heap_free_type(ret_t)
+            and self.ce._is_heap_free_type(fut_elem_t)
             and all(self.ce._is_arena_safe_param_type(pt) for pt in param_type_objs)
             and all(self.ce._is_arena_safe_param_type(ct) for ct in cap_params)
-            and self._fn_uses_arena_ops(fn, blocks, reg_types)
         )
-        self.ce.arena_needed = False
+        frame_arena = arena_safe and is_stackless and allocates_bytes
+        self.ce.use_local_arena = arena_safe and not is_stackless and (
+            allocates_bytes or self._fn_uses_arena_ops(fn, blocks, reg_types)
+        )
+        # Column storage is private even if the enclosing function returns
+        # heap data. Do not put unrelated escaping allocations in this arena.
+        heap_columns = any(not p["stack_storage"] and p["used_fields"] for p in soa_plans.values())
+        has_local_arena = self.ce.use_local_arena or heap_columns
+        self.ce.arena_needed = heap_columns
+        self._bytes_arena = "NULL"
+        if frame_arena:
+            self.ce.any_arena_used = True
+            self._bytes_arena = "&_f->_bytes_arena"
+        elif allocates_bytes:
+            self._bytes_arena = self.ce._arena_arg()
 
         prev_reg_prefix = self._reg_prefix
         self._reg_prefix = "_f->_s_" if is_stackless else "_s_"
         coro_states: list[tuple[int, str]] = []
+        select_link_count = 0
         defined_vars: dict[str, Type] = {}
         py_reg_set: set[str] = set()
         for b in blocks:
@@ -1001,15 +1154,51 @@ class _SSAC11Emitter:
                     extra_decls.append(f"{ind}{cty} _soa_{sid}_{fld}[{plan['length']}] = {{0}};")
                 else:
                     extra_decls.append(f"{ind}{cty} * restrict _soa_{sid}_{fld} = NULL;")
-        for _, idx_cvar in soa_elem_info.values():
+        for _, idx_cvar in dict.fromkeys(soa_elem_info.values()):
             if idx_cvar:
                 extra_decls.append(f"{ind}int32_t {idx_cvar} = 0;")
+
+        rewinds = self._rewindable_loops(blocks, reg_types) if self._bytes_arena != "NULL" else {}
+        mark_prefix = "_f->" if frame_arena else ""
+        if not frame_arena:
+            for header in rewinds:
+                extra_decls.append(f"{ind}LFArenaMark _mark_{header};")
+
+        def emit_edge(pred, target, indent):
+            body_lines.extend(self._emit_phi_edge_copies(pred, block_map[target], reg_types, active_regs, indent))
+            if target in rewinds and pred in rewinds[target]:
+                body_lines.append(f"{indent}lf_arena_rewind({self._bytes_arena}, {mark_prefix}_mark_{target});")
+            body_lines.append(f"{indent}goto _bb_{target};")
+
+        batch_enabled = is_stackless and is_stage and not self.debug_info
+        if batch_enabled:
+            uses = Counter(
+                arg.split(":", 1)[-1] if ins.op == "phi" else arg
+                for block in blocks for ins in block.instructions for arg in ins.args
+            )
 
         last_dbg_line = None
         for b in blocks:
             if b.name in jump_targets:
                 body_lines.append(f"_bb_{b.name}:;")
-            for ins in b.instructions:
+            if b.name in rewinds:
+                body_lines.append(f"{ind}{mark_prefix}_mark_{b.name} = lf_arena_mark({self._bytes_arena});")
+            # A successful batch skips the existing scalar suspension points.
+            batch_end = -1
+            batch_label = None
+            batch_guard = "#ifndef LF_DISABLE_STAGE_BATCH"
+            for index, ins in enumerate(b.instructions):
+                if index == batch_end:
+                    body_lines.extend([batch_guard, f"{batch_label}:;", "#endif"])
+                if batch_enabled and index >= batch_end:
+                    batch = self._stage_batch(b.instructions, index, reg_types, active_regs, uses, ind)
+                    if batch:
+                        batch_end, batch_label, fast_path = batch
+                        batch_guard = "#ifndef LF_DISABLE_STAGE_BATCH"
+                        if ins.op == "call recv":
+                            batch_guard = ("#if !defined(LF_DISABLE_STAGE_BATCH) && "
+                                           "(defined(_WIN32) || defined(LF_ENABLE_STAGE_RECV_BATCH))")
+                        body_lines.extend([batch_guard, *fast_path, "#endif"])
                 if self.debug_info and getattr(ins, "span", None) is not None and ins.span.line != last_dbg_line:
                     body_lines.append(f'#line {ins.span.line} "{self.dbg_file}"')
                     last_dbg_line = ins.span.line
@@ -1029,18 +1218,15 @@ class _SSAC11Emitter:
                     continue
                 if op == "jump":
                     tgt = args[0]
-                    body_lines.extend(self._emit_phi_edge_copies(b.name, block_map[tgt], reg_types, active_regs, ind))
-                    body_lines.append(f"{ind}goto _bb_{tgt};")
+                    emit_edge(b.name, tgt, ind)
                     continue
                 if op == "br_if":
                     cond = self._fmt_arg(args[0])
                     then_b, else_b = args[1], args[2]
                     body_lines.append(f"{ind}if ({cond}) {{")
-                    body_lines.extend(self._emit_phi_edge_copies(b.name, block_map[then_b], reg_types, active_regs, ind + "    "))
-                    body_lines.append(f"{ind}    goto _bb_{then_b};")
+                    emit_edge(b.name, then_b, ind + "    ")
                     body_lines.append(f"{ind}}} else {{")
-                    body_lines.extend(self._emit_phi_edge_copies(b.name, block_map[else_b], reg_types, active_regs, ind + "    "))
-                    body_lines.append(f"{ind}    goto _bb_{else_b};")
+                    emit_edge(b.name, else_b, ind + "    ")
                     body_lines.append(f"{ind}}}")
                     continue
                 if op == "ret":
@@ -1068,15 +1254,18 @@ class _SSAC11Emitter:
                         else:
                             for pv in reversed(py_cleanup_vars):
                                 body_lines.append(f"{ind}Py_XDECREF({pv});")
-                        if self.ce.use_local_arena and self.ce.arena_needed:
+                        if has_local_arena and self.ce.arena_needed:
                             body_lines.append(f"{ind}lf_arena_free(&_arena);")
+                        if frame_arena:
+                            body_lines.append(f"{ind}lf_arena_free(&_f->_bytes_arena);")
+                        body_lines.extend(f"{ind}{line}" for line in stage_finish)
                         body_lines.append(f"{ind}return 0;" if is_stackless else f"{ind}return;")
                     elif ret_t == UNIT or val == "unit":
                         for pv in reversed(py_cleanup_vars):
                             body_lines.append(f"{ind}Py_XDECREF({pv});")
                         if not is_task and fn.name == "main" and self.ce.uses_concurrency:
                             body_lines.append(f"{ind}lf_runtime_join_all();")
-                        if self.ce.use_local_arena and self.ce.arena_needed:
+                        if has_local_arena and self.ce.arena_needed:
                             body_lines.append(f"{ind}lf_arena_free(&_arena);")
                         body_lines.append(f"{ind}return;")
                     else:
@@ -1085,7 +1274,7 @@ class _SSAC11Emitter:
                         needs_tmp = (
                             is_py_ret
                             or bool(py_cleanup_vars)
-                            or (self.ce.use_local_arena and self.ce.arena_needed)
+                            or (has_local_arena and self.ce.arena_needed)
                             or (not is_task and fn.name == "main" and self.ce.uses_concurrency)
                         )
                         if needs_tmp:
@@ -1097,7 +1286,7 @@ class _SSAC11Emitter:
                                 body_lines.append(f"{ind}Py_XDECREF({pv});")
                             if not is_task and fn.name == "main" and self.ce.uses_concurrency:
                                 body_lines.append(f"{ind}lf_runtime_join_all();")
-                            if self.ce.use_local_arena and self.ce.arena_needed:
+                            if has_local_arena and self.ce.arena_needed:
                                 body_lines.append(f"{ind}lf_arena_free(&_arena);")
                             body_lines.append(f"{ind}return {rtmp};")
                         else:
@@ -1140,28 +1329,45 @@ class _SSAC11Emitter:
                 if op == "record.make" and res in elided_rec_plan:
                     elided_rec_fields[res] = {args[i]: args[i + 1] for i in range(1, len(args), 2)}
                     continue
-                if op == "move" and res in soa_alias_to_plan:
+                if op == "move" and (res in soa_alias_to_plan or res in soa_elem_info):
                     continue
                 if op == "array.make" and res in soa_plans:
                     sid = soa_alias_to_plan[res]
                     plan = soa_meta[sid]
                     n_elems = plan["length"]
+                    fields = plan["used_fields"]
+                    if not fields:
+                        continue
                     if not plan["stack_storage"]:
+                        # A single allocation. C lays out each column with its
+                        # natural alignment, including padding after odd lengths.
                         rdecl = self.ce.records[plan["record"]]
-                        f_ctypes = {f.name: self.ce.ctype(self.ce._resolve_type(f.type_name)) for f in rdecl.fields}
-                        arena = self.ce._arena_arg()
-                        for fld in plan["used_fields"]:
-                            cty = f_ctypes[fld]
-                            body_lines.append(f"{ind}_soa_{sid}_{fld} = ({cty} *)lf_arena_alloc({arena}, sizeof({cty}) * {n_elems});")
-                    for k, v_arg in enumerate(args[1:]):
-                        if v_arg in elided_rec_fields:
-                            fmap = elided_rec_fields[v_arg]
-                            for fld in plan["used_fields"]:
-                                body_lines.append(f"{ind}_soa_{sid}_{fld}[{k}] = {self._fmt_arg(fmap[fld])};")
-                        else:
-                            rec_s = self._fmt_arg(v_arg)
-                            for fld in plan["used_fields"]:
-                                body_lines.append(f"{ind}_soa_{sid}_{fld}[{k}] = ({rec_s}).{fld};")
+                        types = {f.name: self.ce.ctype(self.ce._resolve_type(f.type_name)) for f in rdecl.fields}
+                        arena = "&_arena"
+                        slab = f"_soa_block_{sid}"
+                        # Reuse private storage across loop iterations unless
+                        # an arena rewind can invalidate it.
+                        guard = "" if rewinds else f"if (!_soa_{sid}_{fields[0]}) "
+                        body_lines.append(f"{ind}{guard}{{ struct {{")
+                        for fld in fields:
+                            body_lines.append(f"{ind}    {types[fld]} col_{fld}[{n_elems}];")
+                        body_lines.append(f"{ind}}} *{slab} = lf_arena_alloc({arena}, sizeof(*{slab}));")
+                        for fld in fields:
+                            body_lines.append(f"{ind}_soa_{sid}_{fld} = {slab}->col_{fld};")
+                        body_lines.append(f"{ind}}}")
+                    period = self._array_period(args[1:])
+                    if period < n_elems:
+                        body_lines.append(f"{ind}for (int32_t _base = 0; _base < {n_elems}; _base += {period}) {{")
+                    for k, v_arg in enumerate(args[1:1 + period]):
+                        pos = f"_base + {k}" if period < n_elems else str(k)
+                        for fld in fields:
+                            if v_arg in elided_rec_fields:
+                                value = self._fmt_arg(elided_rec_fields[v_arg][fld])
+                            else:
+                                value = f"({self._fmt_arg(v_arg)}).{fld}"
+                            body_lines.append(f"{ind}_soa_{sid}_{fld}[{pos}] = {value};")
+                    if period < n_elems:
+                        body_lines.append(f"{ind}}}")
                     continue
                 if op in {"index.get", "index.get_unchecked"} and res in soa_elem_info:
                     sid, idx_cvar = soa_elem_info[res]
@@ -1196,6 +1402,28 @@ class _SSAC11Emitter:
 
                 if op.startswith("call "):
                     cname = op[5:]
+                    if is_stackless and cname == "recv_cancel":
+                        self.ce.uses_concurrency = True
+                        channel_type = self._resolve(self._arg_type(args[0], reg_types))
+                        elem = INT if not channel_type.args or channel_type.args[0] == ANY else channel_type.args[0]
+                        self.ce.ctype(Type("Channel", (elem,)))
+                        option_type = self.ce.ctype(Type("Option", (elem,)))
+                        tag = self.ce._mangle(elem)
+                        st_id = len(coro_states) + 1
+                        label = f"_coro_resume_{st_id}"
+                        coro_states.append((st_id, label))
+                        ch, tok = (self._fmt_arg(arg) for arg in args)
+                        body_lines.extend([f"{ind}_f->_state = {st_id};", f"{label}:; {{"])
+                        out = dst
+                        if not out:
+                            out = f"_ignored_cancel_{st_id}"
+                            body_lines.append(f"{ind}    {option_type} {out};")
+                        body_lines.append(
+                            f"{ind}    if (lf_chan_park_recv_cancel_{tag}({ch}, {tok}, &_f->_cancel_waiter, "
+                            f"{fn.name}, _f, &{out}{self._channel_arena(elem)})) return 1;"
+                        )
+                        body_lines.append(f"{ind}}}")
+                        continue
                     if is_stackless and cname == "recv":
                         self.ce.uses_concurrency = True
                         ch_t = self._resolve(self._arg_type(args[0], reg_types))
@@ -1209,9 +1437,9 @@ class _SSAC11Emitter:
                         if dst:
                             body_lines.append(f"{ind}_f->_state = {st_id};")
                             body_lines.append(f"{r_lbl}:;")
-                            body_lines.append(f"{ind}if (!lf_chan_try_recv_{ctag}({ch_s}, &{dst})) {{")
+                            body_lines.append(f"{ind}if (!lf_chan_try_recv_{ctag}({ch_s}, &{dst}{self._channel_arena(elem)})) {{")
                             body_lines.append(f"{ind}    int _got_{st_id} = 0;")
-                            body_lines.append(f"{ind}    if (lf_chan_park_recv_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, &{dst}, &_got_{st_id})) return 1;")
+                            body_lines.append(f"{ind}    if (lf_chan_park_recv_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, &{dst}, &_got_{st_id}, {channel_retries}{self._channel_arena(elem)})) return 1;")
                             body_lines.append(f"{ind}    if (!_got_{st_id}) goto {r_lbl};")
                             body_lines.append(f"{ind}}}")
                         else:
@@ -1219,9 +1447,9 @@ class _SSAC11Emitter:
                             body_lines.append(f"{ind}_f->_state = {st_id};")
                             body_lines.append(f"{r_lbl}:; {{")
                             body_lines.append(f"{ind}    {c_elem} _ign_{st_id} = {{0}};")
-                            body_lines.append(f"{ind}    if (!lf_chan_try_recv_{ctag}({ch_s}, &_ign_{st_id})) {{")
+                            body_lines.append(f"{ind}    if (!lf_chan_try_recv_{ctag}({ch_s}, &_ign_{st_id}{self._channel_arena(elem)})) {{")
                             body_lines.append(f"{ind}        int _got_{st_id} = 0;")
-                            body_lines.append(f"{ind}        if (lf_chan_park_recv_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, &_ign_{st_id}, &_got_{st_id})) return 1;")
+                            body_lines.append(f"{ind}        if (lf_chan_park_recv_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, &_ign_{st_id}, &_got_{st_id}, {channel_retries}{self._channel_arena(elem)})) return 1;")
                             body_lines.append(f"{ind}        if (!_got_{st_id}) goto {r_lbl};")
                             body_lines.append(f"{ind}    }}")
                             body_lines.append(f"{ind}}}")
@@ -1240,7 +1468,7 @@ class _SSAC11Emitter:
                         body_lines.append(f"{ind}_f->_state = {st_id};")
                         body_lines.append(f"{r_lbl}:;")
                         body_lines.append(f"{ind}if (!lf_chan_try_send_{ctag}({ch_s}, {val_s})) {{")
-                        body_lines.append(f"{ind}    if (lf_chan_park_send_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, {val_s})) return 1;")
+                        body_lines.append(f"{ind}    if (lf_chan_park_send_{ctag}({ch_s}, &_f->_waiter, {fn.name}, _f, {val_s}, {channel_retries})) return 1;")
                         body_lines.append(f"{ind}}}")
                         continue
                     if is_stackless and cname == "sleep_ms":
@@ -1251,7 +1479,7 @@ class _SSAC11Emitter:
                         body_lines.append(f"{ind}if (lf_sleep_ms_park({self._fmt_arg(args[0])}, &_f->_waiter, {fn.name}, _f)) return 1;")
                         body_lines.append(f"{resume_label}:;")
                         continue
-                    if is_stackless and cname in {"tcp_accept", "tcp_read", "tcp_write"}:
+                    if is_stackless and cname in REACTOR_TCP:
                         st_id = len(coro_states) + 1
                         resume_label = f"_coro_resume_{st_id}"
                         coro_states.append((st_id, resume_label))
@@ -1259,20 +1487,31 @@ class _SSAC11Emitter:
                         body_lines.append(f"{resume_label}:; {{")
                         body_lines.append(f"{ind}    int _wouldblock_{st_id} = 0;")
                         call_args = ", ".join(self._fmt_arg(arg) for arg in args)
-                        if dst:
-                            body_lines.append(f"{ind}    {dst} = lf_{cname}({call_args}, 1, &_wouldblock_{st_id});")
+                        if cname == "tcp_read_bytes":
+                            call_args += f", {self._bytes_arena}"
+                        if cname == "tcp_connect":
+                            call = f"lf_tcp_connect_poll(&_f->_connect, {call_args}, &_wouldblock_{st_id})"
                         else:
-                            body_lines.append(f"{ind}    (void)lf_{cname}({call_args}, 1, &_wouldblock_{st_id});")
+                            call = f"lf_{cname}({call_args}, 1, &_wouldblock_{st_id})"
+                        assign = f"{dst} = " if dst else "(void)"
+                        body_lines.append(f"{ind}    {assign}{call};")
                         body_lines.append(f"{ind}    if (_wouldblock_{st_id}) {{")
-                        park = "lf_net_park_write" if cname == "tcp_write" else "lf_net_park_read"
-                        body_lines.append(f"{ind}        if ({park}({self._fmt_arg(args[0])}, &_f->_waiter, {fn.name}, _f)) return 1;")
-                        body_lines.append(f"{ind}        goto {resume_label};")
+                        if cname == "tcp_connect":
+                            body_lines.append(f"{ind}        lf_reactor_register(0, 0, _f->_connect.fd, LF_WRITE_EVENT, &_f->_waiter, {fn.name}, _f);")
+                            body_lines.append(f"{ind}        return 1;")
+                        else:
+                            park = "lf_net_park_write" if cname in {"tcp_write", "tcp_write_bytes"} else "lf_net_park_read"
+                            body_lines.append(f"{ind}        if ({park}({self._fmt_arg(args[0])}, &_f->_waiter, {fn.name}, _f)) return 1;")
+                            body_lines.append(f"{ind}        goto {resume_label};")
                         body_lines.append(f"{ind}    }}")
                         body_lines.append(f"{ind}}}")
                         continue
                     body_lines.append(self._emit_call(ins, reg_types, dst, ind))
                     continue
 
+                if op == "parallel.release":
+                    # LLVM heap ownership does not apply to the C runtime.
+                    continue
                 if op == "conc.spawn":
                     self.ce.uses_concurrency = True
                     tname = args[0]
@@ -1354,11 +1593,15 @@ class _SSAC11Emitter:
                     sel_id, has_def = args[0], (args[1] == "1")
                     pairs = [(args[i], args[i + 1]) for i in range(2, len(args), 2)]
                     n_cases = len(pairs)
+                    if is_stackless and not has_def:
+                        state = len(coro_states) + 1
+                        resume = f"_coro_resume_{state}"
+                        coro_states.append((state, resume))
+                        body_lines.extend([f"{ind}_f->_state = {state};", f"{resume}:;"])
                     picked_var = dst if dst else self._next_tmp("_spick_")
                     if dst is None:
-                        extra_decls.append(f"{ind}int32_t {picked_var} = -1;")
-                    else:
-                        body_lines.append(f"{ind}{picked_var} = -1;")
+                        extra_decls.append(f"{ind}int32_t {picked_var};")
+                    body_lines.append(f"{ind}{picked_var} = -1;")
                     case_meta = []
                     for cidx, (ch_arg, et_s) in enumerate(pairs):
                         et = self._resolve(_parse_type_str(et_s))
@@ -1366,17 +1609,26 @@ class _SSAC11Emitter:
                         tag = self.ce._mangle(et)
                         c_elem = self.ce._field_ctype(et)
                         val_var = f"_sel_val_{sel_id}_{cidx}"
-                        extra_decls.append(f"{ind}{c_elem} {val_var} = {_zero_init_for_ctype(c_elem)};")
+                        extra_decls.append(f"{ind}{c_elem} {val_var};")
+                        body_lines.append(f"{ind}{val_var} = ({c_elem}){_zero_init_for_ctype(c_elem)};")
                         ch_var = self._next_tmp(f"_sch_{sel_id}_{cidx}_")
                         body_lines.append(f"{ind}LFChannel_{tag} {ch_var} = {self._fmt_arg(ch_arg)};")
-                        case_meta.append((cidx, tag, val_var, ch_var))
+                        case_meta.append((cidx, tag, val_var, ch_var, et))
                     cur_var = f"_sel_cur_{sel_id}"
                     body_lines.append(f"{ind}static atomic_size_t {cur_var} = 0;")
-                    spin_var = self._next_tmp("_sspin_")
                     if not has_def:
-                        body_lines.append(f"{ind}int {spin_var} = 0;")
+                        sources = ", ".join(f"&{case[3]}->select_source" for case in case_meta)
+                        sources_name = f"_sel_sources_{sel_id}"
+                        body_lines.append(f"{ind}LFSelectSource *{sources_name}[] = {{{sources}}};")
+                        if is_stackless:
+                            select_link_count = max(select_link_count, n_cases)
+                            wait, links = "_f->_select_wait", "_f->_select_links"
+                        else:
+                            wait, links = f"_sel_wait_{sel_id}", f"_sel_links_{sel_id}"
+                            body_lines.extend([f"{ind}LFSelectWait {wait};", f"{ind}LFSelectLink {links}[{n_cases}];"])
                         body_lines.append(f"{ind}for (;;) {{")
                         inner = ind + "    "
+                        body_lines.append(f"{inner}lf_select_begin(&{wait}, {links}, {sources_name}, {n_cases});")
                     else:
                         inner = ind
                     base_var = self._next_tmp("_sbase_")
@@ -1385,13 +1637,15 @@ class _SSAC11Emitter:
                     body_lines.append(f"{inner}size_t {base_var} = atomic_fetch_add_explicit(&{cur_var}, 1u, memory_order_relaxed) % (size_t){n_cases};")
                     body_lines.append(f"{inner}for (size_t {off_var} = 0; {off_var} < (size_t){n_cases}; {off_var}++) {{")
                     body_lines.append(f"{inner}    size_t {idx_var} = ({base_var} + {off_var}) % (size_t){n_cases};")
-                    for cidx, tag, val_var, ch_var in case_meta:
-                        body_lines.append(f"{inner}    if ({idx_var} == (size_t){cidx} && lf_chan_try_recv_{tag}({ch_var}, &{val_var})) {{ {picked_var} = {cidx}; break; }}")
-                    out_wait = f"{inner}lf_thread_yield_backoff({spin_var}++);"
+                    for cidx, tag, val_var, ch_var, et in case_meta:
+                        body_lines.append(f"{inner}    if ({idx_var} == (size_t){cidx} && lf_chan_try_recv_{tag}({ch_var}, &{val_var}{self._channel_arena(et)})) {{ {picked_var} = {cidx}; break; }}")
                     body_lines.append(f"{inner}}}")
                     if not has_def:
-                        body_lines.append(f"{inner}if ({picked_var} >= 0) break;")
-                        body_lines.append(out_wait)
+                        body_lines.append(f"{inner}if ({picked_var} >= 0) {{ lf_select_end(&{wait}); break; }}")
+                        if is_stackless:
+                            body_lines.append(f"{inner}if (lf_select_park(&{wait}, {fn.name}, _f)) return 1;")
+                        else:
+                            body_lines.append(f"{inner}lf_select_wait(&{wait});")
                         body_lines.append(f"{ind}}}")
                     continue
 
@@ -1444,7 +1698,7 @@ class _SSAC11Emitter:
                     py_err_s = " ".join(f"Py_XDECREF({pv});" for pv in reversed(py_cleanup_vars))
                     if py_err_s:
                         py_err_s += " "
-                    if self.ce.use_local_arena and self.ce.arena_needed:
+                    if has_local_arena and self.ce.arena_needed:
                         body_lines.append(f"{ind}if (!{ttmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {py_err_s}{join_s}lf_arena_free(&_arena); return _ret_err; }}")
                     elif join_s or py_err_s:
                         body_lines.append(f"{ind}if (!{ttmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {py_err_s}{join_s}return _ret_err; }}")
@@ -1478,6 +1732,8 @@ class _SSAC11Emitter:
                             rhs = f"lf_char_concat_text({arena}, {le}, {re})"
                         else:
                             rhs = f"lf_text_concat({arena}, {le}, {re})"
+                    elif lt == BYTES and rt == BYTES:
+                        rhs = f"(lf_bytes_cmp({le}, {re}) {op} 0)"
                     elif op in {"==", "!="} and (lt == TEXT or rt == TEXT):
                         rhs = f"(strcmp({le}, {re}) {op} 0)"
                     else:
@@ -1496,6 +1752,20 @@ class _SSAC11Emitter:
                         for k, ve in enumerate(vals):
                             body_lines.append(f"{ind}{stk}[{k}] = {ve};")
                         rhs = f"(LFArray_{self.ce._mangle(elem)}){{ .len = {len(vals)}, .data = {stk} }}"
+                    elif len(vals) > 256:
+                        # Initialize the final buffer directly, never materialize
+                        # a second large array on the native call stack.
+                        arena = self.ce._arena_arg()
+                        body_lines.append(f"{ind}{dst} = lf_arr_alloc_{self.ce._mangle(elem)}({arena}, {len(vals)}, NULL);")
+                        period = self._array_period(args[1:])
+                        if period < len(vals):
+                            body_lines.append(f"{ind}for (int32_t _base = 0; _base < {len(vals)}; _base += {period}) {{")
+                        for k, val in enumerate(vals[:period]):
+                            pos = f"_base + {k}" if period < len(vals) else str(k)
+                            body_lines.append(f"{ind}{dst}.data[{pos}] = {val};")
+                        if period < len(vals):
+                            body_lines.append(f"{ind}}}")
+                        continue
                     elif vals:
                         arena = self.ce._arena_arg()
                         atmp = self._next_tmp("_arr_")
@@ -1565,8 +1835,12 @@ class _SSAC11Emitter:
                     if ct.name == "Array" and ct.args:
                         elem = INT if ct.args[0] == ANY else ct.args[0]
                         rhs = f"lf_arr_at_{self.ce._mangle(elem)}({self._fmt_arg(args[0])}, {self._fmt_arg(args[1])})"
+                    elif ct.name == "Map" and len(ct.args) == 2:
+                        kt = TEXT if ct.args[0] == ANY else ct.args[0]
+                        vt = INT if ct.args[1] == ANY else ct.args[1]
+                        rhs = f"lf_map_at_{self.ce._mangle(kt)}_{self.ce._mangle(vt)}({self._fmt_arg(args[0])}, {self._fmt_arg(args[1])})"
                     else:
-                        raise LanFlowError(f"C11 index borrow requires Array<T>, got {ct}")
+                        raise LanFlowError(f"C11 index borrow requires Array<T> or Map<K,V>, got {ct}")
                 elif op == "borrow.val":
                     it = self._arg_type(args[0], reg_types)
                     btmp = self._next_tmp("_bval_")
@@ -1627,13 +1901,16 @@ class _SSAC11Emitter:
                 owned_rhs = op in {"py.getattr", "py.getitem"}
                 body_lines.append(self._emit_assign(dst, rhs, res_t, owned_rhs, ind))
 
+            if batch_end == len(b.instructions):
+                body_lines.extend([batch_guard, f"{batch_label}:;", "#endif"])
+
         falls_through = not (blocks and blocks[-1].instructions and blocks[-1].instructions[-1].op in {"ret", "jump", "br_if"})
         if falls_through:
             for pv in reversed(py_cleanup_vars):
                 body_lines.append(f"{ind}Py_XDECREF({pv});")
             if not is_task and fn.name == "main" and ret_t == UNIT and self.ce.uses_concurrency:
                 body_lines.append(f"{ind}lf_runtime_join_all();")
-            if ret_t == UNIT and self.ce.use_local_arena and self.ce.arena_needed:
+            if ret_t == UNIT and has_local_arena and self.ce.arena_needed:
                 body_lines.append(f"{ind}lf_arena_free(&_arena);")
             if is_task and task_kind == "async":
                 fut_ref = "_f->_fut" if is_stackless else "_fut"
@@ -1641,8 +1918,12 @@ class _SSAC11Emitter:
                     body_lines.append(f"{ind}lf_future_complete_{fut_tag}({fut_ref}, 0);")
                 else:
                     body_lines.append(f"{ind}lf_future_complete_{fut_tag}({fut_ref}, ({self.ce._field_ctype(fut_elem_t)}){{0}});")
-            if is_conc_task and ret_t != UNIT and self.ce.use_local_arena and self.ce.arena_needed:
+            if is_conc_task and ret_t != UNIT and has_local_arena and self.ce.arena_needed:
                 body_lines.append(f"{ind}lf_arena_free(&_arena);")
+        if frame_arena and falls_through:
+            body_lines.append(f"{ind}lf_arena_free(&_f->_bytes_arena);")
+        if falls_through:
+            body_lines.extend(f"{ind}{line}" for line in stage_finish)
         if is_stackless:
             body_lines.append(f"{ind}return 0;")
 
@@ -1651,9 +1932,22 @@ class _SSAC11Emitter:
             cstruct = f"_LFCoro_{fn.name}"
             self.ce.task_protos.append(f"typedef struct {cstruct} {{")
             self.ce.task_protos.append("    int _state;")
+            if any(ins.op == "call tcp_connect" for block in blocks for ins in block.instructions):
+                self.ce.task_protos.append("    LFConnect _connect;")
+            if frame_arena:
+                self.ce.task_protos.append("    LFArena _bytes_arena;")
+                for header in rewinds:
+                    self.ce.task_protos.append(f"    LFArenaMark _mark_{header};")
             self.ce.task_protos.append("    LFCoroWaiter _waiter;")
+            if select_link_count:
+                self.ce.task_protos.append("    LFSelectWait _select_wait;")
+                self.ce.task_protos.append(f"    LFSelectLink _select_links[{select_link_count}];")
+            if any(ins.op == "call recv_cancel" for block in blocks for ins in block.instructions):
+                self.ce.task_protos.append("    LFCancelCoroWaiter _cancel_waiter;")
             if task_kind == "async":
                 self.ce.task_protos.append(f"    LFFuture_{fut_tag} _fut;")
+            if is_stage:
+                self.ce.task_protos.append("    LFWaitGroup *_lf_pipeline_group;")
             emitted_flds: set[str] = {"_state", "_waiter", "_fut"}
             for pname, pt in zip((p[0] for p in fn.params), param_type_objs):
                 if pname not in emitted_flds:
@@ -1698,17 +1992,21 @@ class _SSAC11Emitter:
             self.ce.task_protos.append(proto)
         elif is_task:
             args_struct = f"_LFTArgs_{fn.name}"
-            has_args = bool(fn.params) or (task_kind == "async")
+            has_args = bool(fn.params) or task_kind == "async" or is_stage
             if has_args:
                 self.ce.task_protos.append(f"typedef struct {args_struct} {{")
                 if task_kind == "async":
                     self.ce.task_protos.append(f"    LFFuture_{fut_tag} _fut;")
+                if is_stage:
+                    self.ce.task_protos.append("    LFWaitGroup *_lf_pipeline_group;")
                 for pname, pt in zip((p[0] for p in fn.params), param_type_objs):
                     self.ce.task_protos.append(f"    {self.ce.ctype(pt)} {pname};")
                 self.ce.task_protos.append(f"}} {args_struct};")
                 decls.append(f"{ind}{args_struct} *_args = ({args_struct} *)_raw;")
                 if task_kind == "async":
                     decls.append(f"{ind}LFFuture_{fut_tag} _fut = _args->_fut;")
+                if is_stage:
+                    decls.append(f"{ind}LFWaitGroup *_lf_pipeline_group = _args->_lf_pipeline_group;")
                 for pname, pt in zip((p[0] for p in fn.params), param_type_objs):
                     decls.append(f"{ind}{self.ce.ctype(pt)} {pname} = _args->{pname};")
                 decls.append(f"{ind}free(_args);")
@@ -1718,7 +2016,7 @@ class _SSAC11Emitter:
             else:
                 decls.append(f"{ind}(void)_raw;")
             self.ce.task_protos.append(proto)
-        if self.ce.use_local_arena and self.ce.arena_needed:
+        if has_local_arena and self.ce.arena_needed:
             self.ce.any_arena_used = True
             decls.append(f"{ind}LFArena _arena = {{0}};")
         decls.extend(extra_decls)
@@ -1737,17 +2035,32 @@ class _SSAC11Emitter:
             decls.append(f"{ind}lf_clock_start();")
 
         if is_stackless:
-            self.ce.task_defs.extend([f"static int {fn.name}(void *_raw) {{"] + decls + body_lines + ["}", ""])
+            self.ce.task_defs.extend([f"{task_storage} int {fn.name}(void *_raw) {{"] + decls + body_lines + ["}", ""])
             return None, []
         if is_closure:
             self.ce.task_defs.extend([f"static {ret_ctype} {fn.name}({sig_params}) {{"] + decls + body_lines + ["}", ""])
             return None, []
         if is_task:
-            self.ce.task_defs.extend([f"static void {fn.name}(void *_raw) {{"] + decls + body_lines + ["}", ""])
+            self.ce.task_defs.extend([f"{task_storage} void {fn.name}(void *_raw) {{"] + decls + body_lines + ["}", ""])
             return None, []
 
         fn_lines = [f"{ret_ctype} {fn.name}({sig_params}) {{"] + decls + body_lines + ["}", ""]
         return proto, fn_lines
+
+    def _emit_pipeline_stage(self, pipeline: str, stage: str, args: list[str]) -> list[str]:
+        task = self.module.stage_tasks[pipeline, stage]
+        stackless = task in self.stackless_tasks
+        frame_type = f"_LFCoro_{task}" if stackless else f"_LFTArgs_{task}"
+        spawn = "lf_runtime_spawn_coro" if stackless else "lf_runtime_spawn"
+        frame = self._next_tmp("_lf_stage_frame_")
+        lines = [
+            f"    {frame_type} *{frame} = ({frame_type} *)calloc(1, sizeof({frame_type}));",
+            f"    if (!{frame}) abort();",
+            f"    {frame}->_lf_pipeline_group = &_lf_pipe_wg;",
+        ]
+        lines.extend(f"    {frame}->{param} = {arg};" for (param, _), arg in zip(self.task_map[task].params, args))
+        lines.extend(["    lf_wait_group_add(&_lf_pipe_wg);", f"    {spawn}({task}, {frame});"])
+        return lines
 
     def emit(self) -> str:
         record_defs, enum_lines, extern_lines = self.ce._collect_type_defs()
@@ -1769,17 +2082,27 @@ class _SSAC11Emitter:
                 "",
             ]
             proto_lines = helper + proto_lines
-        pipeline_lines = self.ce._emit_pipeline_functions()
+        pipeline_lines = self.ce._emit_pipeline_functions(self._emit_pipeline_stage)
         if pipeline_lines:
             body_lines.extend(pipeline_lines)
         return self.ce._assemble_c_unit(enum_lines, record_defs, extern_lines, proto_lines, body_lines)
 
 
-def emit_c11_from_ssa(program, optimize: int = 2, *, debug_info: bool = False, source_name: str | None = None) -> str:
+def emit_c11_from_ssa(program, optimize: int = 2, *, debug_info: bool = False, source_name: str | None = None, fuse_stages: bool = DEFAULT_STAGE_FUSION, auto_soa: bool = True) -> str:
     """Monomorphize, lower to SSA, optimize CFG, and emit ISO C11 directly from IRModule."""
-    monomorphized = monomorphize_program(program)
-    if monomorphized.stages or monomorphized.pipelines:
+    original = monomorphize_program(program)
+    monomorphized = original
+    if original.pipelines and fuse_stages and optimize >= 2 and not debug_info:
+        monomorphized = fuse_pipeline_stages(original)
+    try:
+        module = optimize_ssa(lower_to_ssa(monomorphized, include_stages=True), optimize)
+    except LanFlowError as error:
+        # Preserve the earlier AST C11 path if the SSA lowerer lacks a construct.
+        if not (monomorphized.stages or monomorphized.pipelines) or not error.message.startswith("SSA lowering"):
+            raise
         from .backend import emit_c11
-        return emit_c11(monomorphized, debug_info=debug_info, source_name=source_name)
-    module = optimize_ssa(lower_to_ssa(monomorphized), optimize)
+        return emit_c11(original, debug_info=debug_info, source_name=source_name)
+    if not auto_soa:
+        for function in module.functions:
+            function.soa_arrays.clear()
     return _SSAC11Emitter(monomorphized, module, debug_info=debug_info, source_name=source_name).emit()

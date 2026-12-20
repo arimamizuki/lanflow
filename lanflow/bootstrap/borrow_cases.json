@@ -1,0 +1,98 @@
+[
+  {
+    "name": "shared_read_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &x\nreturn *r\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "two_shared_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet a = &x\nlet b = &x\nreturn *a + *b\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "sequential_shared_mut_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &x\nlet y = *r\nlet m = &mut x\n*m = y + 1\nreturn *m\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "sequential_mut_shared_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &mut x\n*r = 2\nlet y = *r\nlet s = &x\nreturn *s + y\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "mutable_ref_write_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &mut x\n*r = 4\nreturn *r\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "mutable_ref_reuse_ok",
+    "source": "fn main() -> Int32 {\nvar x = 2\nlet r = &mut x\n*r = *r + 3\n*r = *r + 4\nreturn *r\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "direct_write_after_shared_dead_ok",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &x\nlet y = *r\nx = y + 1\nreturn x\n}",
+    "expected": "ok",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "direct_write_live_conflict",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &x\nx = 2\nreturn *r\n}",
+    "expected": "cannot write borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "direct_read_mut_live_conflict",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet r = &mut x\nlet y = x + 1\n*r = y\nreturn *r\n}",
+    "expected": "cannot read borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "second_mut_borrow_conflict",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet a = &mut x\nlet b = &mut x\n*a = 3\nreturn *b\n}",
+    "expected": "cannot borrow already borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "shared_then_mut_live_conflict",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet a = &x\nlet b = &mut x\n*b = 2\nreturn *a\n}",
+    "expected": "cannot borrow already borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "mut_then_shared_live_conflict",
+    "source": "fn main() -> Int32 {\nvar x = 1\nlet a = &mut x\nlet b = &x\n*a = 2\nreturn *b\n}",
+    "expected": "cannot borrow already borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "move_shared_live_conflict",
+    "source": "fn main() -> Int32 {\nlet ch: Channel<Int32> = channel(1)\nvar x = 1\nlet r = &x\nsend(ch, x)\nreturn *r\n}",
+    "expected": "cannot move borrowed binding x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "return_local_ref_conflict",
+    "source": "fn bad() -> &Int32 {\nvar x = 1\nreturn &x\n}\nfn main() -> Int32 { return 0 }",
+    "expected": "cannot return reference to local variable x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "return_aliased_local_ref_conflict",
+    "source": "fn bad() -> &Int32 {\nvar x = 1\nlet r = &x\nlet s = r\nreturn s\n}\nfn main() -> Int32 { return 0 }",
+    "expected": "cannot return reference to local variable x",
+    "origin": "test_lanflow.py"
+  },
+  {
+    "name": "return_temp_ref_conflict",
+    "source": "fn bad() -> &Int32 { return &1 }\nfn main() -> Int32 { return 0 }",
+    "expected": "cannot return reference to temporary value",
+    "origin": "test_lanflow.py"
+  }
+]

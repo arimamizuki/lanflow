@@ -1,14 +1,61 @@
 """Small C11 ABI for native LLVM Map and concurrency lowering."""
 
+from .native_stdlib import UTF8_RUNTIME
+
 LLVM_RUNTIME_C = r'''
 #define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0600
+#endif
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#ifdef _WIN32
+#include <time.h>
+#include <errno.h>
+''' + UTF8_RUNTIME + r'''
+// A Bytes view need not end at a NUL. Return NULL on success.
+const char *lf_llvm_text_from_utf8(const unsigned char *p, int32_t n, const char **out) {
+    *out = NULL;
+    if (n < 0 || !lf_text_utf8_valid(p, (size_t)n)) return "invalid UTF-8 text";
+    if (!n) { *out = ""; return NULL; }
+    char *text = (char *)malloc((size_t)n + 1);
+    if (!text) return "text_from_utf8 allocation failed";
+    memcpy(text, p, (size_t)n);
+    text[n] = '\0';
+    *out = text;
+    return NULL;
+}
+
+#ifdef __wasi__
+// WASI Preview 1 has no native worker threads. A blocking operation
+// may run an already queued job to completion, never busy-wait.
+typedef struct { unsigned owner, depth; } LFMu;
+typedef int LFCv;
+static unsigned lf_job_depth;
+static void lf_run_one(void);
+static void lf_mu_init(LFMu *m) { m->owner = m->depth = 0; }
+static void lf_mu_lock(LFMu *m) {
+    // A nested job cannot resume the suspended owner. Fail explicitly
+    // rather than letting another job enter its critical section.
+    if (m->depth && m->owner != lf_job_depth) {
+        fputs("WASI mutex held by suspended job\n", stderr); abort();
+    }
+    m->owner = lf_job_depth; ++m->depth;
+}
+static void lf_mu_unlock(LFMu *m) {
+    if (!m->depth || m->owner != lf_job_depth) abort();
+    --m->depth;
+}
+static void lf_cv_init(LFCv *c) { *c = 0; }
+static void lf_cv_wait(LFCv *c, LFMu *m) {
+    (void)c; lf_mu_unlock(m); lf_run_one(); lf_mu_lock(m);
+}
+static void lf_cv_wake(LFCv *c) { (void)c; }
+static void lf_wait_destroy(LFMu *m, LFCv *c) { (void)m; (void)c; }
+#elif defined(_WIN32)
 #include <windows.h>
 typedef CRITICAL_SECTION LFMu;
 typedef CONDITION_VARIABLE LFCv;
@@ -18,10 +65,9 @@ static void lf_mu_unlock(LFMu *m) { LeaveCriticalSection(m); }
 static void lf_cv_init(LFCv *c) { InitializeConditionVariable(c); }
 static void lf_cv_wait(LFCv *c, LFMu *m) { SleepConditionVariableCS(c, m, INFINITE); }
 static void lf_cv_wake(LFCv *c) { WakeAllConditionVariable(c); }
-static void lf_pause(void) { Sleep(1); }
+static void lf_wait_destroy(LFMu *m, LFCv *c) { (void)c; DeleteCriticalSection(m); }
 #else
 #include <pthread.h>
-#include <time.h>
 typedef pthread_mutex_t LFMu;
 typedef pthread_cond_t LFCv;
 static void lf_mu_init(LFMu *m) {
@@ -36,12 +82,67 @@ static void lf_mu_unlock(LFMu *m) { pthread_mutex_unlock(m); }
 static void lf_cv_init(LFCv *c) { pthread_cond_init(c, NULL); }
 static void lf_cv_wait(LFCv *c, LFMu *m) { pthread_cond_wait(c, m); }
 static void lf_cv_wake(LFCv *c) { pthread_cond_broadcast(c); }
-static void lf_pause(void) { struct timespec t = {0, 1000000}; nanosleep(&t, NULL); }
+static void lf_wait_destroy(LFMu *m, LFCv *c) { pthread_cond_destroy(c); pthread_mutex_destroy(m); }
 #endif
 static void *lf_alloc(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) abort(); return p; }
+// Read-only homogeneous records have consecutive i32 fields. Keep the
+// caller's array untouched and own just one allocation for all hot columns.
+void *lf_llvm_soa_pack_i32(const void *src, int32_t length, int32_t stride, uint32_t mask) {
+    if (length < 0 || stride < 1 || stride > 32 || !mask) abort();
+    size_t fields[32], used = 0, n = (size_t)length;
+    for (int i = 0; i < stride; ++i)
+        if (mask & (UINT32_C(1) << i)) fields[used++] = (size_t)i;
+    if (!used || n > SIZE_MAX / sizeof(int32_t) / (size_t)stride) abort();
+    int32_t *out = lf_alloc(n * used * sizeof(int32_t));
+    for (size_t row = 0; row < n; ++row) {
+        const unsigned char *p = (const unsigned char *)src + row * stride * sizeof(int32_t);
+        for (size_t col = 0; col < used; ++col)
+            memcpy(out + col * n + row, p + fields[col] * sizeof(int32_t), sizeof(int32_t));
+    }
+    return out;
+}
+void lf_llvm_soa_free(void *ptr) { free(ptr); }
+int32_t lf_llvm_text_len(const char *s) { return (int32_t)strlen(s ? s : ""); }
+int32_t lf_llvm_text_cmp(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "");
+}
+int32_t lf_llvm_text_join_len(const char *a, const char *b) {
+    return (int32_t)(strlen(a ? a : "") + strlen(b ? b : ""));
+}
+int32_t lf_llvm_text_join_eq(const char *a, const char *b, const char *other) {
+    if (!a) a = "";
+    if (!b) b = "";
+    if (!other) other = "";
+    size_t n = strlen(a);
+    // strncmp stops on a shorter other. Only advance after a full prefix match.
+    return strncmp(a, other, n) == 0 && strcmp(b, other + n) == 0;
+}
+char *lf_llvm_text_concat(const char *a, const char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    size_t n = strlen(a), m = strlen(b);
+    if (n >= SIZE_MAX - m) abort();
+    char *out = lf_alloc(n + m + 1);
+    memcpy(out, a, n);
+    memcpy(out + n, b, m + 1);
+    return out;
+}
 
-typedef struct { uint64_t hash; char *text; int32_t number; unsigned char *value; bool used; } LFMapEntry;
-typedef struct { int32_t text_key, width, size, cap; LFMapEntry *entries; } LFMap;
+
+// Index plus one leaves zero as the empty-slot sentinel. Dense payloads
+// stay in insertion order, independent of the probing layout.
+typedef struct { uint64_t hash; union { char *text; int32_t number; }; uint32_t slot; } LFMapEntry;
+typedef struct { int32_t text_key, width, size, cap; LFMapEntry *entries; unsigned char *values; } LFMap;
+static void lf_map_storage(LFMap *m, int32_t cap) {
+    size_t stride = sizeof(LFMapEntry) + (size_t)m->width;
+    if ((size_t)cap > SIZE_MAX / stride) abort();
+    m->cap = cap;
+    m->entries = (LFMapEntry *)lf_alloc((size_t)cap * stride);
+    m->values = (unsigned char *)(m->entries + cap);
+}
+static unsigned char *lf_map_value(LFMap *m, LFMapEntry *e) {
+    return m->values + (size_t)(e->slot - 1) * (size_t)m->width;
+}
 static uint64_t lf_hash(const void *key, int text) {
     uint64_t h = UINT64_C(1469598103934665603);
     if (text) {
@@ -57,7 +158,7 @@ static LFMapEntry *lf_map_find(LFMap *m, const void *key, uint64_t h) {
     size_t i = (size_t)(h & (uint64_t)(m->cap - 1));
     for (;;) {
         LFMapEntry *e = &m->entries[i];
-        if (!e->used || (e->hash == h && (m->text_key
+        if (!e->slot || (e->hash == h && (m->text_key
             ? strcmp(e->text, *(const char *const *)key) == 0
             : e->number == *(const int32_t *)key))) return e;
         i = (i + 1) & (size_t)(m->cap - 1);
@@ -66,9 +167,11 @@ static LFMapEntry *lf_map_find(LFMap *m, const void *key, uint64_t h) {
 static void lf_map_grow(LFMap *m) {
     LFMapEntry *old = m->entries;
     int32_t oldcap = m->cap;
-    m->cap *= 2;
-    m->entries = (LFMapEntry *)lf_alloc((size_t)m->cap * sizeof(LFMapEntry));
-    for (int32_t i = 0; i < oldcap; ++i) if (old[i].used) {
+    unsigned char *values = m->values;
+    if (oldcap > INT32_MAX / 2) abort();
+    lf_map_storage(m, oldcap * 2);
+    memcpy(m->values, values, (size_t)m->size * (size_t)m->width);
+    for (int32_t i = 0; i < oldcap; ++i) if (old[i].slot) {
         LFMapEntry *e = lf_map_find(m, m->text_key ? (const void *)&old[i].text : (const void *)&old[i].number, old[i].hash);
         *e = old[i];
     }
@@ -76,59 +179,118 @@ static void lf_map_grow(LFMap *m) {
 }
 void *lf_llvm_map_new(int32_t key_is_text, int32_t val_bytes) {
     LFMap *m = (LFMap *)lf_alloc(sizeof(*m));
-    m->text_key = key_is_text; m->width = val_bytes > 0 ? val_bytes : 1; m->cap = 16;
-    m->entries = (LFMapEntry *)lf_alloc((size_t)m->cap * sizeof(LFMapEntry));
+    m->text_key = key_is_text; m->width = val_bytes > 0 ? val_bytes : 1; lf_map_storage(m, 16);
     return m;
 }
 void lf_llvm_map_set(void *map, const void *key, const void *value) {
     LFMap *m = (LFMap *)map;
-    if ((m->size + 1) * 10 >= m->cap * 7) lf_map_grow(m);
     uint64_t h = lf_hash(key, m->text_key);
     LFMapEntry *e = lf_map_find(m, key, h);
-    if (!e->used) {
-        e->used = true; e->hash = h; ++m->size;
+    if (!e->slot) {
+        if ((m->size + 1LL) * 10 >= (int64_t)m->cap * 7) {
+            lf_map_grow(m);
+            e = lf_map_find(m, key, h);
+        }
+        e->slot = (uint32_t)++m->size; e->hash = h;
         if (m->text_key) {
             const char *s = *(const char *const *)key;
             e->text = (char *)lf_alloc(strlen(s) + 1);
             strcpy(e->text, s);
         } else e->number = *(const int32_t *)key;
-        e->value = (unsigned char *)lf_alloc((size_t)m->width);
     }
-    memcpy(e->value, value, (size_t)m->width);
+    memcpy(lf_map_value(m, e), value, (size_t)m->width);
 }
 bool lf_llvm_map_get(void *map, const void *key, void *out) {
     LFMap *m = (LFMap *)map;
     LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->text_key));
-    if (e->used) memcpy(out, e->value, (size_t)m->width);
+    if (e->slot) memcpy(out, lf_map_value(m, e), (size_t)m->width);
     else memset(out, 0, (size_t)m->width);
-    return e->used;
+    return e->slot != 0;
+}
+void lf_llvm_map_free(void *map) {
+    LFMap *m = (LFMap *)map;
+    // Text keys are copied on insertion. Values are shallow byte copies.
+    if (m->text_key)
+        for (int32_t i = 0; i < m->cap; ++i)
+            if (m->entries[i].slot) free(m->entries[i].text);
+    free(m->entries);
+    free(m);
 }
 int32_t lf_llvm_map_len(void *map) { return ((LFMap *)map)->size; }
 
-typedef struct { LFMu mu; LFCv cv; size_t width, cap, head, size; bool closed; unsigned char *data; } LFChan;
+// Only waits made from native worker callbacks consume pool capacity.
+#ifdef __wasi__
+#define lf_job_wait lf_cv_wait
+#define lf_job_lock lf_mu_lock
+#else
+// Snapshot the wait policy at dequeue while holding the queue mutex.
+// Only this thread reads or changes its flag while running a callback.
+static _Thread_local bool lf_track_waits;
+static bool lf_rt_auto;
+static int lf_rt_target = 256;
+static void lf_blocked(int delta);
+static void lf_job_wait(LFCv *cv, LFMu *mu) {
+    if (lf_track_waits) lf_blocked(1);
+    lf_cv_wait(cv, mu);
+    if (lf_track_waits) lf_blocked(-1);
+}
+static void lf_job_lock(LFMu *mu) {
+    if (!lf_track_waits) { lf_mu_lock(mu); return; }
+#ifdef _WIN32
+    if (TryEnterCriticalSection(mu)) return;
+#else
+    if (pthread_mutex_trylock(mu) == 0) return;
+#endif
+    lf_blocked(1);
+    lf_mu_lock(mu);
+    if (lf_track_waits) lf_blocked(-1);
+}
+#endif
+typedef struct { LFMu mu; LFCv cv; bool notified; } LFSelect;
+typedef struct LFLink { LFSelect *waiter; struct LFLink *next, **prev; } LFLink;
+typedef struct {
+    LFMu mu; LFCv cv; size_t width, cap, head, size;
+    bool closed; unsigned char *data; LFLink *subscribers;
+} LFChan;
 void *lf_llvm_chan_new(int32_t cap, int32_t elem_bytes) {
     LFChan *c = (LFChan *)lf_alloc(sizeof(*c));
     lf_mu_init(&c->mu); lf_cv_init(&c->cv);
     c->cap = cap > 0 ? (size_t)cap : 1; c->width = elem_bytes > 0 ? (size_t)elem_bytes : 1;
+    if (c->cap > SIZE_MAX / c->width) abort();
     c->data = (unsigned char *)lf_alloc(c->cap * c->width);
     return c;
 }
 void lf_llvm_chan_send(void *ch, const void *value) {
     LFChan *c = (LFChan *)ch;
     lf_mu_lock(&c->mu);
-    while (c->size == c->cap && !c->closed) lf_cv_wait(&c->cv, &c->mu);
+    while (c->size == c->cap && !c->closed) lf_job_wait(&c->cv, &c->mu);
     if (c->closed) { lf_mu_unlock(&c->mu); fputs("send on closed channel\n", stderr); abort(); }
     memcpy(c->data + ((c->head + c->size) % c->cap) * c->width, value, c->width);
-    ++c->size; lf_cv_wake(&c->cv);
+    // Only the empty -> nonempty transition can unblock receivers.
+    // Broadcast wakes all current waiters. Select registrations are separate.
+    if (++c->size == 1) lf_cv_wake(&c->cv);
+    // Channel -> waiter is the only nested lock order. The channel
+    // lock protects the lifetime of every linked stack waiter.
+    for (LFLink *link = c->subscribers; link; link = link->next) {
+        LFSelect *w = link->waiter;
+        lf_mu_lock(&w->mu);
+        if (!w->notified) { w->notified = true; lf_cv_wake(&w->cv); }
+        lf_mu_unlock(&w->mu);
+    }
     lf_mu_unlock(&c->mu);
+}
+static void lf_take_locked(LFChan *c, void *out) {
+    if (out) memcpy(out, c->data + c->head * c->width, c->width);
+    c->head = (c->head + 1) % c->cap;
+    // Only the first dequeue from a full ring can unblock senders.
+    if (c->size-- == c->cap) lf_cv_wake(&c->cv);
 }
 void lf_llvm_chan_recv(void *ch, void *out) {
     LFChan *c = (LFChan *)ch;
     lf_mu_lock(&c->mu);
-    while (!c->size && !c->closed) lf_cv_wait(&c->cv, &c->mu);
+    while (!c->size && !c->closed) lf_job_wait(&c->cv, &c->mu);
     if (c->size) {
-        memcpy(out, c->data + c->head * c->width, c->width);
-        c->head = (c->head + 1) % c->cap; --c->size; lf_cv_wake(&c->cv);
+        lf_take_locked(c, out);
     } else memset(out, 0, c->width);
     lf_mu_unlock(&c->mu);
 }
@@ -136,21 +298,69 @@ void lf_llvm_chan_close(void *ch) {
     LFChan *c = (LFChan *)ch;
     lf_mu_lock(&c->mu); c->closed = true; lf_cv_wake(&c->cv); lf_mu_unlock(&c->mu);
 }
-int32_t lf_llvm_select_pick(void *array, int32_t count, int32_t has_default) {
-    LFChan **chans = (LFChan **)array;
-    for (;;) {
-        for (int32_t i = 0; i < count; ++i) {
-            LFChan *c = chans[i];
-            lf_mu_lock(&c->mu);
-            bool ready = c->size > 0;
+// Probe and dequeue under the same lock, including unbound cases.
+// Installing a subscription under that lock closes the scan-to-wait gap.
+static int32_t lf_scan(LFChan **channels, int32_t n, void **outputs, void *shared,
+                       LFSelect *waiter, LFLink *links) {
+    static _Thread_local uint32_t cursor;
+    uint32_t first = cursor % (uint32_t)n;
+    for (int32_t k = 0; k < n; ++k) {
+        int32_t i = (int32_t)((first + (uint32_t)k) % (uint32_t)n);
+        LFChan *c = channels[i];
+        lf_mu_lock(&c->mu);
+        if (c->size) {
+            lf_take_locked(c, outputs ? outputs[i] : shared);
             lf_mu_unlock(&c->mu);
-            if (ready) return i;
+            cursor = (uint32_t)i + 1;
+            return i;
         }
-        if (has_default) return -1;
-        lf_pause();
+        if (waiter) {
+            LFLink *l = &links[i];
+            l->waiter = waiter; l->prev = &c->subscribers; l->next = c->subscribers;
+            if (l->next) l->next->prev = &l->next;
+            c->subscribers = l;
+        }
+        lf_mu_unlock(&c->mu);
     }
+    return -1;
 }
-void lf_llvm_select_take(void *ch, void *out) { if (ch) lf_llvm_chan_recv(ch, out); }
+int32_t lf_llvm_select_poll(void *array, int32_t n, void *out) {
+    return n > 0 ? lf_scan(array, n, NULL, out, NULL, NULL) : -1;
+}
+int32_t lf_llvm_select_pick(void *array, int32_t n, int32_t has_default, void **outputs) {
+    LFChan **channels = array;
+    if (n <= 0) return -1;
+    int32_t picked = lf_scan(channels, n, outputs, NULL, NULL, NULL);
+    if (picked >= 0 || has_default) return picked;
+    LFSelect waiter;
+    lf_mu_init(&waiter.mu); lf_cv_init(&waiter.cv);
+    LFLink local[8] = {0};
+    if ((size_t)n > SIZE_MAX / sizeof(LFLink)) abort();
+    LFLink *links = n <= 8 ? local : lf_alloc((size_t)n * sizeof(LFLink));
+    do {
+        waiter.notified = false;
+        picked = lf_scan(channels, n, outputs, NULL, &waiter, links);
+        if (picked < 0) {
+            lf_mu_lock(&waiter.mu);
+            while (!waiter.notified) lf_job_wait(&waiter.cv, &waiter.mu);
+            lf_mu_unlock(&waiter.mu);
+        }
+        // Never hold the waiter mutex while acquiring a channel lock.
+        for (int32_t i = 0; i < n; ++i) {
+            LFLink *l = &links[i];
+            if (!l->waiter) continue;
+            LFChan *c = channels[i];
+            lf_mu_lock(&c->mu);
+            *l->prev = l->next;
+            if (l->next) l->next->prev = l->prev;
+            l->waiter = NULL;
+            lf_mu_unlock(&c->mu);
+        }
+    } while (picked < 0);
+    if (links != local) free(links);
+    lf_wait_destroy(&waiter.mu, &waiter.cv);
+    return picked;
+}
 
 typedef struct { LFMu mu; LFCv cv; size_t width; bool ready; unsigned char *data; } LFFuture;
 void *lf_llvm_future_new(int32_t elem_bytes) {
@@ -168,24 +378,59 @@ void lf_llvm_future_complete(void *fut, const void *value) {
 void lf_llvm_future_await(void *fut, void *out) {
     LFFuture *f = (LFFuture *)fut;
     lf_mu_lock(&f->mu);
-    while (!f->ready) lf_cv_wait(&f->cv, &f->mu);
+    while (!f->ready) lf_job_wait(&f->cv, &f->mu);
     memcpy(out, f->data, f->width); lf_mu_unlock(&f->mu);
 }
 
-typedef struct { LFMu mu; int32_t value; } LFAtomic;
+// Only after the producer has published its value and the last private
+// await has copied it out under the same lock.
+void lf_llvm_future_free(void *ptr) {
+    LFFuture *f = (LFFuture *)ptr;
+    lf_wait_destroy(&f->mu, &f->cv);
+    free(f->data);
+    free(f);
+}
+
+// Preserve the public pointer ABI and sequential consistency. On native
+// x86-64 these C11 operations lower to loads, xchg and lock xadd.
+#include <stdatomic.h>
+typedef struct { _Atomic(int32_t) value; } LFAtomic;
 void *lf_llvm_atomic_new_i32(int32_t value) {
-    LFAtomic *a = (LFAtomic *)lf_alloc(sizeof(*a)); lf_mu_init(&a->mu); a->value = value; return a;
+    LFAtomic *a = (LFAtomic *)lf_alloc(sizeof(*a));
+    atomic_init(&a->value, value);
+    return a;
 }
 int32_t lf_llvm_atomic_load_i32(void *a0) {
-    LFAtomic *a = (LFAtomic *)a0; lf_mu_lock(&a->mu);
-    int32_t v = a->value; lf_mu_unlock(&a->mu); return v;
+    return atomic_load_explicit(&((LFAtomic *)a0)->value, memory_order_seq_cst);
 }
 void lf_llvm_atomic_store_i32(void *a0, int32_t v) {
-    LFAtomic *a = (LFAtomic *)a0; lf_mu_lock(&a->mu); a->value = v; lf_mu_unlock(&a->mu);
+    atomic_store_explicit(&((LFAtomic *)a0)->value, v, memory_order_seq_cst);
+}
+// The private completion channel has one slot per sender. No sender
+// can wait for space. Each worker finishes all counter accesses before
+// its final send unlocks the channel, observed by the joining receiver.
+void lf_llvm_parallel_done_free(void *ptr) {
+    LFChan *c = (LFChan *)ptr;
+    lf_wait_destroy(&c->mu, &c->cv);
+    free(c->data);
+    free(c);
+}
+void lf_llvm_parallel_counter_free(void *ptr) {
+    free(ptr);
+}
+void lf_llvm_atomic_free(void *ptr) { free(ptr); }
+void lf_llvm_channel_free(void *ptr) { lf_llvm_parallel_done_free(ptr); }
+void lf_llvm_sleep_ms(int32_t ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    struct timespec remaining = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&remaining, &remaining) && errno == EINTR) {}
+#endif
 }
 int32_t lf_llvm_atomic_add_i32(void *a0, int32_t v) {
-    LFAtomic *a = (LFAtomic *)a0; lf_mu_lock(&a->mu);
-    int32_t old = a->value; a->value += v; lf_mu_unlock(&a->mu); return old;
+    return atomic_fetch_add_explicit(&((LFAtomic *)a0)->value, v, memory_order_seq_cst);
 }
 
 typedef struct { LFMu mu; size_t width; unsigned char *data; } LFMutex;
@@ -194,22 +439,71 @@ void *lf_llvm_mutex_new(int32_t bytes, const void *initial) {
     m->width = bytes > 0 ? (size_t)bytes : 1;
     m->data = (unsigned char *)lf_alloc(m->width); memcpy(m->data, initial, m->width); return m;
 }
-void lf_llvm_mutex_lock(void *m0) { lf_mu_lock(&((LFMutex *)m0)->mu); }
+void lf_llvm_mutex_free(void *ptr) {
+    LFMutex *m = (LFMutex *)ptr;
+#if defined(_WIN32)
+    DeleteCriticalSection(&m->mu);
+#elif !defined(__wasi__)
+    pthread_mutex_destroy(&m->mu);
+#endif
+    free(m->data);
+    free(m);
+}
+void lf_llvm_mutex_lock(void *m0) { lf_job_lock(&((LFMutex *)m0)->mu); }
 void lf_llvm_mutex_unlock(void *m0) { lf_mu_unlock(&((LFMutex *)m0)->mu); }
 void lf_llvm_mutex_get(void *m0, void *out) {
-    LFMutex *m = (LFMutex *)m0; lf_mu_lock(&m->mu);
+    LFMutex *m = (LFMutex *)m0; lf_job_lock(&m->mu);
     memcpy(out, m->data, m->width); lf_mu_unlock(&m->mu);
 }
 void lf_llvm_mutex_set(void *m0, const void *value) {
-    LFMutex *m = (LFMutex *)m0; lf_mu_lock(&m->mu);
+    LFMutex *m = (LFMutex *)m0; lf_job_lock(&m->mu);
     memcpy(m->data, value, m->width); lf_mu_unlock(&m->mu);
 }
 
-typedef struct LFJob { void (*fn)(void *); void *arg; struct LFJob *next; } LFJob;
-static LFMu lf_rt_mu;
-static LFCv lf_rt_cv;
+typedef struct LFJob { _Alignas(max_align_t) void (*fn)(void *); void *arg; struct LFJob *next; } LFJob;
 static LFJob *lf_rt_head, *lf_rt_tail;
-static int lf_rt_pending, lf_rt_workers;
+static void lf_rt_enqueue(LFJob *j);
+
+// Legacy callers keep ownership of their argument pointer.
+void lf_llvm_rt_spawn(void (*fn)(void *), void *arg) {
+    LFJob *j = lf_alloc(sizeof(*j));
+    j->fn = fn; j->arg = arg;
+    lf_rt_enqueue(j);
+}
+
+// The job and its aligned capture storage share a single allocation.
+// Both native and cooperative workers release it after the callback.
+void *lf_llvm_rt_alloc(size_t size) {
+    if (size > SIZE_MAX - sizeof(LFJob)) abort();
+    LFJob *job = malloc(sizeof(LFJob) + size);
+    if (!job) abort();
+    return job + 1;
+}
+void lf_llvm_rt_spawn_owned(void (*fn)(void *), void *payload) {
+    LFJob *job = (LFJob *)payload - 1;
+    job->fn = fn; job->arg = payload; job->next = NULL;
+    lf_rt_enqueue(job);
+}
+#ifdef __wasi__
+static void lf_run_one(void) {
+    LFJob *j = lf_rt_head;
+    if (!j) { fputs("WASI cooperative wait cannot make progress\n", stderr); abort(); }
+    lf_rt_head = j->next;
+    if (!lf_rt_head) lf_rt_tail = NULL;
+    ++lf_job_depth; j->fn(j->arg); --lf_job_depth; free(j);
+}
+void lf_llvm_rt_init(void) {}
+static void lf_rt_enqueue(LFJob *j) {
+    if (lf_rt_tail) lf_rt_tail->next = j; else lf_rt_head = j;
+    lf_rt_tail = j;
+}
+void lf_llvm_rt_join_all(void) { while (lf_rt_head) lf_run_one(); }
+#else
+static LFMu lf_rt_mu;
+// Workers wait for jobs independently of the thread draining the pool.
+static LFCv lf_rt_cv, lf_rt_work;
+static bool lf_rt_stopping;
+static int lf_rt_pending, lf_rt_workers, lf_rt_running, lf_rt_blocked;
 #ifdef _WIN32
 static DWORD WINAPI lf_rt_worker(LPVOID ignored)
 #else
@@ -217,17 +511,26 @@ static void *lf_rt_worker(void *ignored)
 #endif
 {
     (void)ignored;
+    lf_mu_lock(&lf_rt_mu);
     for (;;) {
-        lf_mu_lock(&lf_rt_mu);
+        while (!lf_rt_stopping && (!lf_rt_head || lf_rt_running >= lf_rt_target + lf_rt_blocked))
+            lf_cv_wait(&lf_rt_work, &lf_rt_mu);
         LFJob *j = lf_rt_head;
         if (!j) {
             --lf_rt_workers; lf_cv_wake(&lf_rt_cv); lf_mu_unlock(&lf_rt_mu); break;
         }
+        ++lf_rt_running;
         lf_rt_head = j->next;
         if (!lf_rt_head) lf_rt_tail = NULL;
+        lf_track_waits = lf_rt_target < 256;
         lf_mu_unlock(&lf_rt_mu);
-        j->fn(j->arg); free(j);
-        lf_mu_lock(&lf_rt_mu); --lf_rt_pending; lf_cv_wake(&lf_rt_cv); lf_mu_unlock(&lf_rt_mu);
+        j->fn(j->arg);
+        lf_track_waits = false;
+        free(j);
+        lf_mu_lock(&lf_rt_mu);
+        // Keep the lock through the next dequeue or condition wait.
+        --lf_rt_running;
+        if (--lf_rt_pending == 0) lf_cv_wake(&lf_rt_cv);
     }
 #ifdef _WIN32
     return 0;
@@ -235,28 +538,85 @@ static void *lf_rt_worker(void *ignored)
     return NULL;
 #endif
 }
-void lf_llvm_rt_init(void) { lf_mu_init(&lf_rt_mu); lf_cv_init(&lf_rt_cv); }
-void lf_llvm_rt_spawn(void (*fn)(void *), void *arg) {
-    LFJob *j = (LFJob *)lf_alloc(sizeof(*j)); j->fn = fn; j->arg = arg;
-    lf_mu_lock(&lf_rt_mu);
-    if (lf_rt_tail) lf_rt_tail->next = j; else lf_rt_head = j;
-    lf_rt_tail = j; ++lf_rt_pending;
-    if (lf_rt_workers < lf_rt_pending && lf_rt_workers < 256) {
+static void lf_rt_init_target(int fallback) {
+    lf_mu_init(&lf_rt_mu); lf_cv_init(&lf_rt_cv); lf_cv_init(&lf_rt_work);
+    // A soft target, not a thread cap: blocked jobs can require helpers.
+    const char *value = getenv("LANFLOW_WORKERS");
+    int n = 0;
+    if (value) {
+        while (*value >= '0' && *value <= '9' && n <= 256)
+            n = n * 10 + (*value++ - '0');
+        if (*value) n = 0;
+    }
+    bool configured = n >= 1 && n <= 256;
+    lf_rt_auto = !configured && fallback < 256;
+    lf_rt_target = configured ? n : fallback;
+}
+void lf_llvm_rt_init(void) { lf_rt_init_target(256); }
+void lf_llvm_rt_init_small(void) { lf_rt_init_target(4); }
+
+// Called with the queue mutex held. Workers never hold it during callbacks.
+static void lf_rt_grow(void) {
+    if (lf_rt_workers < lf_rt_pending && lf_rt_workers < 256 &&
+            lf_rt_workers < lf_rt_target + lf_rt_blocked) {
         ++lf_rt_workers;
 #ifdef _WIN32
         HANDLE h = CreateThread(NULL, 0, lf_rt_worker, NULL, 0, NULL);
-        if (!h) abort(); CloseHandle(h);
+        if (!h) abort();
+        CloseHandle(h);
 #else
         pthread_t t;
         if (pthread_create(&t, NULL, lf_rt_worker, NULL) != 0) abort();
         pthread_detach(t);
 #endif
     }
+}
+
+static void lf_blocked(int delta) {
+    lf_mu_lock(&lf_rt_mu);
+    if (lf_rt_auto) {
+        // The small-task hint assumes runnable work. On the first real
+        // worker wait, restore ordinary growth for the rest of this pool.
+        // Already queued jobs may depend on each other, so cover the backlog.
+        lf_track_waits = false;
+        if (lf_rt_target < 256) {
+            lf_rt_target = 256;
+            while (lf_rt_workers < lf_rt_pending && lf_rt_workers < 256)
+                lf_rt_grow();
+            if (lf_rt_head) lf_cv_wake(&lf_rt_work);
+        }
+        lf_mu_unlock(&lf_rt_mu);
+        return;
+    }
+    lf_rt_blocked += delta;
+    if (delta > 0 && lf_rt_head) {
+        lf_rt_grow();
+        lf_cv_wake(&lf_rt_work);
+    }
+    lf_mu_unlock(&lf_rt_mu);
+}
+
+static void lf_rt_enqueue(LFJob *j) {
+    lf_mu_lock(&lf_rt_mu);
+    bool was_empty = !lf_rt_head;
+    if (lf_rt_tail) lf_rt_tail->next = j; else lf_rt_head = j;
+    lf_rt_tail = j; ++lf_rt_pending;
+    // A burst needs one notification, even when several jobs arrive together.
+    // Running workers recheck the queue under this lock. New workers
+    // inspect it before waiting, so only existing idle workers need a wake.
+    if (was_empty && lf_rt_workers > lf_rt_running)
+        lf_cv_wake(&lf_rt_work);
+    lf_rt_grow();
     lf_mu_unlock(&lf_rt_mu);
 }
 void lf_llvm_rt_join_all(void) {
     lf_mu_lock(&lf_rt_mu);
     while (lf_rt_pending) lf_cv_wait(&lf_rt_cv, &lf_rt_mu);
+    lf_rt_stopping = true;
+    lf_cv_wake(&lf_rt_work);
+    while (lf_rt_workers) lf_cv_wait(&lf_rt_cv, &lf_rt_mu);
+    lf_rt_stopping = false;
     lf_mu_unlock(&lf_rt_mu);
 }
+#endif
 '''

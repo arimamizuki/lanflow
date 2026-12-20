@@ -12,8 +12,8 @@ from .ast import (
 )
 from .errors import LanFlowError
 from .monomorph import monomorphize_program
-from .native_stdlib import NATIVE_BUILTINS, native_headers, native_runtime
-from .typesys import ANY, BOOL, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type, TypeChecker, convert_type
+from .native_stdlib import BYTES_BUILTINS, BYTES_RUNTIME, NATIVE_BUILTINS, SUSPENDING_TCP, native_headers, native_runtime
+from .typesys import ANY, BOOL, BYTES, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type, TypeChecker, convert_type
 
 
 def _sanitize_c_id(name: str) -> str:
@@ -45,7 +45,7 @@ def _is_arena_alloc_node(node) -> bool:
     if isinstance(node, (ArrayLiteral, MapLiteral)):
         return True
     if isinstance(node, CallExpr) and isinstance(node.callee, NameExpr) and node.callee.name in {
-        "py_text", "read_file", "text_split", "text_replace", "text_join", "int_to_text", "program_args",
+        "text_slice", "text_from_utf8", "tcp_read_bytes", "py_text", "read_file", "text_split", "text_replace", "text_join", "int_to_text", "program_args",
     }:
         return True
     if isinstance(node, CallExpr) and isinstance(node.callee, FieldExpr) and node.callee.field_name == "push":
@@ -60,6 +60,38 @@ def _is_arena_alloc_node(node) -> bool:
         rt = getattr(node.right, "inferred_type", None)
         return lt == TEXT or rt == TEXT
     return False
+
+
+_CHANNEL_BUFFERS = r"""
+/* One block per published payload. Only the winning producer constructs it.
+   A successful dequeue links the block into exactly one lifetime. */
+static LFArena lf_rt_messages = {0};
+static inline LFArenaBlock *lf_message_alloc(size_t size) {
+    if (size > SIZE_MAX - sizeof(LFArenaBlock)) abort();
+    LFArenaBlock *block = (LFArenaBlock *)malloc(sizeof(*block) + size);
+    if (!block) abort();
+    block->used = block->cap = size;
+    block->next = NULL;
+    return block;
+}
+static inline LFArenaBlock *lf_message_copy(const void *src, size_t size) {
+    LFArenaBlock *block = lf_message_alloc(size);
+    memcpy(block->data, src, size);
+    return block;
+}
+static inline void lf_message_take(LFArena *arena, LFArenaBlock *block) {
+    if (!block) return;
+    if (arena) {
+        block->next = arena->head;
+        arena->head = block;
+    } else {
+        lf_mutex_base_lock(&lf_rt_mu);
+        block->next = lf_rt_messages.head;
+        lf_rt_messages.head = block;
+        lf_mutex_base_unlock(&lf_rt_mu);
+    }
+}
+"""
 
 
 class _CEmitter:
@@ -90,12 +122,14 @@ class _CEmitter:
         self.uses_stdlib_text = False
         self.uses_text_bytes = False
         self.uses_text_slice = False
+        self.uses_bytes = False
         self.uses_program_args = self._program_uses_args()
         self.py_imports = {d.alias: d for d in getattr(program, "py_imports", [])}
         self.uses_python = bool(self.py_imports)
         self.py_box_types: dict[str, Type] = {}
         self.safe_loop_indices: dict[str, set[str]] = {}
         self.uses_concurrency = self._program_uses_concurrency()
+        self.user_functions = {fn.name for fn in program.functions}
         self.native_builtins = {
             name for name in NATIVE_BUILTINS
             if _node_matches(program, lambda node: isinstance(node, CallExpr)
@@ -106,6 +140,10 @@ class _CEmitter:
         self.uses_reactor = False
         if self.uses_net:
             self.ctype(Type("Result", (INT, TEXT)))
+            self.ctype(Type("Result", (TEXT, TEXT)))
+        if self.native_builtins & {"tcp_read_bytes", "tcp_write_bytes"}:
+            self.ctype(Type("Result", (BYTES, TEXT)))
+        if "text_from_utf8" in self.native_builtins:
             self.ctype(Type("Result", (TEXT, TEXT)))
         if "env_get" in self.native_builtins:
             self.ctype(Type("Option", (TEXT,)))
@@ -151,7 +189,7 @@ class _CEmitter:
     def _loop_can_rewind_arena(self, body) -> bool:
         if not self.use_local_arena:
             return False
-        if not _node_matches(body, _is_arena_alloc_node):
+        if not _node_matches(body, self._may_allocate):
             return False
         if _node_matches(body, lambda n: isinstance(n, ReturnStmt)):
             return False
@@ -261,7 +299,7 @@ class _CEmitter:
 
     def _is_heap_free_type(self, type_or_name, seen: set[str] | None = None) -> bool:
         t = self._resolve_type(type_or_name)
-        if t.name in {"Array", "Map", "Text", "Channel", "Mutex", "Atomic", "Future", "CancelToken", "Fn"}:
+        if t.name in {"Array", "Map", "Text", "Bytes", "Channel", "Mutex", "Atomic", "Future", "CancelToken", "Fn"}:
             return False
         if t.name == "Ref" and len(t.args) == 1:
             return True
@@ -287,10 +325,81 @@ class _CEmitter:
             return all(self._is_heap_free_type(arg, seen) for arg in t.args)
         return True
 
+    def _message_fields(self, elem: Type) -> list[tuple[str, str, Type]]:
+        """Return guarded buffer paths only if the entire value can be copied."""
+        paths = []
+
+        def visit(t, path, guard, seen):
+            if t in {TEXT, BYTES}:
+                paths.append((path, guard, t))
+                return True
+            if t.name == "Option" and len(t.args) == 1:
+                return visit(t.args[0], path + ".value", guard + path + ".is_some && ", seen)
+            if t.name == "Result" and len(t.args) == 2:
+                return (visit(t.args[0], path + ".ok", guard + path + ".is_ok && ", seen)
+                        and visit(t.args[1], path + ".err", guard + "!" + path + ".is_ok && ", seen))
+            if t.name == "Tuple":
+                return all(visit(part, f"{path}._{i}", guard, seen) for i, part in enumerate(t.args))
+            if t.name in self.records and not t.args and t.name not in seen:
+                return all(visit(self._resolve_type(f.type_name), f"{path}.{f.name}", guard, seen | {t.name})
+                           for f in self.records[t.name].fields)
+            if t.name in self.enums and not t.args and t.name not in seen:
+                for variant in self.enums[t.name].variants:
+                    active = guard + f"{path}.tag == {t.name}_TAG_{variant.name} && "
+                    for i, part in enumerate(variant.payload_types):
+                        field = f"{path}.as.{variant.name}._{i}"
+                        if not visit(self._resolve_type(part), field, active, seen | {t.name}):
+                            return False
+                return True
+            # References, handles and mutable containers retain their previous lifetime.
+            return t in {INT, BOOL, CHAR, FLOAT, UNIT} or t.name in {"UInt8", "UInt16", "UInt32", "UInt64"}
+
+        return paths if visit(self._resolve_type(elem), "v", "", set()) else []
+
+    def _snapshot_fields(self, paths: list[tuple[str, str, Type]]) -> list[str]:
+        # All active fields share a single allocation that the queue already
+        # knows how to transfer or release. Never read an inactive union arm.
+        lines = ["    size_t total = 0;"]
+        copies = []
+        for i, (path, guard, ty) in enumerate(paths):
+            if ty == TEXT:
+                size = f"{guard}{path} ? strlen({path}) + 1u : 0"
+                source, cast = path, "(const char *)"
+            else:
+                size = f"{guard}{path}.len > LF_BYTES_INLINE ? (size_t){path}.len : 0"
+                source, cast = path + ".storage.ptr", ""
+            lines.extend([
+                f"    size_t n{i} = {size};",
+                f"    if (n{i} > SIZE_MAX - total) abort();",
+                f"    total += n{i};",
+            ])
+            copies.extend([
+                f"        if (n{i}) {{",
+                f"            memcpy(dst, {source}, n{i});",
+                f"            {source} = {cast}dst;",
+                f"            dst += n{i};",
+                "        }",
+            ])
+        return lines + [
+            "    slot->payload = total ? lf_message_alloc(total) : NULL;",
+            "    if (slot->payload) {",
+            "        unsigned char *dst = slot->payload->data;",
+            *copies,
+            "    }",
+        ]
+
+    def _may_allocate(self, node) -> bool:
+        if isinstance(node, CallExpr) and isinstance(node.callee, NameExpr) and node.callee.name in {"recv", "recv_cancel", "select"}:
+            t = getattr(node, "inferred_type", None)
+            return bool(t and self._message_fields(t))
+        return _is_arena_alloc_node(node)
+
     def _is_arena_safe_param_type(self, type_or_name) -> bool:
         t = self._resolve_type(type_or_name)
         if t.name in {"FileCap", "CancelToken"}:
             return True
+        if t.name == "Channel" and t.args and self._message_fields(t.args[0]):
+            return True  # The queue owns a snapshot of the active buffers.
         if t.name in {"Channel", "Mutex", "Atomic"} and len(t.args) == 1:
             return self._is_heap_free_type(t.args[0])
         return self._is_heap_free_type(t)
@@ -305,8 +414,17 @@ class _CEmitter:
                 cname = n.callee.name
                 if cname in self.pipelines:
                     return True
+                if self.uses_concurrency and cname in self.user_functions and any(
+                    not self._is_heap_free_type(arg.inferred_type) for arg in n.arguments
+                    if getattr(arg, "inferred_type", None) is not None
+                ):
+                    # A callee can publish the buffer to a channel.
+                    return True
                 if cname in {"send", "mutex_set", "atomic_store"} and len(n.arguments) >= 2:
                     vt = getattr(n.arguments[1], "inferred_type", None)
+                    ch = getattr(n.arguments[0], "inferred_type", None)
+                    if cname == "send" and ch and ch.args and self._message_fields(ch.args[0]):
+                        return False
                     if vt is None or not self._is_heap_free_type(vt):
                         return True
             return False
@@ -320,7 +438,10 @@ class _CEmitter:
             return False
         if not all(self._is_arena_safe_param_type(p.type_name) for p in fn.params):
             return False
-        return _node_matches(fn.body, _is_arena_alloc_node)
+        return _node_matches(fn.body, self._may_allocate)
+
+    def _channel_arena(self, elem: Type) -> str:
+        return f", {self._arena_arg()}" if self._message_fields(elem) else ""
 
     def _arena_arg(self) -> str:
         if self.use_local_arena:
@@ -346,6 +467,9 @@ class _CEmitter:
             specialized = f"{obj.name}_{'_'.join(self._mangle(arg) for arg in obj.args)}"
             if specialized in self.records or specialized in self.enums:
                 return specialized
+        if obj == BYTES:
+            self.uses_bytes = True
+            return "LFBytes"
         scalar = {
             "Int32": "int32_t",
             "Float64": "double",
@@ -527,6 +651,13 @@ class _CEmitter:
 
             if isinstance(op, IndexExpr) and not self._is_safe_array_index(op.collection, op.index):
                 coll_t = self._expr_type(op.collection, op.span)
+                if coll_t.name == "Map" and len(coll_t.args) == 2:
+                    self.ctype(coll_t)
+                    kt = TEXT if coll_t.args[0] == ANY else coll_t.args[0]
+                    vt = INT if coll_t.args[1] == ANY else coll_t.args[1]
+                    coll_s = self.expr(op.collection, prelude)
+                    idx_s = self.expr(op.index, prelude)
+                    return f"lf_map_at_{self._mangle(kt)}_{self._mangle(vt)}({coll_s}, {idx_s})"
                 if coll_t.name == "Array" and len(coll_t.args) == 1 and is_c_lvalue(op.collection):
                     self.ctype(coll_t)
                     elem = INT if coll_t.args[0] == ANY else coll_t.args[0]
@@ -710,6 +841,10 @@ class _CEmitter:
                 if left_type == CHAR and right_type == TEXT:
                     return f"lf_char_concat_text({arena}, {l_expr}, {r_expr})"
                 return f"lf_text_concat({arena}, {l_expr}, {r_expr})"
+            if left_type == BYTES and right_type == BYTES:
+                left = self.expr(expression.left, prelude)
+                right = self.expr(expression.right, prelude)
+                return f"(lf_bytes_cmp({left}, {right}) {expression.operator} 0)"
             if expression.operator in {"==", "!="} and (left_type == TEXT or right_type == TEXT):
                 l_expr = self.expr(expression.left, prelude)
                 r_expr = self.expr(expression.right, prelude)
@@ -761,7 +896,11 @@ class _CEmitter:
                 return "0"
             if cname in NATIVE_BUILTINS:
                 arguments = ", ".join(self.expr(arg, prelude) for arg in expression.arguments)
-                if cname in {"tcp_accept", "tcp_read", "tcp_write"}:
+                if cname == "tcp_read_bytes":
+                    arguments += f", {self._arena_arg()}"
+                if cname == "text_from_utf8":
+                    arguments = f"{self._arena_arg()}, {arguments}"
+                if cname in SUSPENDING_TCP:
                     arguments += ", 0, NULL"
                 return f"lf_{cname}({arguments})"
             if cname == "read_file":
@@ -842,7 +981,7 @@ class _CEmitter:
                 ch_t = self._expr_type(expression.arguments[0], expression.arguments[0].span)
                 elem = INT if not ch_t.args or ch_t.args[0] == ANY else ch_t.args[0]
                 self.ctype(Type("Channel", (elem,)))
-                return f"lf_chan_recv_{self._mangle(elem)}({self.expr(expression.arguments[0], prelude)})"
+                return f"lf_chan_recv_{self._mangle(elem)}({self.expr(expression.arguments[0], prelude)}{self._channel_arena(elem)})"
             if cname == "recv_cancel":
                 self.uses_concurrency = True
                 ch_t = self._expr_type(expression.arguments[0], expression.arguments[0].span)
@@ -850,7 +989,7 @@ class _CEmitter:
                 self.ctype(Type("Channel", (elem,)))
                 ch_s = self.expr(expression.arguments[0], prelude)
                 tok_s = self.expr(expression.arguments[1], prelude)
-                return f"lf_chan_recv_cancel_{self._mangle(elem)}({ch_s}, {tok_s})"
+                return f"lf_chan_recv_cancel_{self._mangle(elem)}({ch_s}, {tok_s}{self._channel_arena(elem)})"
             if cname == "close":
                 self.uses_concurrency = True
                 ch_t = self._expr_type(expression.arguments[0], expression.arguments[0].span)
@@ -865,10 +1004,10 @@ class _CEmitter:
                     ch_t = arg_t.args[0]
                     elem = INT if not ch_t.args or ch_t.args[0] == ANY else ch_t.args[0]
                     self.ctype(arg_t)
-                    return f"lf_chan_select_arr_{self._mangle(elem)}({arg_s})"
+                    return f"lf_chan_select_arr_{self._mangle(elem)}({arg_s}{self._channel_arena(elem)})"
                 elem = INT if not arg_t.args or arg_t.args[0] == ANY else arg_t.args[0]
                 self.ctype(Type("Channel", (elem,)))
-                return f"lf_chan_select_one_{self._mangle(elem)}({arg_s})"
+                return f"lf_chan_select_one_{self._mangle(elem)}({arg_s}{self._channel_arena(elem)})"
             if cname == "mutex":
                 self.uses_concurrency = True
                 m_t = self._expr_type(expression, expression.span)
@@ -1024,6 +1163,8 @@ class _CEmitter:
                 ok_t = INT if res_t.args[0] == ANY else res_t.args[0]
                 err_t = TEXT if res_t.args[1] == ANY else res_t.args[1]
                 return f"lf_err_{self._mangle(ok_t)}_{self._mangle(err_t)}({self.expr(expression.arguments[0], prelude)})"
+            if cname == "$result_error":
+                return f"({self.expr(expression.arguments[0], prelude)}).err"
             if cname == "is_ok":
                 return f"({self.expr(expression.arguments[0], prelude)}).is_ok"
             if cname == "unwrap":
@@ -1043,6 +1184,13 @@ class _CEmitter:
                 return self._wrap_owned_py(call_str, prelude)
             return call_str
         raise LanFlowError(f"C11 backend does not support {type(expression).__name__}", expression.span)
+
+    @staticmethod
+    def _condition(node, code: str) -> str:
+        # Equality already has parentheses. Clang warns on a second pair.
+        if isinstance(node, BinaryExpr) and node.operator == "==" and code.startswith("("):
+            return code
+        return f"({code})"
 
     def block(self, statements, level: int) -> list[str]:
         out: list[str] = []
@@ -1208,7 +1356,7 @@ class _CEmitter:
                         out.append(f"{ind}bool {cond_var} = {cond_expr};")
                         self._emit_py_decref_tmps(out, ind)
                         cond_expr = cond_var
-                    out.append(f"{ind}if ({cond_expr}) {{")
+                    out.append(f"{ind}if {self._condition(s.condition, cond_expr)} {{")
                     out.extend(self.block(s.then_block.statements, level + 1))
                     if s.else_block is None:
                         out.append(f"{ind}}}")
@@ -1223,7 +1371,7 @@ class _CEmitter:
                         mark_var = self._next_tmp("_mark_")
                         out.append(f"{ind}LFArenaMark {mark_var} = lf_arena_mark(&_arena);")
                     cond_expr = self.expr(s.condition, None)
-                    out.append(f"{ind}while ({cond_expr}) {{")
+                    out.append(f"{ind}while {self._condition(s.condition, cond_expr)} {{")
                     self.loop_cleanup_stack.append((len(self.block_py_locals_stack), mark_var))
                     try:
                         out.extend(self.block(s.body.statements, level + 1))
@@ -1249,15 +1397,25 @@ class _CEmitter:
                         self.loop_cleanup_stack.pop()
                     if mark_var is not None and not (s.body.statements and isinstance(s.body.statements[-1], (ReturnStmt, BreakStmt, ContinueStmt))):
                         out.append(f"{ind}    lf_arena_rewind(&_arena, {mark_var});")
-                    out.append(f"{ind}}} while ({cond_expr});")
+                    out.append(f"{ind}}} while {self._condition(s.condition, cond_expr)};")
                     if mark_var is not None:
                         out.append(f"{ind}lf_arena_rewind(&_arena, {mark_var});")
                 elif isinstance(s, ForStmt):
                     if isinstance(s.iterable, RangeExpr):
-                        start_expr = self.expr(s.iterable.start, prelude)
-                        end_expr = self.expr(s.iterable.end, prelude)
-                        out.extend(f"{ind}{p}" for p in prelude)
-                        self._emit_py_decref_tmps(out, ind)
+                        # Evaluate bounds once, in order, before the loop
+                        # variable shadows any enclosing binding.
+                        bounds = []
+                        for bound in (s.iterable.start, s.iterable.end):
+                            value = self.expr(bound, prelude)
+                            out.extend(f"{ind}{p}" for p in prelude)
+                            prelude.clear()
+                            if not isinstance(bound, IntLiteral):
+                                tmp = self._next_tmp("_lf_bound_")
+                                out.append(f"{ind}const int32_t {tmp} = {value};")
+                                value = tmp
+                            bounds.append(value)
+                            self._emit_py_decref_tmps(out, ind)
+                        start_expr, end_expr = bounds
                         safe_arr: str | None = None
                         if (
                             isinstance(s.iterable.start, IntLiteral)
@@ -1278,20 +1436,15 @@ class _CEmitter:
                             out.append(f"{ind}LFArenaMark {mark_var} = lf_arena_mark(&_arena);")
                         out.append(f"{ind}for (int32_t {s.name} = {start_expr}; {s.name} < {end_expr}; {s.name}++) {{")
                         self.loop_cleanup_stack.append((len(self.block_py_locals_stack), mark_var))
+                        prev = self.safe_loop_indices.pop(s.name, None)
                         try:
                             if safe_arr is not None:
-                                prev = set(self.safe_loop_indices.get(s.name, set()))
-                                self.safe_loop_indices.setdefault(s.name, set()).add(safe_arr)
-                                try:
-                                    out.extend(self.block(s.body.statements, level + 1))
-                                finally:
-                                    if prev:
-                                        self.safe_loop_indices[s.name] = prev
-                                    else:
-                                        self.safe_loop_indices.pop(s.name, None)
-                            else:
-                                out.extend(self.block(s.body.statements, level + 1))
+                                self.safe_loop_indices[s.name] = {safe_arr}
+                            out.extend(self.block(s.body.statements, level + 1))
                         finally:
+                            self.safe_loop_indices.pop(s.name, None)
+                            if prev is not None:
+                                self.safe_loop_indices[s.name] = prev
                             self.loop_cleanup_stack.pop()
                         if mark_var is not None and not (s.body.statements and isinstance(s.body.statements[-1], (ReturnStmt, BreakStmt, ContinueStmt))):
                             out.append(f"{ind}    lf_arena_rewind(&_arena, {mark_var});")
@@ -1408,20 +1561,24 @@ class _CEmitter:
                     num_cases = len(case_infos)
                     if num_cases > 0:
                         if s.default_block is None:
-                            out.append(f"{ind}int {sel_id}_spin = 0;")
+                            sources = ", ".join(f"&{info[5]}->select_source" for info in case_infos)
+                            out.append(f"{ind}LFSelectSource *{sel_id}_sources[] = {{{sources}}};")
+                            out.append(f"{ind}LFSelectWait {sel_id}_wait;")
+                            out.append(f"{ind}LFSelectLink {sel_id}_links[{num_cases}];")
                             out.append(f"{ind}for (;;) {{")
                             inner = ind + "    "
+                            out.append(f"{inner}lf_select_begin(&{sel_id}_wait, {sel_id}_links, {sel_id}_sources, {num_cases});")
                         else:
                             inner = ind
                         out.append(f"{inner}size_t {sel_id}_base = atomic_fetch_add_explicit(&{cur_var}, 1, memory_order_relaxed) % (size_t){num_cases};")
                         out.append(f"{inner}for (size_t {sel_id}_off = 0; {sel_id}_off < (size_t){num_cases}; {sel_id}_off++) {{")
                         out.append(f"{inner}    size_t {sel_id}_idx = ({sel_id}_base + {sel_id}_off) % (size_t){num_cases};")
                         for idx, case, elem, tag, c_elem, ch_var, val_var, ch_s in case_infos:
-                            out.append(f"{inner}    if ({sel_id}_idx == (size_t){idx} && lf_chan_try_recv_{tag}({ch_var}, &{val_var})) {{ {picked_var} = {idx}; break; }}")
+                            out.append(f"{inner}    if ({sel_id}_idx == (size_t){idx} && lf_chan_try_recv_{tag}({ch_var}, &{val_var}{self._channel_arena(elem)})) {{ {picked_var} = {idx}; break; }}")
                         out.append(f"{inner}}}")
                         if s.default_block is None:
-                            out.append(f"{inner}if ({picked_var} >= 0) break;")
-                            out.append(f"{inner}lf_thread_yield_backoff({sel_id}_spin++);")
+                            out.append(f"{inner}if ({picked_var} >= 0) {{ lf_select_end(&{sel_id}_wait); break; }}")
+                            out.append(f"{inner}lf_select_wait(&{sel_id}_wait);")
                             out.append(f"{ind}}}")
                     for idx, case, elem, tag, c_elem, ch_var, val_var, ch_s in case_infos:
                         prefix = "if" if idx == 0 else "} else if"
@@ -1468,6 +1625,11 @@ class _CEmitter:
         has_args = bool(fields)
         if has_args:
             self.task_protos.append(f"typedef struct {args_struct} {{")
+            # A captured task owns its queue node until the entry stub unpacks it.
+            node_field = "_lf_queue_node"
+            while any(name == node_field for name, _ in caps):
+                node_field += "_"
+            self.task_protos.append(f"    LFTaskNode {node_field};")
             self.task_protos.extend(fields)
             self.task_protos.append(f"}} {args_struct};")
         self.task_protos.append(f"static void {task_id}(void *_raw);")
@@ -1491,7 +1653,7 @@ class _CEmitter:
                 (not self._node_escapes_concurrency(body))
                 and self._is_heap_free_type(self.current_return)
                 and all(self._is_arena_safe_param_type(ct) for _, ct in caps)
-                and _node_matches(body, _is_arena_alloc_node)
+                and _node_matches(body, self._may_allocate)
             )
             self.arena_needed = False
             self.in_main = False
@@ -1540,10 +1702,8 @@ class _CEmitter:
             else:
                 tlines.append(f"    lf_future_complete_{fut_tag}(_fut, ({self._field_ctype(fut_elem)}){{0}});")
         tlines.extend(["}", ""])
-        if fut_var is not None and fut_tag is not None and task_arena_needed:
-            # The future value must be published after all arena-backed temporaries
-            # have been released.  Async function arguments/results cross the task
-            # boundary, so the arena lifetime ends before completion wakes waiters.
+        if task_arena_needed:
+            # A spawn block may fall through without an explicit return.
             tlines.insert(-2, "    lf_arena_free(&_arena);")
         self.task_defs.extend(tlines)
 
@@ -1551,11 +1711,12 @@ class _CEmitter:
             return f"lf_runtime_spawn({task_id}, NULL)"
         arg_var = self._next_tmp("_targ_")
         prelude.append(f"{args_struct} *{arg_var} = ({args_struct} *)calloc(1, sizeof({args_struct}));")
+        prelude.append(f'if (!{arg_var}) {{ fprintf(stderr, "task allocation failed\\n"); exit(1); }}')
         if fut_var is not None:
             prelude.append(f"{arg_var}->_fut = {fut_var};")
         for cname, _ in caps:
             prelude.append(f"{arg_var}->{cname} = {cname};")
-        return f"lf_runtime_spawn({task_id}, {arg_var})"
+        return f"lf_runtime_spawn_owned({task_id}, &{arg_var}->{node_field})"
 
     def _emit_fn_call(self, callee_expr, callee_t: Type, arguments: list, prelude: list[str] | None) -> str:
         c_fn = self.ctype(callee_t)
@@ -1890,7 +2051,7 @@ class _CEmitter:
                     "        for (int32_t i = 0; i < m.state->cap; i++) {",
                     "            if (!m.state->buckets[i].occupied) continue;",
                     f"            PyObject *pk = lf_py_box_{ktag}(m.state->buckets[i].key);",
-                    f"            PyObject *pv = lf_py_box_{vtag}(m.state->buckets[i].value);",
+                    f"            PyObject *pv = lf_py_box_{vtag}(*lf_map_value_{ktag}_{vtag}(&m.state->buckets[i]));",
                     "            PyDict_SetItem(d, pk, pv);",
                     "            Py_DECREF(pk); Py_DECREF(pv);",
                     "        }",
@@ -1906,8 +2067,28 @@ class _CEmitter:
     def _emit_concurrency_runtime(self) -> list[str]:
         if not self.uses_concurrency:
             return []
+        blocking_select = _node_matches(self.program, lambda n: isinstance(n, SelectStmt) and bool(n.cases) and n.default_block is None)
         grow_guard = "lf_rt_blocked && " if self.uses_reactor else ""
+        select_init = " lf_mutex_base_init(&lf_select_mu);" if blocking_select else ""
+        buffers = any(self._message_fields(elem) for elem in self.channels.values())
         return [
+            "#ifndef LF_CHANNEL_TRACE",
+            "#define LF_CHANNEL_TRACE(event) ((void)0)",
+            "#endif",
+            "#ifndef LF_STAGE_RETRIES",
+            "#define LF_STAGE_RETRIES 64",
+            "#endif",
+            "static inline void lf_stage_pause(void) {",
+            "#if defined(_WIN32)",
+            "    YieldProcessor();",
+            "#elif defined(__i386__) || defined(__x86_64__)",
+            "    __builtin_ia32_pause();",
+            "#elif defined(__aarch64__)",
+            '    __asm__ volatile("yield");',
+            "#else",
+            "    atomic_signal_fence(memory_order_seq_cst);",
+            "#endif",
+            "}",
             "#ifdef _WIN32",
             "typedef CRITICAL_SECTION LFMutexBase;",
             "typedef CRITICAL_SECTION LFRecMutexBase;",
@@ -1939,7 +2120,12 @@ class _CEmitter:
             "typedef struct LFCoroWaiter { LFCoroPollFn poll; void *frame; struct LFCoroWaiter *next; } LFCoroWaiter;",
             "typedef struct LFTaskNode { void (*fn)(void *); LFCoroPollFn poll; void *arg; struct LFTaskNode *next; } LFTaskNode;",
             "static LFMutexBase lf_rt_mu;",
-            "static LFCondVar lf_rt_cv;",
+            "static LFCondVar lf_rt_cv, lf_rt_work;",
+            *([
+                "#define LF_HAS_BLOCKING_SELECT 1",
+                "static LFMutexBase lf_select_mu;",
+
+            ] if blocking_select else []),
             "static LFTaskNode *lf_rt_head = NULL, *lf_rt_tail = NULL;",
             "static atomic_size_t lf_rt_active = 0;",
             "static size_t lf_rt_busy = 0, lf_rt_blocked = 0, lf_rt_workers = 0;",
@@ -1955,7 +2141,6 @@ class _CEmitter:
             "static inline void _lf_rt_coro_suspended(void) {",
             "    lf_mutex_base_lock(&lf_rt_mu);",
             "    if (lf_rt_busy) lf_rt_busy--;",
-            "    lf_cond_broadcast(&lf_rt_cv);",
             "    lf_mutex_base_unlock(&lf_rt_mu);",
             "}",
             "static void _lf_rt_worker_loop(void);",
@@ -1968,7 +2153,7 @@ class _CEmitter:
             "    if (h) { CloseHandle((HANDLE)h); lf_rt_workers++; }",
             "}",
             "static BOOL CALLBACK _lf_rt_init_once(PINIT_ONCE o, PVOID p, PVOID *c) {",
-            "    (void)o; (void)p; (void)c; lf_mutex_base_init(&lf_rt_mu); lf_cond_init(&lf_rt_cv);",
+            f"    (void)o; (void)p; (void)c; lf_mutex_base_init(&lf_rt_mu); lf_cond_init(&lf_rt_cv); lf_cond_init(&lf_rt_work);{select_init}",
             "    lf_mutex_base_lock(&lf_rt_mu); for (size_t i = 0; i < 4u; i++) _lf_rt_start_worker_locked(); lf_mutex_base_unlock(&lf_rt_mu); return TRUE;",
             "}",
             "static inline void lf_runtime_init(void) { InitOnceExecuteOnce(&lf_rt_once, _lf_rt_init_once, NULL, NULL); }",
@@ -1981,21 +2166,21 @@ class _CEmitter:
             "    pthread_attr_t attr; pthread_attr_init(&attr); pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);",
             "    pthread_t h; if (pthread_create(&h, &attr, _lf_rt_posix_worker, NULL) == 0) lf_rt_workers++; pthread_attr_destroy(&attr);",
             "}",
-            "static void _lf_rt_init_once(void) { lf_mutex_base_init(&lf_rt_mu); lf_cond_init(&lf_rt_cv); lf_mutex_base_lock(&lf_rt_mu); for (size_t i = 0; i < 4u; i++) _lf_rt_start_worker_locked(); lf_mutex_base_unlock(&lf_rt_mu); }",
+            f"static void _lf_rt_init_once(void) {{ lf_mutex_base_init(&lf_rt_mu); lf_cond_init(&lf_rt_cv); lf_cond_init(&lf_rt_work);{select_init} lf_mutex_base_lock(&lf_rt_mu); for (size_t i = 0; i < 4u; i++) _lf_rt_start_worker_locked(); lf_mutex_base_unlock(&lf_rt_mu); }}",
             "static inline void lf_runtime_init(void) { pthread_once(&lf_rt_once, _lf_rt_init_once); }",
             "static void *_lf_rt_posix_worker(void *unused) { (void)unused; _lf_rt_worker_loop(); return NULL; }",
             "#endif",
             "static void _lf_rt_worker_loop(void) {",
             "    _lf_rt_worker = 1;",
             "    for (;;) { LFTaskNode *task; lf_mutex_base_lock(&lf_rt_mu);",
-            "        while (!lf_rt_head) lf_cond_wait(&lf_rt_cv, &lf_rt_mu);",
+            "        while (!lf_rt_head) lf_cond_wait(&lf_rt_work, &lf_rt_mu);",
             "        task = lf_rt_head; lf_rt_head = task->next; if (!lf_rt_head) lf_rt_tail = NULL; lf_rt_busy++; lf_mutex_base_unlock(&lf_rt_mu);",
             "        if (task->poll) {",
             "            LFCoroPollFn poll = task->poll; void *frame = task->arg; free(task);",
             "            if (poll(frame) == 0) { free(frame); _lf_rt_thread_done(); }",
             "            else { _lf_rt_coro_suspended(); }",
             "        } else {",
-            "            void (*fn)(void *) = task->fn; void *arg = task->arg; free(task);",
+            "            void (*fn)(void *) = task->fn; void *arg = task->arg; if (arg != (void *)task) free(task);",
             "            fn(arg); _lf_rt_thread_done();",
             "        }",
             "    }",
@@ -2007,7 +2192,6 @@ class _CEmitter:
             "        lf_rt_blocked++;",
             "    }",
             f"    if (lf_rt_head && {grow_guard}lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
-            "    lf_cond_broadcast(&lf_rt_cv);",
             "    lf_mutex_base_unlock(&lf_rt_mu);",
             "}",
             "static inline void _lf_rt_exit_block(void) {",
@@ -2015,23 +2199,136 @@ class _CEmitter:
             "    lf_mutex_base_lock(&lf_rt_mu);",
             "    if (lf_rt_blocked) lf_rt_blocked--;",
             "    lf_rt_busy++;",
-            "    lf_cond_broadcast(&lf_rt_cv);",
             "    lf_mutex_base_unlock(&lf_rt_mu);",
             "}",
-            "static inline void _lf_rt_enqueue(void (*fn)(void *), LFCoroPollFn poll, void *arg, int inc_active) {",
-            "    lf_runtime_init(); LFTaskNode *task = (LFTaskNode *)malloc(sizeof(LFTaskNode));",
-            "    if (!task) { fprintf(stderr, \"failed to allocate task\\n\"); exit(1); }",
+            "static inline void _lf_rt_submit(LFTaskNode *task, void (*fn)(void *), LFCoroPollFn poll, void *arg, int inc_active) {",
             "    task->fn = fn; task->poll = poll; task->arg = arg; task->next = NULL;",
             "    lf_mutex_base_lock(&lf_rt_mu); if (lf_rt_tail) lf_rt_tail->next = task; else lf_rt_head = task; lf_rt_tail = task;",
             "    if (inc_active) atomic_fetch_add_explicit(&lf_rt_active, 1u, memory_order_acq_rel);",
             f"    if ({grow_guard}lf_rt_busy + lf_rt_blocked >= lf_rt_workers && lf_rt_workers < LF_RT_MAX_WORKERS) _lf_rt_start_worker_locked();",
-            "    lf_cond_broadcast(&lf_rt_cv); lf_mutex_base_unlock(&lf_rt_mu);",
+            "    lf_cond_broadcast(&lf_rt_work); lf_mutex_base_unlock(&lf_rt_mu);",
+            "}",
+            "static inline void lf_runtime_spawn_owned(void (*fn)(void *), LFTaskNode *task) {",
+            "    lf_runtime_init(); _lf_rt_submit(task, fn, NULL, task, 1);",
+            "}",
+            "static inline void _lf_rt_enqueue(void (*fn)(void *), LFCoroPollFn poll, void *arg, int inc_active) {",
+            "    lf_runtime_init(); LFTaskNode *task = (LFTaskNode *)malloc(sizeof(LFTaskNode));",
+            "    if (!task) { fprintf(stderr, \"failed to allocate task\\n\"); exit(1); }",
+            "    _lf_rt_submit(task, fn, poll, arg, inc_active);",
             "}",
             "static inline void lf_runtime_spawn(void (*fn)(void *), void *arg) { _lf_rt_enqueue(fn, NULL, arg, 1); }",
             "static inline void lf_runtime_spawn_coro(LFCoroPollFn poll, void *frame) { _lf_rt_enqueue(NULL, poll, frame, 1); }",
-            "static inline void _lf_rt_requeue_coro(LFCoroPollFn poll, void *frame) { _lf_rt_enqueue(NULL, poll, frame, 0); }",
+            "static inline void _lf_rt_requeue_coro(LFCoroPollFn poll, void *frame) { LF_CHANNEL_TRACE(requeue); _lf_rt_enqueue(NULL, poll, frame, 0); }",
+            *([
+                "typedef struct LFSelectWait LFSelectWait;",
+                "typedef struct LFSelectLink LFSelectLink;",
+                "typedef struct {",
+                "    atomic_size_t count;",
+                "    LFSelectLink *head;",
+                "} LFSelectSource;",
+                "struct LFSelectLink {",
+                "    LFSelectSource *source;",
+                "    LFSelectLink *next, **previous;",
+                "    LFSelectWait *wait;",
+                "};",
+                "struct LFSelectWait {",
+                "    LFSelectLink *links;",
+                "    size_t count;",
+                "    bool notified;",
+                "    LFCondVar *cv;",
+                "    LFCoroWaiter coro;",
+                "};",
+                "static inline void lf_select_begin(LFSelectWait *wait, LFSelectLink *links,",
+                "                                   LFSelectSource *const *sources, size_t count) {",
+                "    lf_mutex_base_lock(&lf_select_mu);",
+                "    *wait = (LFSelectWait){.links = links, .count = count};",
+                "    for (size_t i = 0; i < count; ++i) {",
+                "        LFSelectSource *source = sources[i];",
+                "        LFSelectLink *link = &links[i];",
+                "        *link = (LFSelectLink){source, source->head, &source->head, wait};",
+                "        if (link->next) link->next->previous = &link->next;",
+                "        source->head = link;",
+                "        atomic_fetch_add_explicit(&source->count, 1u, memory_order_seq_cst);",
+                "    }",
+                "    lf_mutex_base_unlock(&lf_select_mu);",
+                "    /* Pair with the publisher's fence before probing channel slots. */",
+                "    atomic_thread_fence(memory_order_seq_cst);",
+                "}",
+                "static inline void lf_select_unlink_locked(LFSelectWait *wait) {",
+                "    for (size_t i = 0; i < wait->count; ++i) {",
+                "        LFSelectLink *link = &wait->links[i];",
+                "        *link->previous = link->next;",
+                "        if (link->next) link->next->previous = link->previous;",
+                "        atomic_fetch_sub_explicit(&link->source->count, 1u, memory_order_seq_cst);",
+                "    }",
+                "    wait->count = 0;",
+                "}",
+                "static inline void lf_select_end(LFSelectWait *wait) {",
+                "    lf_mutex_base_lock(&lf_select_mu);",
+                "    lf_select_unlink_locked(wait);",
+                "    lf_mutex_base_unlock(&lf_select_mu);",
+                "}",
+                "static inline void lf_select_notify(LFSelectSource *source) {",
+                "    if (!atomic_load_explicit(&source->count, memory_order_seq_cst)) return;",
+                "    LFCoroWaiter *ready = NULL;",
+                "    lf_mutex_base_lock(&lf_select_mu);",
+                "    while (source->head) {",
+                "        LFSelectWait *wait = source->head->wait;",
+                "        lf_select_unlink_locked(wait);",
+                "        wait->notified = true;",
+                "        if (wait->cv) lf_cond_broadcast(wait->cv);",
+                "        if (wait->coro.poll) {",
+                "            wait->coro.next = ready;",
+                "            ready = &wait->coro;",
+                "        }",
+                "    }",
+                "    lf_mutex_base_unlock(&lf_select_mu);",
+                "    while (ready) {",
+                "        LFCoroWaiter *next = ready->next;",
+                "        _lf_rt_requeue_coro(ready->poll, ready->frame);",
+                "        ready = next;",
+                "    }",
+                "}",
+                "static inline void lf_select_wait(LFSelectWait *wait) {",
+                "    lf_mutex_base_lock(&lf_select_mu);",
+                "    if (!wait->notified) {",
+                "        LFCondVar cv;",
+                "        lf_cond_init(&cv);",
+                "        wait->cv = &cv;",
+                "        _lf_rt_enter_block();",
+                "        do { lf_cond_wait(&cv, &lf_select_mu); } while (!wait->notified);",
+                "        _lf_rt_exit_block();",
+                "        wait->cv = NULL;",
+                "#ifndef _WIN32",
+                "        pthread_cond_destroy(&cv);",
+                "#endif",
+                "    }",
+                "    lf_mutex_base_unlock(&lf_select_mu);",
+                "}",
+                "static inline int lf_select_park(LFSelectWait *wait, LFCoroPollFn poll, void *frame) {",
+                "    lf_mutex_base_lock(&lf_select_mu);",
+                "    int park = !wait->notified;",
+                "    if (park) wait->coro = (LFCoroWaiter){poll, frame, NULL};",
+                "    lf_mutex_base_unlock(&lf_select_mu);",
+                "    return park;",
+                "}",
+            ] if blocking_select else []),
+            "typedef struct LFResource { void (*drop)(void *); void *ptr; struct LFResource *next; } LFResource;",
+            "static LFResource *lf_rt_resources = NULL;",
+            "static inline void lf_register_resource(LFResource *node, void (*drop)(void *), void *ptr) {",
+            "    lf_runtime_init();",
+            "    lf_mutex_base_lock(&lf_rt_mu);",
+            "    node->drop = drop; node->ptr = ptr; node->next = lf_rt_resources; lf_rt_resources = node;",
+            "    lf_mutex_base_unlock(&lf_rt_mu);",
+            "}",
+            *(_CHANNEL_BUFFERS.splitlines() if buffers else []),
             "static inline void lf_runtime_join_all(void) {",
-            "    lf_runtime_init(); lf_mutex_base_lock(&lf_rt_mu); while (atomic_load_explicit(&lf_rt_active, memory_order_acquire) > 0u) lf_cond_wait(&lf_rt_cv, &lf_rt_mu); lf_mutex_base_unlock(&lf_rt_mu);",
+            "    lf_runtime_init(); lf_mutex_base_lock(&lf_rt_mu);",
+            "    while (atomic_load_explicit(&lf_rt_active, memory_order_acquire) > 0u) lf_cond_wait(&lf_rt_cv, &lf_rt_mu);",
+            "    LFResource *pending = lf_rt_resources; lf_rt_resources = NULL;",
+            "    lf_mutex_base_unlock(&lf_rt_mu);",
+            "    while (pending) { LFResource *next = pending->next; pending->drop(pending->ptr); pending = next; }",
+            *(["    lf_arena_free(&lf_rt_messages);"] if buffers else []),
             "}",
             "typedef struct LFWaitGroup { LFMutexBase mu; LFCondVar cv; size_t remaining; } LFWaitGroup;",
             "static inline void lf_wait_group_init(LFWaitGroup *g) { lf_mutex_base_init(&g->mu); lf_cond_init(&g->cv); g->remaining = 0; }",
@@ -2047,9 +2344,35 @@ class _CEmitter:
             "#endif",
             "}",
             "typedef struct LFCancelWaiter { LFMutexBase *mu; LFCondVar *cv; struct LFCancelWaiter *next; } LFCancelWaiter;",
-            "typedef struct LFCancelTokenImpl { _Alignas(64) atomic_int cancelled; LFMutexBase mu; LFCancelWaiter *waiters; } LFCancelTokenImpl;",
+            "typedef struct LFCancelCoroWaiter {",
+            "    LFCoroWaiter recv_waiter;",
+            "    struct LFCancelTokenImpl *token;",
+            "    struct LFCancelCoroWaiter *next;",
+            "    struct LFCancelCoroWaiter **link;",
+            "    void *channel;",
+            "    void (*wake)(struct LFCancelCoroWaiter *);",
+            "} LFCancelCoroWaiter;",
+            "typedef struct LFCancelTokenImpl {",
+            "    _Alignas(64) atomic_int cancelled;",
+            "    LFMutexBase mu;",
+            "    LFCancelWaiter *waiters;",
+            "    LFCancelCoroWaiter *coro_waiters;",
+            "} LFCancelTokenImpl;",
             "typedef LFCancelTokenImpl *LFCancelToken;",
             "static inline LFCancelToken lf_cancel_token_new(void) { LFCancelToken t = (LFCancelToken)calloc(1, sizeof(LFCancelTokenImpl)); atomic_init(&t->cancelled, 0); lf_mutex_base_init(&t->mu); return t; }",
+            "static inline void lf_cancel_coro_unregister(LFCancelCoroWaiter *w) {",
+            "    LFCancelToken t = w->token;",
+            "    if (!t) return;",
+            "    lf_mutex_base_lock(&t->mu);",
+            "    if (w->link) {",
+            "        *w->link = w->next;",
+            "        if (w->next) w->next->link = w->link;",
+            "    }",
+            "    w->token = NULL;",
+            "    w->link = NULL;",
+            "    w->next = NULL;",
+            "    lf_mutex_base_unlock(&t->mu);",
+            "}",
             "static inline void lf_cancel(LFCancelToken t) {",
             "    lf_mutex_base_lock(&t->mu);",
             "    atomic_store_explicit(&t->cancelled, 1, memory_order_release);",
@@ -2063,6 +2386,13 @@ class _CEmitter:
             "        lf_mutex_base_unlock(w->mu);",
             "        w = next;",
             "    }",
+            "    while (t->coro_waiters) {",
+            "        LFCancelCoroWaiter *pending = t->coro_waiters;",
+            "        t->coro_waiters = pending->next;",
+            "        if (t->coro_waiters) t->coro_waiters->link = &t->coro_waiters;",
+            "        pending->link = NULL;",
+            "        pending->wake(pending);",
+            "    }",
             "    lf_mutex_base_unlock(&t->mu);",
             "}",
             "static inline bool lf_is_cancelled(LFCancelToken t) { return atomic_load_explicit(&t->cancelled, memory_order_acquire) != 0; }",
@@ -2074,6 +2404,8 @@ class _CEmitter:
         uses_heap = bool(
             self.arrays or self.maps or self.uses_text_concat
             or self.any_arena_used or self.arena_needed or self.uses_python
+            or any(self._message_fields(elem) for elem in self.channels.values())
+            or self.native_builtins & {"text_from_utf8", "tcp_read_bytes", "tcp_write_bytes"}
             or self.uses_stdlib_file or self.uses_stdlib_text or self.uses_program_args or self.uses_text_slice
         )
         if uses_heap:
@@ -2269,6 +2601,13 @@ class _CEmitter:
                         "for (const unsigned char *p = (const unsigned char *)k; *p; ++p) { h ^= *p; h *= 16777619u; } "
                         "return h;"
                     )
+                elif resolved_k == BYTES:
+                    eq_expr = "lf_bytes_cmp(a, b) == 0"
+                    hash_body = (
+                        "uint32_t h = 2166136261u; const unsigned char *p = lf_bytes_data(&k); "
+                        "for (int32_t i = 0; i < k.len; ++i) { h ^= p[i]; h *= 16777619u; } "
+                        "return h;"
+                    )
                 elif resolved_k == FLOAT:
                     hash_body = (
                         "uint64_t bits = 0; memcpy(&bits, &k, sizeof(bits)); "
@@ -2280,7 +2619,12 @@ class _CEmitter:
                         "h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; return h;"
                     )
                 lines.extend([
-                    f"typedef struct LFMapEntry_{mtag} {{ uint8_t occupied; uint32_t hash; {c_k} key; {c_v} value; }} LFMapEntry_{mtag};",
+                    f"typedef struct LFMapEntry_{mtag} {{ uint8_t occupied; uint32_t hash; {c_k} key; union {{ {c_v} value; {c_v} *cell; }}; }} LFMapEntry_{mtag};",
+                    # Empty=0, inline=1, borrowed=2. Rehash copies a borrowed
+                    # entry's cell pointer unchanged, keeping live references valid.
+                    f"static inline {c_v} *lf_map_value_{mtag}(LFMapEntry_{mtag} *entry) {{",
+                    "    return entry->occupied == 2 ? entry->cell : &entry->value;",
+                    "}",
                     f"typedef struct LFMapState_{mtag} {{ int32_t len; int32_t cap; LFArena *arena; LFMapEntry_{mtag} *buckets; }} LFMapState_{mtag};",
                     f"typedef struct {key} {{ LFMapState_{mtag} *state; }} {key};",
                     f"static inline uint32_t lf_map_hash_{mtag}({c_k} k) {{ {hash_body} }}",
@@ -2308,7 +2652,7 @@ class _CEmitter:
                     "    uint32_t mask = (uint32_t)(st->cap - 1);",
                     "    uint32_t idx = h & mask;",
                     "    while (st->buckets[idx].occupied) {",
-                    f"        if (st->buckets[idx].hash == h && lf_map_key_eq_{mtag}(st->buckets[idx].key, k)) {{ st->buckets[idx].value = v; return; }}",
+                    f"        if (st->buckets[idx].hash == h && lf_map_key_eq_{mtag}(st->buckets[idx].key, k)) {{ *lf_map_value_{mtag}(&st->buckets[idx]) = v; return; }}",
                     "        idx = (idx + 1u) & mask;",
                     "    }",
                     f"    st->buckets[idx] = (LFMapEntry_{mtag}){{ .occupied = 1, .hash = h, .key = k, .value = v }};",
@@ -2340,11 +2684,23 @@ class _CEmitter:
                     f"static inline bool lf_map_contains_{mtag}({key} m, {c_k} k) {{ return lf_map_find_{mtag}(m, k) >= 0; }}",
                     f"static inline {opt_type} lf_map_get_{mtag}({key} m, {c_k} k) {{",
                     f"    int32_t idx = lf_map_find_{mtag}(m, k);",
-                    f"    return idx >= 0 ? lf_some_{tag_v}(m.state->buckets[idx].value) : lf_none_{tag_v}();",
+                    f"    return idx >= 0 ? lf_some_{tag_v}(*lf_map_value_{mtag}(&m.state->buckets[idx])) : lf_none_{tag_v}();",
+                    "}",
+                    f"static inline {c_v} *lf_map_at_{mtag}({key} m, {c_k} k) {{",
+                    f"    int32_t idx = lf_map_find_{mtag}(m, k);",
+                    '    if (idx < 0) { fprintf(stderr, "map key not found\\n"); exit(1); }',
+                    f"    LFMapEntry_{mtag} *entry = &m.state->buckets[idx];",
+                    "    if (entry->occupied == 1) {",
+                    f"        {c_v} *cell = lf_arena_alloc(m.state->arena, sizeof(*cell));",
+                    "        *cell = entry->value;",
+                    "        entry->cell = cell;",
+                    "        entry->occupied = 2;",
+                    "    }",
+                    "    return entry->cell;",
                     "}",
                     f"static inline {c_v} lf_map_get_or_die_{mtag}({key} m, {c_k} k) {{",
                     f"    int32_t idx = lf_map_find_{mtag}(m, k);",
-                    "    if (idx >= 0) return m.state->buckets[idx].value;",
+                    f"    if (idx >= 0) return *lf_map_value_{mtag}(&m.state->buckets[idx]);",
                     '    fprintf(stderr, "map key not found\\n"); exit(1);',
                     "}",
                     "",
@@ -2352,9 +2708,28 @@ class _CEmitter:
             elif kind == "channel":
                 key, tag, elem = payload
                 c_elem = self._field_ctype(elem)
+                fields = self._message_fields(elem)
+                buffered = bool(fields)
+                arena_param = ", LFArena *arena" if buffered else ""
+                arena_arg = ", arena" if buffered else ""
+                payload_field = " LFArenaBlock *payload;" if buffered else ""
+                snapshot = []
+                if elem == TEXT:
+                    snapshot = [
+                        "    slot->payload = v ? lf_message_copy(v, strlen(v) + 1u) : NULL;",
+                        "    if (slot->payload) v = (const char *)slot->payload->data;",
+                    ]
+                elif elem == BYTES:
+                    snapshot = [
+                        "    slot->payload = v.len > LF_BYTES_INLINE ? lf_message_copy(v.storage.ptr, (size_t)v.len) : NULL;",
+                        "    if (slot->payload) v.storage.ptr = slot->payload->data;",
+                    ]
+                elif fields:
+                    snapshot = self._snapshot_fields(fields)
                 lines.extend([
-                    f"typedef struct LFChanSlot_{tag} {{ _Alignas(64) atomic_size_t seq; {c_elem} val; }} LFChanSlot_{tag};",
+                    f"typedef struct LFChanSlot_{tag} {{ _Alignas(64) atomic_size_t seq; {c_elem} val;{payload_field} }} LFChanSlot_{tag};",
                     f"typedef struct LFChanImpl_{tag} {{",
+                    "    LFResource resource;",
                     f"    LFChanSlot_{tag} *slots;",
                     "    size_t ring_cap;",
                     "    size_t ring_mask;",
@@ -2368,11 +2743,14 @@ class _CEmitter:
                     "    LFMutexBase mu;",
                     "    LFCondVar cv_recv;",
                     "    LFCondVar cv_send;",
+                    "#ifdef LF_HAS_BLOCKING_SELECT",
+                    "    LFSelectSource select_source;",
+                    "#endif",
                     "    LFCoroWaiter *coro_recv_head, *coro_recv_tail;",
                     "    LFCoroWaiter *coro_send_head, *coro_send_tail;",
                     f"}} LFChanImpl_{tag};",
                     f"typedef LFChanImpl_{tag} *{key};",
-                    f"static inline {key} lf_chan_new_{tag}(int32_t cap) {{",
+                    f"static inline {key} lf_chan_scoped_{tag}(int32_t cap) {{",
                     "    if (cap <= 0) { fprintf(stderr, \"channel capacity must be positive\\n\"); exit(1); }",
                     "    size_t req = (size_t)cap;",
                     "    size_t rcap = 2u;",
@@ -2389,6 +2767,9 @@ class _CEmitter:
                     "    atomic_init(&ch->wait_send, 0);",
                     "    atomic_init(&ch->wait_recv, 0);",
                     "    atomic_init(&ch->closed, 0);",
+                    "#ifdef LF_HAS_BLOCKING_SELECT",
+                    "    atomic_init(&ch->select_source.count, 0);",
+                    "#endif",
                     "    lf_mutex_base_init(&ch->mu);",
                     "    lf_cond_init(&ch->cv_recv);",
                     "    lf_cond_init(&ch->cv_send);",
@@ -2415,12 +2796,17 @@ class _CEmitter:
                     "            pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);",
                     "        }",
                     "    }",
+                    *snapshot,
                     "    slot->val = v;",
+                    "    LF_CHANNEL_TRACE(send);",
                     "    atomic_store_explicit(&slot->seq, pos + 1u, memory_order_release);",
                     "    atomic_thread_fence(memory_order_seq_cst);",
+                    "#ifdef LF_HAS_BLOCKING_SELECT",
+                    "    lf_select_notify(&ch->select_source);",
+                    "#endif",
                     "    return 1;",
                     "}",
-                    f"static inline int _lf_chan_pop_raw_{tag}({key} ch, {c_elem} *out) {{",
+                    f"static inline int _lf_chan_pop_raw_{tag}({key} ch, {c_elem} *out{arena_param}) {{",
                     f"    LFChanSlot_{tag} *slot;",
                     "    size_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);",
                     "    for (;;) {",
@@ -2436,6 +2822,8 @@ class _CEmitter:
                     "        }",
                     "    }",
                     "    *out = slot->val;",
+                    "    LF_CHANNEL_TRACE(recv);",
+                    *(["    lf_message_take(arena, slot->payload); slot->payload = NULL;"] if buffered else []),
                     "    atomic_store_explicit(&slot->seq, pos + ch->ring_mask + 1u, memory_order_release);",
                     "    atomic_thread_fence(memory_order_seq_cst);",
                     "    return 1;",
@@ -2475,7 +2863,75 @@ class _CEmitter:
                     "    if (closed) { fprintf(stderr, \"send on closed channel\\n\"); exit(1); }",
                     "    return 0;",
                     "}",
-                    f"static inline int lf_chan_park_send_{tag}({key} ch, LFCoroWaiter *w, LFCoroPollFn poll, void *frame, {c_elem} v) {{",
+                    *([
+                        "#if !defined(LF_DISABLE_STAGE_BATCH)",
+                        f"static inline int lf_chan_try_recv_batch_{tag}({key} ch, int32_t *values, size_t count) {{",
+                        "    if (count > ch->max_cap) return 0;",
+                        "    size_t pos = atomic_load_explicit(&ch->deq_pos, memory_order_relaxed);",
+                        "    for (size_t i = 0; i < count; ++i) {",
+                        f"        LFChanSlot_{tag} *slot = &ch->slots[(pos + i) & ch->ring_mask];",
+                        "        if (atomic_load_explicit(&slot->seq, memory_order_acquire) != pos + i + 1u) return 0;",
+                        "    }",
+                        "    if (!atomic_compare_exchange_strong_explicit(&ch->deq_pos, &pos, pos + count,",
+                        "                                                  memory_order_relaxed, memory_order_relaxed)) return 0;",
+                        "    for (size_t i = 0; i < count; ++i) {",
+                        f"        LFChanSlot_{tag} *slot = &ch->slots[(pos + i) & ch->ring_mask];",
+                        "        values[i] = slot->val;",
+                        "        LF_CHANNEL_TRACE(recv);",
+                        "        atomic_store_explicit(&slot->seq, pos + i + ch->ring_mask + 1u, memory_order_release);",
+                        "    }",
+                        "    atomic_thread_fence(memory_order_seq_cst);",
+                        "    if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst)) {",
+                        "        lf_mutex_base_lock(&ch->mu);",
+                        "        for (size_t i = 0; i < count; ++i) {",
+                        f"            _lf_chan_wake_send_locked_{tag}(ch);",
+                        "            if (!ch->coro_send_head) break;",
+                        "        }",
+                        "        lf_mutex_base_unlock(&ch->mu);",
+                        "    }",
+                        "    return 1;",
+                        "}",
+                        f"static inline int lf_chan_try_send_batch_{tag}({key} ch, const {c_elem} *values, size_t count) {{",
+                        "    size_t pos = atomic_load_explicit(&ch->enq_pos, memory_order_relaxed);",
+                        "    if (atomic_load_explicit(&ch->closed, memory_order_acquire)) return 0;",
+                        "    if (count > ch->ring_mask + 1u) return 0;",
+                        "    if (ch->strict_cap) {",
+                        "        size_t read = atomic_load_explicit(&ch->deq_pos, memory_order_acquire);",
+                        "        if (count > ch->max_cap || pos - read > ch->max_cap - count) return 0;",
+                        "    }",
+                        "    for (size_t i = 0; i < count; ++i) {",
+                        f"        LFChanSlot_{tag} *slot = &ch->slots[(pos + i) & ch->ring_mask];",
+                        "        if (atomic_load_explicit(&slot->seq, memory_order_acquire) != pos + i) return 0;",
+                        "    }",
+                        "    if (!atomic_compare_exchange_strong_explicit(&ch->enq_pos, &pos, pos + count,",
+                        "                                                  memory_order_relaxed, memory_order_relaxed)) return 0;",
+                        "    for (size_t i = 0; i < count; ++i) {",
+                        f"        LFChanSlot_{tag} *slot = &ch->slots[(pos + i) & ch->ring_mask];",
+                        "        slot->val = values[i];",
+                        "        LF_CHANNEL_TRACE(send);",
+                        "        atomic_store_explicit(&slot->seq, pos + i + 1u, memory_order_release);",
+                        "    }",
+                        "    atomic_thread_fence(memory_order_seq_cst);",
+                        "#ifdef LF_HAS_BLOCKING_SELECT",
+                        "    lf_select_notify(&ch->select_source);",
+                        "#endif",
+                        "    if (atomic_load_explicit(&ch->wait_recv, memory_order_seq_cst)) {",
+                        "        lf_mutex_base_lock(&ch->mu);",
+                        "        for (size_t i = 0; i < count; ++i) {",
+                        f"            _lf_chan_wake_recv_locked_{tag}(ch);",
+                        "            if (!ch->coro_recv_head) break;",
+                        "        }",
+                        "        lf_mutex_base_unlock(&ch->mu);",
+                        "    }",
+                        "    return 1;",
+                        "}",
+                        "#endif",
+                    ] if elem == INT else []),
+                    f"static inline int lf_chan_park_send_{tag}({key} ch, LFCoroWaiter *w, LFCoroPollFn poll, void *frame, {c_elem} v, int retries) {{",
+                    "    for (int i = 0; i < retries; ++i) {",
+                    "        lf_stage_pause();",
+                    f"        if (lf_chan_try_send_{tag}(ch, v)) return 0;",
+                    "    }",
                     "    int closed = 0;",
                     "    lf_mutex_base_lock(&ch->mu);",
                     "    atomic_fetch_add_explicit(&ch->wait_send, 1u, memory_order_seq_cst);",
@@ -2494,6 +2950,7 @@ class _CEmitter:
                     "    if (ch->coro_send_tail) ch->coro_send_tail->next = w;",
                     "    else ch->coro_send_head = w;",
                     "    ch->coro_send_tail = w;",
+                    "    LF_CHANNEL_TRACE(park_send);",
                     "    lf_mutex_base_unlock(&ch->mu);",
                     "    return 1;",
                     "}",
@@ -2527,8 +2984,8 @@ class _CEmitter:
                     "    atomic_fetch_sub_explicit(&ch->wait_send, 1u, memory_order_seq_cst);",
                     "    lf_mutex_base_unlock(&ch->mu);",
                     "}",
-                    f"static inline int lf_chan_try_recv_{tag}({key} ch, {c_elem} *out) {{",
-                    f"    if (_lf_chan_pop_raw_{tag}(ch, out)) {{",
+                    f"static inline int lf_chan_try_recv_{tag}({key} ch, {c_elem} *out{arena_param}) {{",
+                    f"    if (_lf_chan_pop_raw_{tag}(ch, out{arena_arg})) {{",
                     "        if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) {",
                     "            lf_mutex_base_lock(&ch->mu);",
                     f"            _lf_chan_wake_send_locked_{tag}(ch);",
@@ -2538,17 +2995,25 @@ class _CEmitter:
                     "    }",
                     "    return 0;",
                     "}",
-                    f"static inline int lf_chan_park_recv_{tag}({key} ch, LFCoroWaiter *w, LFCoroPollFn poll, void *frame, {c_elem} *out, int *got_ptr) {{",
+                    f"static inline int lf_chan_park_recv_{tag}({key} ch, LFCoroWaiter *w, LFCoroPollFn poll, void *frame, {c_elem} *out, int *got_ptr, int retries{arena_param}) {{",
+                    "    for (int i = 0; i < retries; ++i) {",
+                    "        lf_stage_pause();",
+                    f"        if (lf_chan_try_recv_{tag}(ch, out{arena_arg})) {{",
+                    "            *got_ptr = 1;",
+                    "            return 0;",
+                    "        }",
+                    "        if (atomic_load_explicit(&ch->closed, memory_order_acquire)) break;",
+                    "    }",
                     "    lf_mutex_base_lock(&ch->mu);",
                     "    atomic_fetch_add_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
-                    f"    if (_lf_chan_pop_raw_{tag}(ch, out)) {{",
+                    f"    if (_lf_chan_pop_raw_{tag}(ch, out{arena_arg})) {{",
                     f"        if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                     "        atomic_fetch_sub_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
                     "        lf_mutex_base_unlock(&ch->mu);",
                     "        *got_ptr = 1; return 0;",
                     "    }",
                     "    if (atomic_load_explicit(&ch->closed, memory_order_acquire)) {",
-                    f"        if (_lf_chan_pop_raw_{tag}(ch, out)) {{",
+                    f"        if (_lf_chan_pop_raw_{tag}(ch, out{arena_arg})) {{",
                     f"            if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                     "        } else {",
                     f"            *out = ({c_elem}){{0}};",
@@ -2561,21 +3026,22 @@ class _CEmitter:
                     "    if (ch->coro_recv_tail) ch->coro_recv_tail->next = w;",
                     "    else ch->coro_recv_head = w;",
                     "    ch->coro_recv_tail = w;",
+                    "    LF_CHANNEL_TRACE(park_recv);",
                     "    lf_mutex_base_unlock(&ch->mu);",
                     "    *got_ptr = 0; return 1;",
                     "}",
-                    f"static inline {c_elem} lf_chan_recv_{tag}({key} ch) {{",
+                    f"static inline {c_elem} lf_chan_recv_{tag}({key} ch{arena_param}) {{",
                     f"    {c_elem} out = {{0}};",
-                    f"    if (lf_chan_try_recv_{tag}(ch, &out)) return out;",
+                    f"    if (lf_chan_try_recv_{tag}(ch, &out{arena_arg})) return out;",
                     "    lf_mutex_base_lock(&ch->mu);",
                     "    atomic_fetch_add_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
                     "    for (;;) {",
-                    f"        if (_lf_chan_pop_raw_{tag}(ch, &out)) {{",
+                    f"        if (_lf_chan_pop_raw_{tag}(ch, &out{arena_arg})) {{",
                     f"            if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                     "            break;",
                     "        }",
                     "        if (atomic_load_explicit(&ch->closed, memory_order_acquire)) {",
-                    f"            if (_lf_chan_pop_raw_{tag}(ch, &out)) {{",
+                    f"            if (_lf_chan_pop_raw_{tag}(ch, &out{arena_arg})) {{",
                     f"                if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                     "                break;",
                     "            }",
@@ -2618,8 +3084,15 @@ class _CEmitter:
                     "    pthread_cond_destroy(&ch->cv_recv);",
                     "    pthread_cond_destroy(&ch->cv_send);",
                     "#endif",
+                    *(["    for (size_t i = 0; i < ch->ring_cap; i++) free(ch->slots[i].payload);"] if buffered else []),
                     "    free(ch->slots);",
                     "    free(ch);",
+                    "}",
+                    f"static void lf_chan_drop_{tag}(void *p) {{ lf_chan_destroy_{tag}(({key})p); }}",
+                    f"static inline {key} lf_chan_new_{tag}(int32_t cap) {{",
+                    f"    {key} ch = lf_chan_scoped_{tag}(cap);",
+                    f"    lf_register_resource(&ch->resource, lf_chan_drop_{tag}, ch);",
+                    "    return ch;",
                     "}",
                     "",
                 ])
@@ -2693,22 +3166,81 @@ class _CEmitter:
                 ])
         for tag, elem in self.channels.items():
             opt_t = f"LFOption_{tag}"
+            arena_param = ", LFArena *arena" if self._message_fields(elem) else ""
+            arena_arg = ", arena" if self._message_fields(elem) else ""
             c_elem = self._field_ctype(elem)
             lines.extend([
-                f"static inline {opt_t} lf_chan_select_one_{tag}(LFChannel_{tag} ch) {{",
+                f"static inline {opt_t} lf_chan_select_one_{tag}(LFChannel_{tag} ch{arena_param}) {{",
                 f"    {c_elem} v = {{0}};",
-                f"    if (lf_chan_try_recv_{tag}(ch, &v)) return lf_some_{tag}(v);",
+                f"    if (lf_chan_try_recv_{tag}(ch, &v{arena_arg})) return lf_some_{tag}(v);",
                 f"    return lf_none_{tag}();",
                 "}",
-                f"static inline {opt_t} lf_chan_recv_cancel_{tag}(LFChannel_{tag} ch, LFCancelToken tok) {{",
+                f"static inline void lf_chan_cancel_coro_{tag}(LFCancelCoroWaiter *w) {{",
+                f"    LFChannel_{tag} ch = (LFChannel_{tag})w->channel;",
+                "    lf_mutex_base_lock(&ch->mu);",
+                "    LFCoroWaiter *previous = NULL;",
+                "    LFCoroWaiter *entry = ch->coro_recv_head;",
+                "    while (entry && entry != &w->recv_waiter) {",
+                "        previous = entry;",
+                "        entry = entry->next;",
+                "    }",
+                "    if (entry) {",
+                "        if (previous) previous->next = entry->next;",
+                "        else ch->coro_recv_head = entry->next;",
+                "        if (entry == ch->coro_recv_tail) ch->coro_recv_tail = previous;",
+                "        entry->next = NULL;",
+                "        atomic_fetch_sub_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
+                "        _lf_rt_requeue_coro(entry->poll, entry->frame);",
+                "    }",
+                "    lf_mutex_base_unlock(&ch->mu);",
+                "}",
+                f"static inline int lf_chan_park_recv_cancel_{tag}(LFChannel_{tag} ch, LFCancelToken tok, LFCancelCoroWaiter *w, LFCoroPollFn poll, void *frame, {opt_t} *result{arena_param}) {{",
+                "    lf_cancel_coro_unregister(w);",
                 f"    {c_elem} out = {{0}};",
-                f"    if (lf_chan_try_recv_{tag}(ch, &out)) return lf_some_{tag}(out);",
+                f"    if (lf_chan_try_recv_{tag}(ch, &out{arena_arg})) {{",
+                f"        *result = lf_some_{tag}(out);",
+                "        return 0;",
+                "    }",
+                "    /* Register under token then channel lock. Channel wake only takes the channel lock. */",
+                "    lf_mutex_base_lock(&tok->mu);",
+                "    lf_mutex_base_lock(&ch->mu);",
+                "    atomic_fetch_add_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
+                "    int cancelled = lf_is_cancelled(tok);",
+                "    int closed = atomic_load_explicit(&ch->closed, memory_order_acquire);",
+                f"    int got = _lf_chan_pop_raw_{tag}(ch, &out{arena_arg});",
+                "    if (got || cancelled || closed) {",
+                f"        if (got && atomic_load_explicit(&ch->wait_send, memory_order_seq_cst)) _lf_chan_wake_send_locked_{tag}(ch);",
+                "        atomic_fetch_sub_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
+                "        lf_mutex_base_unlock(&ch->mu);",
+                "        lf_mutex_base_unlock(&tok->mu);",
+                f"        *result = got ? lf_some_{tag}(out) : lf_none_{tag}();",
+                "        return 0;",
+                "    }",
+                "    w->recv_waiter = (LFCoroWaiter){poll, frame, NULL};",
+                f"    w->wake = lf_chan_cancel_coro_{tag};",
+                "    w->channel = ch;",
+                "    w->token = tok;",
+                "    w->next = tok->coro_waiters;",
+                "    w->link = &tok->coro_waiters;",
+                "    if (w->next) w->next->link = &w->next;",
+                "    tok->coro_waiters = w;",
+                "    if (ch->coro_recv_tail) ch->coro_recv_tail->next = &w->recv_waiter;",
+                "    else ch->coro_recv_head = &w->recv_waiter;",
+                "    ch->coro_recv_tail = &w->recv_waiter;",
+                "    LF_CHANNEL_TRACE(park_recv);",
+                "    lf_mutex_base_unlock(&ch->mu);",
+                "    lf_mutex_base_unlock(&tok->mu);",
+                "    return 1;",
+                "}",
+                f"static inline {opt_t} lf_chan_recv_cancel_{tag}(LFChannel_{tag} ch, LFCancelToken tok{arena_param}) {{",
+                f"    {c_elem} out = {{0}};",
+                f"    if (lf_chan_try_recv_{tag}(ch, &out{arena_arg})) return lf_some_{tag}(out);",
                 f"    if (atomic_load_explicit(&tok->cancelled, memory_order_acquire) != 0) return lf_none_{tag}();",
                 "    LFCancelWaiter w = { &ch->mu, &ch->cv_recv, NULL };",
                 "    lf_mutex_base_lock(&tok->mu);",
                 "    if (atomic_load_explicit(&tok->cancelled, memory_order_acquire) != 0) {",
                 "        lf_mutex_base_unlock(&tok->mu);",
-                f"        if (lf_chan_try_recv_{tag}(ch, &out)) return lf_some_{tag}(out);",
+                f"        if (lf_chan_try_recv_{tag}(ch, &out{arena_arg})) return lf_some_{tag}(out);",
                 f"        return lf_none_{tag}();",
                 "    }",
                 "    w.next = tok->waiters;",
@@ -2718,14 +3250,14 @@ class _CEmitter:
                 "    lf_mutex_base_lock(&ch->mu);",
                 "    atomic_fetch_add_explicit(&ch->wait_recv, 1u, memory_order_seq_cst);",
                 "    for (;;) {",
-                f"        if (_lf_chan_pop_raw_{tag}(ch, &out)) {{",
+                f"        if (_lf_chan_pop_raw_{tag}(ch, &out{arena_arg})) {{",
                 f"            if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                 "            got = 1;",
                 "            break;",
                 "        }",
                 "        if (atomic_load_explicit(&tok->cancelled, memory_order_acquire) != 0) break;",
                 "        if (atomic_load_explicit(&ch->closed, memory_order_acquire)) {",
-                f"            if (_lf_chan_pop_raw_{tag}(ch, &out)) {{",
+                f"            if (_lf_chan_pop_raw_{tag}(ch, &out{arena_arg})) {{",
                 f"                if (atomic_load_explicit(&ch->wait_send, memory_order_seq_cst) > 0u) _lf_chan_wake_send_locked_{tag}(ch);",
                 "                got = 1;",
                 "            }",
@@ -2750,7 +3282,7 @@ class _CEmitter:
             arr_key = f"LFArray_Channel_{tag}"
             if arr_key in self.arrays:
                 lines.extend([
-                    f"static inline {opt_t} lf_chan_select_arr_{tag}({arr_key} arr) {{",
+                    f"static inline {opt_t} lf_chan_select_arr_{tag}({arr_key} arr{arena_param}) {{",
                     "    static atomic_size_t cursor = 0;",
                     "    if (arr.len <= 0) { fprintf(stderr, \"select expects non-empty Array<Channel<T>>\\n\"); exit(1); }",
                     "    size_t n = (size_t)arr.len;",
@@ -2758,7 +3290,7 @@ class _CEmitter:
                     f"    {self._field_ctype(elem)} v = {{0}};",
                     "    for (size_t i = 0; i < n; i++) {",
                     "        size_t idx = (start + i) % n;",
-                    f"        if (lf_chan_try_recv_{tag}(arr.data[idx], &v)) return lf_some_{tag}(v);",
+                    f"        if (lf_chan_try_recv_{tag}(arr.data[idx], &v{arena_arg})) return lf_some_{tag}(v);",
                     "    }",
                     f"    return lf_none_{tag}();",
                     "}",
@@ -3032,6 +3564,8 @@ class _CEmitter:
             header = conc_headers + header
         header = native_headers(self.uses_net, self.uses_clock, self.uses_concurrency, "env_get" in self.native_builtins) + header
         helper_lines = self._emit_helpers(record_defs)
+        if self.uses_bytes or self.native_builtins & BYTES_BUILTINS:
+            header.extend(BYTES_RUNTIME.splitlines())
         lines = (
             header
             + enum_lines
@@ -3045,9 +3579,18 @@ class _CEmitter:
             + body_lines
             + self.task_defs
         )
-        return "\n".join(lines).rstrip() + "\n"
+        # Shared helper families intentionally include optional operations.
+        # Mark only inline helpers, leaving diagnostics on user functions intact.
+        import re
+        unit = "\n".join(lines).rstrip() + "\n"
+        if "static inline " not in unit:
+            return unit
+        prefix = ("#if defined(__clang__) || defined(__GNUC__)\n"
+                  "#define LF_INLINE static inline __attribute__((unused))\n"
+                  "#else\n#define LF_INLINE static inline\n#endif\n")
+        return prefix + re.sub(r"^static inline ", "LF_INLINE ", unit, flags=re.MULTILINE)
 
-    def _emit_pipeline_functions(self) -> list[str]:
+    def _emit_pipeline_functions(self, emit_stage=None) -> list[str]:
         out: list[str] = []
         for pipeline in self.program.pipelines:
             if pipeline.name not in self.used_pipelines:
@@ -3083,7 +3626,7 @@ class _CEmitter:
                 var = f"_lf_pipe_ch_{index}"
                 edge_vars.append(var)
                 edge_tags.append(tag)
-                fn_lines.append(f"    LFChannel_{tag} {var} = lf_chan_new_{tag}({max(1, stage.capacity)});")
+                fn_lines.append(f"    LFChannel_{tag} {var} = lf_chan_scoped_{tag}({max(1, stage.capacity)});")
             ext_index = 0
             for stage_name in order:
                 stage = self.stages[stage_name]
@@ -3096,6 +3639,9 @@ class _CEmitter:
                 count = len(stage.params) - len(bound)
                 call_args.extend(f"_lf_ext_{i}" for i in range(ext_index, ext_index + count))
                 ext_index += count
+                if emit_stage is not None:
+                    fn_lines.extend(emit_stage(pipeline.name, stage_name, call_args))
+                    continue
                 task = self._next_tmp("_lf_pipeline_stage_")
                 struct = task + "_args"
                 fields = [f"    {self._param_ctype(p.type_name)} {p.name};" for p in stage.params]
@@ -3111,7 +3657,7 @@ class _CEmitter:
                 stage_can_arena = (
                     (not self._node_escapes_concurrency(stage.body))
                     and all(self._is_arena_safe_param_type(p.type_name) for p in stage.params)
-                    and _node_matches(stage.body, _is_arena_alloc_node)
+                    and _node_matches(stage.body, self._may_allocate)
                 )
                 self.current_return = UNIT; self.use_local_arena = stage_can_arena; self.arena_needed = False; self.in_main = False
                 self.stmt_py_tmps = []; self.block_py_locals_stack = []; self.loop_cleanup_stack = []; self.heap_var_names = set()
@@ -3222,6 +3768,7 @@ class _CEmitter:
 
 
 def emit_c11(program: Program, *, debug_info: bool = False, source_name: str | None = None) -> str:
-    monomorphized = monomorphize_program(program)
+    from .native_try import lower_native_try
+    monomorphized = lower_native_try(monomorphize_program(program))
     return _CEmitter(monomorphized, debug_info=debug_info, source_name=source_name).emit()
 

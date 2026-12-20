@@ -1,6 +1,6 @@
-// A self-hosted, streaming LanFlow lexer and structural recursive-descent parser.
+// Streaming lexer and recursive-descent parser. Each rule returns its next token and tree.
 record Tok { kind: Int32, text: Text, next: Int32, line: Int32, next_line: Int32 }
-record State { source: Text, pos: Int32, line: Int32, kind: Int32, word: Text, at: Int32, count: Int32, bad: Int32, fns: Int32, records: Int32, enums: Int32, pipelines: Int32 }
+record State { source: Text, pos: Int32, line: Int32, kind: Int32, word: Text, at: Int32, count: Int32, bad: Int32, fns: Int32, records: Int32, enums: Int32, pipelines: Int32, tree: Text, form: Text, aux: Text }
 
 fn letter(c: Int32) -> Bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
@@ -9,7 +9,16 @@ fn digit(c: Int32) -> Bool { return c >= 48 && c <= 57 }
 fn ident(c: Int32) -> Bool { return letter(c) || digit(c) }
 fn hex(c: Int32) -> Bool { return digit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
 fn keyword(w: Text) -> Bool {
-    return w == "fn" || w == "async" || w == "let" || w == "var" || w == "record" || w == "enum" || w == "interface" || w == "impl" || w == "stage" || w == "pipeline" || w == "if" || w == "else" || w == "for" || w == "while" || w == "match" || w == "return" || w == "spawn" || w == "await" || w == "import" || w == "py_import" || w == "extern" || w == "type" || w == "module" || w == "capacity" || w == "effects" || w == "const"
+    if w == "fn" || w == "let" || w == "const" || w == "var" || w == "mut" || w == "if" { return true }
+    if w == "elif" || w == "else" || w == "while" || w == "do" || w == "for" || w == "in" { return true }
+    if w == "return" || w == "true" || w == "false" || w == "spawn" || w == "break" || w == "continue" { return true }
+    if w == "module" || w == "import" || w == "py_import" || w == "as" || w == "record" || w == "enum" { return true }
+    if w == "interface" || w == "impl" || w == "match" || w == "defer" || w == "channel" || w == "send" { return true }
+    if w == "recv" || w == "select" || w == "case" || w == "default" || w == "try" || w == "catch" { return true }
+    if w == "unsafe" || w == "async" || w == "await" || w == "effects" || w == "stage" || w == "pipeline" { return true }
+    if w == "capacity" || w == "policy" || w == "bounded" || w == "deterministic" || w == "feedback" || w == "pub" { return true }
+    if w == "extern" || w == "type" || w == "where" || w == "trait" || w == "move" || w == "comptime" { return true }
+    return false
 }
 fn tok(kind: Int32, src: Text, start: Int32, end: Int32, line: Int32, next_line: Int32) -> Tok {
     return Tok { kind: kind, text: text_slice(src, start, end), next: end, line: line, next_line: next_line }
@@ -22,7 +31,7 @@ fn scan(src: Text, begin: Int32, begin_line: Int32) -> Tok {
         let c: Int32 = text_byte_at(src, i)
         let d: Int32 = text_byte_at(src, i + 1)
         if c == 32 || c == 9 || c == 13 { i = i + 1 }
-        else if c == 10 { line = line + 1 i = i + 1 }
+        else if c == 10 { return tok(6, src, i, i + 1, line, line + 1) }
         else if c == 47 && d == 47 {
             i = i + 2
             while i < n && text_byte_at(src, i) != 10 { i = i + 1 }
@@ -73,7 +82,9 @@ fn scan(src: Text, begin: Int32, begin_line: Int32) -> Tok {
     if c == 39 {
         i = i + 1
         if i >= n || text_byte_at(src, i) == 10 { return tok(-1, src, start, i, start_line, line) }
-        if text_byte_at(src, i) == 92 { i = i + 2 } else { i = i + 1 }
+        if text_byte_at(src, i) == 92 { i = i + 1 }
+        i = i + 1
+        while text_byte_at(src, i) >= 128 && text_byte_at(src, i) < 192 { i = i + 1 }
         if text_byte_at(src, i) != 39 { return tok(-1, src, start, i, start_line, line) }
         return tok(3, src, start, i + 1, start_line, line)
     }
@@ -81,7 +92,7 @@ fn scan(src: Text, begin: Int32, begin_line: Int32) -> Tok {
         i = i + 1
         while i < n && text_byte_at(src, i) != c {
             let b: Int32 = text_byte_at(src, i)
-            if b == 10 || b == 13 { return tok(-1, src, start, i, start_line, line) }
+            if b == 10 { return tok(-1, src, start, i, start_line, line) }
             if b == 92 {
                 i = i + 1
                 if i >= n || text_byte_at(src, i) == 10 { return tok(-1, src, start, i, start_line, line) }
@@ -101,6 +112,7 @@ fn scan(src: Text, begin: Int32, begin_line: Int32) -> Tok {
     return tok(-1, src, start, i, start_line, line)
 }
 fn advance(input: State) -> State {
+    if input.bad != 0 { return input }
     var s: State = input
     let t: Tok = scan(s.source, s.pos, s.line)
     s.pos = t.next
@@ -108,127 +120,3001 @@ fn advance(input: State) -> State {
     s.at = t.line
     s.word = t.text
     s.kind = t.kind
-    if t.kind > 0 { s.count = s.count + 1 }
+    if t.kind > 0 && t.kind != 6 { s.count = s.count + 1 }
     if t.kind < 0 { s.bad = t.line }
     return s
 }
-fn fail(input: State) -> State { var s: State = input s.bad = s.at return s }
-fn binding(input: State) -> State {
-    var s: State = advance(input)
-    if s.kind != 1 { return fail(s) }
-    s = advance(s)
-    while s.kind != 0 && s.word != "=" && s.word != "}" && s.word != ")" && s.word != "]" {
-        s = advance(s)
-    }
-    if s.word != "=" { return fail(s) }
-    s = advance(s)
-    if s.kind == 0 || s.word == "}" || s.word == ")" || s.word == "]" || s.word == ";" { return fail(s) }
+
+fn fail(input: State) -> State {
+    var s = input
+    if s.bad == 0 { s.bad = s.at }
+    s.kind = -1
+    s.word = ""
     return s
 }
-fn group(input: State, closer: Text) -> State {
-    var s: State = input
-    while s.bad == 0 && s.kind != 0 && s.word != closer {
-        let opening: Text = s.word
-        if opening == "let" || opening == "var" || opening == "const" { s = binding(s) }
-        else if opening == "{" || opening == "(" || opening == "[" {
-            let ender: Text = if opening == "{" { "}" } else { if opening == "(" { ")" } else { "]" } }
+fn need(input: State, token: Text) -> State {
+    if input.word != token { return fail(input) }
+    return advance(input)
+}
+fn nameToken(input: State) -> State {
+    if input.kind != 1 { return fail(input) }
+    return advance(input)
+}
+fn skipEnds(input: State) -> State {
+    var s = input
+    while s.kind == 6 || s.word == ";" { s = advance(s) }
+    return s
+}
+fn makeNode(input: State, label: Text, body: Text) -> State {
+    var s = input
+    s.form = label
+    s.aux = body
+    s.tree = "(" + label + " " + body + ")"
+    return s
+}
+fn listNode(input: State, body: Text) -> State {
+    var s = input
+    s.tree = "(" + body + ")"
+    return s
+}
+fn truth(flag: Bool) -> Text {
+    if flag { return "true" }
+    return "false"
+}
+fn typeNode(input: State) -> State {
+    var s = input
+    if s.word == "&" {
+        s = advance(s)
+        var refName = "Ref"
+        if s.word == "mut" { s = advance(s) refName = "MutRef" }
+        s = typeNode(s)
+        return makeNode(s, "TypeName", refName + " (" + s.tree + ")")
+    }
+    let title = s.word
+    s = nameToken(s)
+    var members = ""
+    if s.word == "<" {
+        s = advance(s)
+        while s.bad == 0 {
+            s = typeNode(s)
+            members = members + " " + s.tree
+            if s.word != "," { break }
             s = advance(s)
-            s = group(s, ender)
-        } else if opening == "}" || opening == ")" || opening == "]" { return fail(s) }
-        else { s = advance(s) }
-    }
-    if s.bad != 0 { return s }
-    if s.word != closer { return fail(s) }
-    return advance(s)
-}
-fn named_block(input: State) -> State {
-    var s: State = input
-    s = advance(s)
-    if s.kind != 1 { return fail(s) }
-    s = advance(s)
-    if s.word == "<" {
-        s = advance(s)
-        while s.kind != 0 && s.word != ">" { s = advance(s) }
-        if s.word != ">" { return fail(s) }
-        s = advance(s)
-    }
-    if s.word != "{" { return fail(s) }
-    return group(advance(s), "}")
-}
-fn function(input: State) -> State {
-    var s: State = input
-    s = advance(s)
-    if s.kind != 1 { return fail(s) }
-    s = advance(s)
-    if s.word == "<" {
-        s = advance(s)
-        while s.kind != 0 && s.word != ">" { s = advance(s) }
-        if s.word != ">" { return fail(s) }
-        s = advance(s)
-    }
-    if s.word != "(" { return fail(s) }
-    s = group(advance(s), ")")
-    if s.bad != 0 || s.word != "->" { return fail(s) }
-    s = advance(s)
-    if s.kind != 1 && s.word != "&" { return fail(s) }
-    var saw_type: Bool = false
-    while s.kind != 0 && s.bad == 0 {
-        if s.word == "{" {
-            if !saw_type { return fail(s) }
-            let body: State = group(advance(s), "}")
-            if body.bad != 0 { return body }
-            // effects {io} precedes the function body.
-            if s.word == "{" && body.word == "{" { return group(advance(body), "}") }
-            return body
         }
-        if s.word == "(" || s.word == "[" {
-            let close: Text = if s.word == "(" { ")" } else { "]" }
-            s = group(advance(s), close)
+        if s.word == ">>" { s.word = ">" }
+        else { s = need(s, ">") }
+    }
+    return makeNode(s, "TypeName", title + " (" + members + ")")
+}
+fn names(input: State, closer: Text, emptyOK: Bool) -> State {
+    var s = advance(input)
+    var body = ""
+    if !emptyOK || s.word != closer {
+        while s.bad == 0 {
+            body = body + " " + s.word
+            s = nameToken(s)
+            if s.word != "," { break }
+            s = advance(s)
+        }
+    }
+    return listNode(need(s, closer), body)
+}
+fn params(input: State, optional: Bool) -> State {
+    var s = need(input, "(")
+    var body = ""
+    if s.word != ")" {
+        while s.bad == 0 {
+            let title = s.word
+            s = nameToken(s)
+            var ty = "~"
+            if !optional || s.word == ":" {
+                s = typeNode(need(s, ":"))
+                ty = s.tree
+            }
+            body = body + " (Parameter " + title + " " + ty + ")"
+            if s.word != "," { break }
+            s = advance(s)
+        }
+    }
+    return listNode(need(s, ")"), body)
+}
+
+// Pratt binding powers. A right operand starts one level tighter.
+fn power(op: Text) -> Int32 {
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "==" || op == "!=" { return 3 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" || op == ".." { return 4 }
+    if op == "|" { return 5 }
+    if op == "^" { return 6 }
+    if op == "&" { return 7 }
+    if op == "<<" || op == ">>" { return 8 }
+    if op == "+" || op == "-" { return 9 }
+    if op == "*" || op == "/" || op == "%" { return 10 }
+    return -1
+}
+fn expr(input: State, least: Int32) -> State {
+    if input.kind <= 0 { return fail(input) }
+    var s = primary(input)
+    if s.form != "ComptimeExpr" { s = postfix(s) }
+    while s.bad == 0 && power(s.word) >= least {
+        let op = s.word
+        let lhs = s.tree
+        s = expr(advance(s), power(op) + 1)
+        if op == ".." { s = makeNode(s, "RangeExpr", lhs + " " + s.tree) }
+        else { s = makeNode(s, "BinaryExpr", lhs + " " + op + " " + s.tree) }
+    }
+    return s
+}
+fn singleExpr(input: State) -> State {
+    var s = expr(skipEnds(need(input, "{")), 0)
+    return need(skipEnds(s), "}")
+}
+fn sequence(input: State, closer: Text, tupleMode: Bool) -> State {
+    var s = advance(input)
+    var body = ""
+    if s.word != closer {
+        while s.bad == 0 {
+            s = expr(s, 0)
+            if tupleMode && body == "" && s.word == ")" { return advance(s) }
+            body = body + " " + s.tree
+            if s.word != "," { break }
+            s = advance(s)
+            if tupleMode && s.word == closer { break }
+        }
+    }
+    s = need(s, closer)
+    if tupleMode { return makeNode(s, "TupleLiteral", "(" + body + ")") }
+    return listNode(s, body)
+}
+fn primary(input: State) -> State {
+    let w = input.word
+    var s = advance(input)
+    if input.kind == 2 {
+        let second = text_byte_at(w, 1)
+        if second != 120 && second != 88 && (text_contains(w, ".") || text_contains(w, "e") || text_contains(w, "E")) {
+            return makeNode(s, "FloatLiteral", w)
+        }
+        return makeNode(s, "IntLiteral", w)
+    }
+    if input.kind == 3 {
+        if text_byte_at(w, 0) == 39 { return makeNode(s, "CharLiteral", w) }
+        return makeNode(s, "StringLiteral", w)
+    }
+    if w == "true" || w == "false" { return makeNode(s, "BoolLiteral", w) }
+    if input.kind == 1 || w == "channel" || w == "send" || w == "recv" || w == "select" {
+        return makeNode(s, "NameExpr", w)
+    }
+    if w == "(" { return sequence(input, ")", true) }
+    if w == "[" {
+        s = sequence(input, "]", false)
+        return makeNode(s, "ArrayLiteral", s.tree)
+    }
+    if w == "if" {
+        s = expr(s, 0)
+        let condition = s.tree
+        s = singleExpr(s)
+        let yes = s.tree
+        s = singleExpr(need(skipEnds(s), "else"))
+        return makeNode(s, "IfExpr", condition + " " + yes + " " + s.tree)
+    }
+    if w == "match" { return patterns(s, true) }
+    if w == "fn" {
+        s = params(s, true)
+        let arguments = s.tree
+        var result = "~"
+        if s.word == "->" { s = typeNode(advance(s)) result = s.tree }
+        s = parseBlock(s)
+        return makeNode(s, "LambdaExpr", arguments + " " + result + " " + s.tree)
+    }
+    if w == "async" { s = parseBlock(s) return makeNode(s, "AsyncExpr", s.tree) }
+    if w == "&" {
+        let writable = s.word == "mut"
+        if writable { s = advance(s) }
+        s = expr(s, 11)
+        return makeNode(s, "BorrowExpr", s.tree + " " + truth(writable))
+    }
+    if w == "*" || w == "-" || w == "!" || w == "await" || w == "comptime" {
+        s = expr(s, 11)
+        if w == "*" { return makeNode(s, "DerefExpr", s.tree) }
+        if w == "await" { return makeNode(s, "AwaitExpr", s.tree) }
+        if w == "comptime" { return makeNode(s, "ComptimeExpr", s.tree) }
+        return makeNode(s, "UnaryExpr", w + " " + s.tree)
+    }
+    return fail(input)
+}
+fn fieldsAhead(s: State) -> Bool {
+    let t = scan(s.source, s.pos, s.line)
+    if t.kind != 1 { return false }
+    let u = scan(s.source, t.next, t.next_line)
+    return u.text == ":"
+}
+fn literal(input: State) -> State {
+    let title = input.aux
+    var s = skipEnds(advance(input))
+    var body = ""
+    while s.bad == 0 && s.word != "}" {
+        var key = s.word
+        if title == "Map" { s = expr(s, 0) key = s.tree }
+        else { s = nameToken(s) }
+        s = expr(need(s, ":"), 0)
+        body = body + " (" + key + " " + s.tree + ")"
+        if s.word == "," { s = advance(s) }
+        s = skipEnds(s)
+    }
+    s = need(s, "}")
+    if title == "Map" { return makeNode(s, "MapLiteral", "(" + body + ")") }
+    return makeNode(s, "RecordLiteral", title + " (" + body + ")")
+}
+fn postfix(input: State) -> State {
+    var s = input
+    while s.bad == 0 {
+        let base = s.tree
+        if s.word == "(" {
+            s = sequence(s, ")", false)
+            s = makeNode(s, "CallExpr", base + " " + s.tree)
+        } else if s.word == "[" {
+            s = expr(advance(s), 0)
+            s = makeNode(need(s, "]"), "IndexExpr", base + " " + s.tree)
+        } else if s.word == "." {
+            s = advance(s)
+            let field = s.word
+            s = makeNode(nameToken(s), "FieldExpr", base + " " + field)
+        } else if s.word == "{" && s.form == "NameExpr" && (s.aux == "Map" || fieldsAhead(s)) {
+            s = literal(s)
+        } else if s.word == "as" {
+            s = typeNode(advance(s))
+            s = makeNode(s, "CastExpr", base + " " + s.tree)
+        } else if s.word == "?" { s = makeNode(advance(s), "TryExpr", base) }
+        else { break }
+    }
+    return s
+}
+
+fn patterns(input: State, isExpr: Bool) -> State {
+    var s = expr(input, 0)
+    let subject = s.tree
+    s = skipEnds(need(s, "{"))
+    var arms = ""
+    var bindings = ""
+    while s.bad == 0 && s.word != "}" {
+        let owner = s.word
+        s = nameToken(s)
+        var variant = "_"
+        if owner != "_" {
+            s = need(s, ".")
+            variant = s.word
+            s = nameToken(s)
+        }
+        var captures = "()"
+        if s.word == "(" { s = names(s, ")", true) captures = s.tree }
+        bindings = bindings + " " + captures
+        s = need(s, "=>")
+        if isExpr { s = expr(s, 0) }
+        else { s = parseBlock(s) }
+        arms = arms + " (" + owner + " " + variant + " " + s.tree + ")"
+        s = skipEnds(s)
+    }
+    var label = "MatchStmt"
+    if isExpr { label = "MatchExpr" }
+    return makeNode(need(s, "}"), label, subject + " (" + arms + ") (" + bindings + ")")
+}
+fn parseSelect(input: State) -> State {
+    var s = skipEnds(need(input, "{"))
+    var cases = ""
+    var fallback = "~"
+    while s.bad == 0 && s.word != "}" {
+        if s.word == "case" {
+            s = advance(s)
+            var binding = "~"
+            let peek = scan(s.source, s.pos, s.line)
+            if s.kind == 1 && peek.text == "=" {
+                binding = s.word
+                s = advance(advance(s))
+            }
+            s = expr(s, 0)
+            let operation = s.tree
+            s = parseBlock(need(s, "=>"))
+            cases = cases + " (SelectCase " + binding + " " + operation + " " + s.tree + ")"
+        } else if s.word == "default" && fallback == "~" {
+            s = parseBlock(need(advance(s), "=>"))
+            fallback = s.tree
+        } else { return fail(s) }
+        s = skipEnds(s)
+    }
+    if cases == "" && fallback == "~" { return fail(s) }
+    return makeNode(need(s, "}"), "SelectStmt", "(" + cases + ") " + fallback)
+}
+fn parseIf(input: State, chain: Bool) -> State {
+    var s = expr(input, 0)
+    let condition = s.tree
+    s = skipEnds(parseBlock(s))
+    let yes = s.tree
+    var no = "~"
+    if s.word == "elif" {
+        s = parseIf(advance(s), true)
+        no = "(Block (" + s.tree + "))"
+    } else if s.word == "else" {
+        s = advance(s)
+        if !chain && s.word == "if" {
+            s = parseIf(advance(s), false)
+            no = "(Block (" + s.tree + "))"
+        } else { s = parseBlock(s) no = s.tree }
+    }
+    return makeNode(s, "IfStmt", condition + " " + yes + " " + no)
+}
+fn assignment(input: State) -> State {
+    if input.kind == 1 {
+        let peek = scan(input.source, input.pos, input.line)
+        let op = peek.text
+        if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" {
+            let rhs = expr(advance(advance(input)), 0)
+            var value = rhs.tree
+            if op != "=" {
+                value = "(BinaryExpr (NameExpr " + input.word + ") " + text_slice(op, 0, 1) + " " + value + ")"
+            }
+            return makeNode(rhs, "AssignStmt", input.word + " " + value)
+        }
+    }
+    var s = expr(input, 0)
+    if s.word != "=" { return makeNode(s, "ExprStmt", s.tree) }
+    let label = s.form
+    var lhs = s.tree
+    if label == "DerefExpr" { lhs = s.aux }
+    else if label != "FieldExpr" && label != "IndexExpr" { return fail(s) }
+    s = expr(advance(s), 0)
+    let body = lhs + " " + s.tree
+    if label == "DerefExpr" { return makeNode(s, "DerefAssignStmt", body) }
+    if label == "IndexExpr" { return makeNode(s, "IndexAssignStmt", body) }
+    return makeNode(s, "FieldAssignStmt", body)
+}
+fn statement(input: State) -> State {
+    let w = input.word
+    var s = advance(input)
+    if w == "let" || w == "const" || w == "var" {
+        let title = s.word
+        s = nameToken(s)
+        var ty = "~"
+        if s.word == ":" { s = typeNode(advance(s)) ty = s.tree }
+        s = expr(need(s, "="), 0)
+        return makeNode(s, "LetStmt", title + " " + ty + " " + s.tree + " " + truth(w == "var"))
+    }
+    if w == "return" {
+        if s.kind == 6 || s.word == ";" || s.word == "}" { return makeNode(s, "ReturnStmt", "~") }
+        s = expr(s, 0)
+        return makeNode(s, "ReturnStmt", s.tree)
+    }
+    if w == "parallel" {
+        var workers = "~"
+        var start = s
+        if s.word == "(" {
+            let count = advance(s)
+            if count.kind == 2 {
+                let closeToken = advance(count)
+                if closeToken.word == ")" {
+                    workers = count.word
+                    start = advance(closeToken)
+                }
+            }
+        }
+        if start.word == "for" {
+            s = statement(start)
+            return makeNode(s, "ParallelForStmt", workers + " " + s.tree)
+        }
+    }
+    if w == "if" { return parseIf(s, false) }
+    if w == "match" { return patterns(s, false) }
+    if w == "select" { return parseSelect(s) }
+    if w == "break" { return makeNode(s, "BreakStmt", "") }
+    if w == "continue" { return makeNode(s, "ContinueStmt", "") }
+    if w == "defer" || w == "spawn" {
+        s = parseBlock(s)
+        if w == "defer" { return makeNode(s, "DeferStmt", s.tree) }
+        return makeNode(s, "SpawnStmt", s.tree)
+    }
+    if w == "try" {
+        s = need(skipEnds(parseBlock(s)), "catch")
+        let body = s.tree
+        let errorName = s.word
+        s = parseBlock(nameToken(s))
+        return makeNode(s, "TryCatchStmt", body + " " + errorName + " " + s.tree)
+    }
+    if w == "do" {
+        s = skipEnds(parseBlock(s))
+        let body = s.tree
+        s = expr(need(s, "while"), 0)
+        return makeNode(s, "DoWhileStmt", body + " " + s.tree)
+    }
+    if w == "for" || w == "while" {
+        let title = s.word
+        if w == "for" { s = need(nameToken(s), "in") }
+        s = expr(s, 0)
+        let condition = s.tree
+        s = parseBlock(s)
+        if w == "for" { return makeNode(s, "ForStmt", title + " " + condition + " " + s.tree) }
+        return makeNode(s, "WhileStmt", condition + " " + s.tree)
+    }
+    return assignment(input)
+}
+fn parseBlock(input: State) -> State {
+    var s = skipEnds(need(input, "{"))
+    var body = ""
+    while s.kind > 0 && s.bad == 0 && s.word != "}" {
+        s = skipEnds(statement(s))
+        body = body + " " + s.tree
+    }
+    return makeNode(need(s, "}"), "Block", "(" + body + ")")
+}
+
+fn declarationType(input: State, isRecord: Bool) -> State {
+    let title = input.word
+    var s = nameToken(input)
+    var generics = "()"
+    if s.word == "<" { s = names(s, ">", false) generics = s.tree }
+    s = skipEnds(need(s, "{"))
+    var body = ""
+    while s.bad == 0 && s.word != "}" {
+        let member = s.word
+        s = nameToken(s)
+        if isRecord {
+            s = typeNode(need(s, ":"))
+            body = body + " (RecordField " + member + " " + s.tree + ")"
         } else {
-            if s.kind == 1 { saw_type = true }
+            var values = ""
+            if s.word == "(" {
+                s = advance(s)
+                if s.word != ")" {
+                    while s.bad == 0 {
+                        s = typeNode(s)
+                        values = values + " " + s.tree
+                        if s.word != "," { break }
+                        s = advance(s)
+                    }
+                }
+                s = need(s, ")")
+            }
+            body = body + " (EnumVariant " + member + " (" + values + "))"
+        }
+        if s.word == "," { s = advance(s) }
+        s = skipEnds(s)
+    }
+    if body == "" { return fail(s) }
+    let fields = title + " (" + body + ") " + generics
+    s = need(s, "}")
+    if isRecord { return makeNode(s, "RecordDecl", fields) }
+    return makeNode(s, "EnumDecl", fields)
+}
+fn parseFn(input: State, mode: Text) -> State {
+    var s = input
+    let asynchronous = s.word == "async"
+    if mode == "FunctionDecl" && asynchronous { s = advance(s) }
+    if mode == "ExternDecl" {
+        if s.word != "\"C\"" { return fail(s) }
+        s = advance(s)
+    }
+    if mode != "StageDecl" { s = need(s, "fn") }
+    let title = s.word
+    s = nameToken(s)
+    var generics = "()"
+    if mode == "FunctionDecl" && s.word == "<" { s = names(s, ">", false) generics = s.tree }
+    s = params(s, false)
+    let head = title + " " + s.tree + " "
+    var result = s.word
+    if mode == "StageDecl" {
+        s = need(s, "capacity")
+        if s.kind != 2 || text_contains(s.word, ".") || text_contains(s.word, "e") || text_contains(s.word, "E") { return fail(s) }
+        result = s.word
+        s = advance(s)
+    } else {
+        s = typeNode(need(s, "->"))
+        result = s.tree
+    }
+    if mode == "InterfaceMethod" { return makeNode(s, mode, head + result) }
+    if mode == "ExternDecl" { return makeNode(s, mode, head + result + " C (ffi) () ()") }
+    var fx = "()"
+    let effectsDeclared = s.word == "effects"
+    if effectsDeclared {
+        s = advance(s)
+        if s.word != "{" { return fail(s) }
+        s = names(s, "}", true)
+        fx = s.tree
+    }
+    if mode == "StageDecl" {
+        s = parseBlock(s)
+        return makeNode(s, mode, head + result + " " + fx + " " + s.tree + " " + truth(effectsDeclared))
+    }
+    var constraints = ""
+    if s.word == "where" {
+        s = advance(s)
+        while s.bad == 0 {
+            let param = s.word
+            s = need(nameToken(s), ":")
+            while s.bad == 0 {
+                constraints = constraints + " (" + param + " " + s.word + ")"
+                s = nameToken(s)
+                if s.word != "+" { break }
+                s = advance(s)
+            }
+            if s.word != "," { break }
             s = advance(s)
         }
     }
-    return fail(s)
+    s = parseBlock(s)
+    return makeNode(s, mode, head + result + " " + s.tree + " " + generics + " " + fx + " (" + constraints + ") " + truth(asynchronous) + " " + truth(effectsDeclared))
+}
+fn parseMethods(input: State, prototype: Bool) -> State {
+    var s = nameToken(input)
+    var head = input.word
+    var mode = "InterfaceMethod"
+    var label = "InterfaceDecl"
+    if !prototype {
+        label = "ImplDecl"
+        mode = "FunctionDecl"
+        if s.word == "for" {
+            s = typeNode(advance(s))
+            head = head + " " + s.tree
+        } else { head = "~ (TypeName " + head + " ())" }
+    }
+    s = skipEnds(need(s, "{"))
+    var members = ""
+    while s.bad == 0 && s.word != "}" {
+        s = skipEnds(parseFn(s, mode))
+        members = members + " " + s.tree
+    }
+    return makeNode(need(s, "}"), label, head + " (" + members + ")")
+}
+fn parseGraph(input: State) -> State {
+    let title = input.word
+    var s = skipEnds(need(nameToken(input), "{"))
+    var edges = ""
+    while s.bad == 0 && s.word != "}" {
+        let cycle = s.word == "feedback"
+        if cycle { s = advance(s) }
+        let src = s.word
+        s = need(nameToken(s), "->")
+        edges = edges + " (" + src + " " + s.word + " " + truth(cycle) + ")"
+        s = skipEnds(nameToken(s))
+    }
+    return makeNode(need(s, "}"), "PipelineDecl", title + " (" + edges + ")")
+}
+fn parsePath(input: State, mode: Text) -> State {
+    var s = input
+    var path = s.word
+    var last = s.word
+    if mode == "py_import" && s.kind == 3 && text_byte_at(s.word, 0) == 34 {
+        last = text_slice(s.word, 1, text_len(s.word) - 1)
+        var j = 0
+        while j < text_len(last) {
+            if text_byte_at(last, j) == 46 {
+                last = text_slice(last, j + 1, text_len(last))
+                j = 0
+            } else { j = j + 1 }
+        }
+        s = advance(s)
+    } else {
+        s = nameToken(s)
+        while s.word == "." && s.bad == 0 {
+            s = advance(s)
+            path = path + "." + s.word
+            last = s.word
+            s = nameToken(s)
+        }
+    }
+    if mode == "module" { s.tree = path return s }
+    var alias = "~"
+    if mode == "py_import" { alias = last }
+    if s.word == "as" { s = advance(s) alias = s.word s = nameToken(s) }
+    if mode == "py_import" {
+        if !letter(text_byte_at(alias, 0)) { return fail(s) }
+        for k in 1..text_len(alias) {
+            if !ident(text_byte_at(alias, k)) { return fail(s) }
+        }
+        return makeNode(s, "PyImportDecl", path + " " + alias)
+    }
+    return makeNode(s, "ImportDecl", path + " " + alias)
 }
 fn parse(src: Text) -> State {
-    var s: State = State { source: src, pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0 }
-    s = advance(s)
-    while s.kind != 0 && s.bad == 0 {
-        if s.word == "async" { s = advance(s) }
-        if s.word == "fn" { s.fns = s.fns + 1 s = function(s) }
-        else if s.word == "record" { s.records = s.records + 1 s = named_block(s) }
-        else if s.word == "enum" { s.enums = s.enums + 1 s = named_block(s) }
-        else if s.word == "pipeline" { s.pipelines = s.pipelines + 1 s = named_block(s) }
-        else if s.word == "interface" || s.word == "impl" || s.word == "stage" {
+    var s = State { source: src, pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "" }
+    var functions = ""
+    var rows = ""
+    var variants = ""
+    var moduleName = "~"
+    var imports = ""
+    var aliases = ""
+    var interfaces = ""
+    var implementations = ""
+    var stages = ""
+    var graphs = ""
+    var foreign = ""
+    var pythonImports = ""
+    s = skipEnds(advance(s))
+    while s.kind > 0 && s.bad == 0 {
+        let w = s.word
+        if w == "fn" || w == "async" {
+            s = parseFn(s, "FunctionDecl")
+            functions = functions + " " + s.tree
+            s.fns = s.fns + 1
+        } else if w == "record" {
+            s = declarationType(advance(s), true)
+            rows = rows + " " + s.tree
+            s.records = s.records + 1
+        } else if w == "enum" {
+            s = declarationType(advance(s), false)
+            variants = variants + " " + s.tree
+            s.enums = s.enums + 1
+        } else if w == "type" {
             s = advance(s)
-            if s.kind != 1 { return fail(s) }
-            while s.kind != 0 && s.word != "{" {
-                if s.word == "(" { s = group(advance(s), ")") }
-                else { s = advance(s) }
-            }
-            if s.word != "{" { return fail(s) }
-            s = group(advance(s), "}")
-            if s.word == "{" { s = group(advance(s), "}") }
-        }
-        else if s.word == "import" || s.word == "py_import" || s.word == "module" || s.word == "type" || s.word == "extern" {
-            let declaration_line: Int32 = s.at
-            s = advance(s)
-            if s.kind == 0 { return fail(s) }
-            while s.kind != 0 && s.at == declaration_line { s = advance(s) }
-        }
-        else { return fail(s) }
+            let title = s.word
+            s = typeNode(need(nameToken(s), "="))
+            aliases = aliases + " (TypeAliasDecl " + title + " " + s.tree + ")"
+        } else if w == "module" || w == "import" || w == "py_import" {
+            s = parsePath(advance(s), w)
+            if w == "module" { moduleName = s.tree }
+            else if w == "import" { imports = imports + " " + s.tree }
+            else { pythonImports = pythonImports + " " + s.tree }
+        } else if w == "interface" {
+            s = parseMethods(advance(s), true)
+            interfaces = interfaces + " " + s.tree
+        } else if w == "impl" {
+            s = parseMethods(advance(s), false)
+            implementations = implementations + " " + s.tree
+        } else if w == "stage" {
+            s = parseFn(advance(s), "StageDecl")
+            stages = stages + " " + s.tree
+        } else if w == "pipeline" {
+            s = parseGraph(advance(s))
+            graphs = graphs + " " + s.tree
+            s.pipelines = s.pipelines + 1
+        } else if w == "extern" {
+            s = parseFn(advance(s), "ExternDecl")
+            foreign = foreign + " " + s.tree
+        } else { return fail(s) }
+        s = skipEnds(s)
     }
-    return s
+    let first = "(" + functions + ") (" + rows + ") (" + variants + ") " + moduleName + " (" + imports + ") (" + aliases + ")"
+    let rest = "(" + interfaces + ") (" + implementations + ") (" + stages + ") (" + graphs + ") (" + foreign + ") (" + pythonImports + ")"
+    return makeNode(s, "Program", first + " " + rest)
 }
+// Signatures list formal parameters followed by the result.
+fn intrinsic(w: Text) -> Text {
+    if w == "print" { return "Fn<Any, Unit>" }
+    if w == "channel" { return "Fn<Int32, Channel<Any>>" }
+    if w == "send" { return "Fn<Channel<Any>, Any, Unit>" }
+    if w == "recv" { return "Fn<Channel<Any>, Any>" }
+    if w == "recv_cancel" { return "Fn<Channel<Any>, CancelToken, Option<Any>>" }
+    if w == "select" { return "Fn<Channel<Any>, Option<Any>>" }
+    if w == "close" { return "Fn<Channel<Any>, Unit>" }
+    if w == "len" { return "Fn<Array<Any>, Int32>" }
+    if w == "some" { return "Fn<Any, Option<Any>>" }
+    if w == "none" { return "Fn<Option<Any>>" }
+    if w == "ok" { return "Fn<Any, Result<Any, Any>>" }
+    if w == "err" { return "Fn<Any, Result<Any, Any>>" }
+    if w == "is_some" { return "Fn<Option<Any>, Bool>" }
+    if w == "is_ok" { return "Fn<Result<Any, Any>, Bool>" }
+    if w == "unwrap" { return "Fn<Any, Any>" }
+    if w == "mutex" { return "Fn<Any, Mutex<Any>>" }
+    if w == "lock" { return "Fn<Mutex<Any>, Unit>" }
+    if w == "unlock" { return "Fn<Mutex<Any>, Unit>" }
+    if w == "mutex_get" { return "Fn<Mutex<Any>, Any>" }
+    if w == "mutex_set" { return "Fn<Mutex<Any>, Any, Unit>" }
+    if w == "atomic" { return "Fn<Any, Atomic<Any>>" }
+    if w == "atomic_load" { return "Fn<Atomic<Any>, Any>" }
+    if w == "atomic_store" { return "Fn<Atomic<Any>, Any, Unit>" }
+    if w == "atomic_add" { return "Fn<Atomic<Int32>, Int32, Int32>" }
+    if w == "cancel_token" { return "Fn<CancelToken>" }
+    if w == "cancel" { return "Fn<CancelToken, Unit>" }
+    if w == "is_cancelled" { return "Fn<CancelToken, Bool>" }
+    if w == "file_cap" { return "Fn<FileCap>" }
+    if w == "read_file" { return "Fn<FileCap, Text, Result<Text, Text>>" }
+    if w == "write_file" { return "Fn<FileCap, Text, Text, Result<Unit, Text>>" }
+    if w == "text_contains" { return "Fn<Text, Text, Bool>" }
+    if w == "bytes_from_text" { return "Fn<Text, Bytes>" }
+    if w == "bytes_slice" { return "Fn<Bytes, Int32, Int32, Bytes>" }
+    if w == "bytes_len" { return "Fn<Bytes, Int32>" }
+    if w == "bytes_at" { return "Fn<Bytes, Int32, Int32>" }
+    if w == "text_from_utf8" { return "Fn<Bytes, Result<Text, Text>>" }
+    if w == "text_len" { return "Fn<Text, Int32>" }
+    if w == "text_byte_at" { return "Fn<Text, Int32, Int32>" }
+    if w == "text_slice" { return "Fn<Text, Int32, Int32, Text>" }
+    if w == "text_split" { return "Fn<Text, Text, Array<Text>>" }
+    if w == "text_replace" { return "Fn<Text, Text, Text, Text>" }
+    if w == "text_join" { return "Fn<Array<Text>, Text, Text>" }
+    if w == "int_to_text" { return "Fn<Int32, Text>" }
+    if w == "program_args" { return "Fn<Array<Text>>" }
+    if w == "now_ms" { return "Fn<Int32>" }
+    if w == "sleep_ms" { return "Fn<Int32, Unit>" }
+    if w == "env_get" { return "Fn<Text, Option<Text>>" }
+    if w == "tcp_listen" { return "Fn<Text, Int32, Result<Int32, Text>>" }
+    if w == "tcp_listener_port" { return "Fn<Int32, Int32>" }
+    if w == "tcp_accept" { return "Fn<Int32, Result<Int32, Text>>" }
+    if w == "tcp_connect" { return "Fn<Text, Int32, Result<Int32, Text>>" }
+    if w == "tcp_read_bytes" { return "Fn<Int32, Int32, Result<Bytes, Text>>" }
+    if w == "tcp_write_bytes" { return "Fn<Int32, Bytes, Result<Int32, Text>>" }
+    if w == "tcp_read" { return "Fn<Int32, Int32, Result<Text, Text>>" }
+    if w == "tcp_write" { return "Fn<Int32, Text, Result<Int32, Text>>" }
+    if w == "tcp_close" { return "Fn<Int32, Unit>" }
+    if w == "map_get" { return "Fn<Map<Any, Any>, Any, Option<Any>>" }
+    if w == "map_contains" { return "Fn<Map<Any, Any>, Any, Bool>" }
+    return ""
+}
+fn effectOf(w: Text) -> Text {
+    if w == "file_cap" || w == "program_args" { return "io" }
+    if w == "mutex" { return "concurrency" }
+    if w == "now_ms" { return "io" }
+    if w == "sleep_ms" { return "concurrency" }
+    if w == "env_get" { return "io" }
+    if w == "tcp_listen" { return "io" }
+    if w == "tcp_listener_port" { return "io" }
+    if w == "tcp_accept" { return "io" }
+    if w == "tcp_connect" { return "io" }
+    if w == "tcp_read_bytes" { return "io" }
+    if w == "tcp_write_bytes" { return "io" }
+    if w == "tcp_read" { return "io" }
+    if w == "tcp_write" { return "io" }
+    if w == "tcp_close" { return "io" }
+    if w == "print" { return "io" }
+    if w == "channel" { return "concurrency" }
+    if w == "send" { return "concurrency" }
+    if w == "recv" { return "concurrency" }
+    if w == "recv_cancel" { return "concurrency" }
+    if w == "select" { return "concurrency" }
+    if w == "close" { return "concurrency" }
+    if w == "lock" { return "concurrency" }
+    if w == "unlock" { return "concurrency" }
+    if w == "mutex_get" { return "concurrency" }
+    if w == "mutex_set" { return "concurrency" }
+    if w == "atomic" { return "concurrency" }
+    if w == "atomic_load" { return "concurrency" }
+    if w == "atomic_store" { return "concurrency" }
+    if w == "atomic_add" { return "concurrency" }
+    if w == "cancel_token" { return "concurrency" }
+    if w == "cancel" { return "concurrency" }
+    if w == "is_cancelled" { return "concurrency" }
+    if w == "read_file" { return "io" }
+    if w == "write_file" { return "io" }
+    return ""
+}
+
+// A compact index over the front-end's own S-expression. Token 0 means absent.
+// Jump entries skip whole subtrees, so visitors never reparse child expressions.
+record Checker {
+    words: Map<Int32, Text>, jump: Map<Int32, Int32>,
+    ids: Map<Text, Int32>, facts: Map<Text, Text>,
+    scope: Int32, result: Text, fx: Int32, loops: Int32, task: Bool, infer: Int32
+}
+fn indexTree(tree: Text) -> Checker {
+    var words: Map<Int32, Text> = Map{0: "~"}
+    var jump: Map<Int32, Int32> = Map{0: 0}
+    var stack: Map<Int32, Int32> = Map{0: 0}
+    let data = bytes_from_text(tree)
+    let size = bytes_len(data)
+    var depth = 0
+    var id = 0
+    var i = 0
+    while i < size {
+        let b = bytes_at(data, i)
+        if b == 32 { i = i + 1 continue }
+        let start = i
+        id = id + 1
+        i = i + 1
+        if b == 40 { depth = depth + 1 stack[depth] = id }
+        else if b == 41 { jump[stack[depth]] = id + 1 depth = depth - 1 }
+        else if b == 34 || b == 39 {
+            while i < size {
+                let ch = bytes_at(data, i)
+                i = i + 1
+                if ch == b { break }
+                if ch == 92 { i = i + 1 }
+            }
+        } else {
+            while i < size {
+                let ch = bytes_at(data, i)
+                if ch == 32 || ch == 40 || ch == 41 { break }
+                i = i + 1
+            }
+        }
+        words[id] = text_slice(tree, start, i)
+        jump[id] = id + 1
+    }
+    words[id + 1] = ")"
+    return Checker { words: words, jump: jump, ids: Map{"": 0}, facts: Map{"!": ""}, scope: 0, result: "Unit", fx: 0, loops: 0, task: false, infer: 0 }
+}
+fn sibling(c: Checker, n: Int32) -> Int32 {
+    if n == 0 { return 0 }
+    let k = c.jump[n]
+    if c.words[k] == ")" { return 0 }
+    return k
+}
+fn child(c: Checker, n: Int32, index: Int32) -> Int32 {
+    if c.words[n] != "(" { return 0 }
+    var k = n + 1
+    if c.words[k] == ")" { return 0 }
+    for i in 0..index {
+        k = sibling(c, k)
+        if k == 0 { break }
+    }
+    return k
+}
+fn atom(c: Checker, n: Int32, index: Int32) -> Text { return c.words[child(c, n, index)] }
+fn tag(c: Checker, n: Int32) -> Text { return atom(c, n, 0) }
+fn arity(c: Checker, n: Int32) -> Int32 {
+    var k = child(c, n, 0)
+    var count = 0
+    while k != 0 { count = count + 1 k = sibling(c, k) }
+    return count
+}
+fn position(c: Checker, n: Int32, w: Text) -> Int32 {
+    var k = child(c, n, 0)
+    var i = 0
+    while k != 0 {
+        if c.words[k] == w { return i }
+        i = i + 1
+        k = sibling(c, k)
+    }
+    return -1
+}
+fn findItem(c: Checker, n: Int32, w: Text) -> Int32 {
+    var k = child(c, n, 0)
+    while k != 0 {
+        if atom(c, k, 1) == w { return k }
+        k = sibling(c, k)
+    }
+    return 0
+}
+fn fact(c: Checker, key: Text) -> Text {
+    if map_contains(c.facts, key) { return c.facts[key] }
+    return ""
+}
+fn save(c: Checker, key: Text, value: Text) -> Unit {
+    var table = c.facts
+    table[key] = value
+}
+fn number(c: Checker, key: Text) -> Int32 {
+    if map_contains(c.ids, key) { return c.ids[key] }
+    return 0
+}
+fn mark(c: Checker, key: Text, n: Int32) -> Unit {
+    var table = c.ids
+    table[key] = n
+}
+fn reject(c: Checker, message: Text) -> Text {
+    if c.facts["!"] == "" { save(c, "!", message) }
+    return "Any"
+}
+fn enter(c: Checker, id: Int32) -> Checker {
+    var inner = c
+    mark(c, "parent" + int_to_text(id), c.scope)
+    inner.scope = id
+    return inner
+}
+fn localKey(scope: Int32, name: Text) -> Text { return int_to_text(scope) + ":" + name }
+fn lookup(c: Checker, name: Text) -> Text {
+    var id = c.scope
+    while id != 0 {
+        let key = localKey(id, name)
+        if map_contains(c.facts, key) { return key }
+        id = number(c, "parent" + int_to_text(id))
+    }
+    if number(c, "py:" + name) != 0 { return "py:" + name }
+    return ""
+}
+fn bind(c: Checker, name: Text, ty: Text, writable: Bool) -> Unit {
+    let key = localKey(c.scope, name)
+    save(c, key, ty)
+    if writable { mark(c, "var" + key, 1) }
+}
+fn baseType(t: Text) -> Text {
+    for i in 0..text_len(t) {
+        if text_byte_at(t, i) == 60 { return text_slice(t, 0, i) }
+    }
+    return t
+}
+fn typeArg(t: Text, index: Int32) -> Text {
+    var level = 0
+    var start = 0
+    var k = 0
+    for i in 0..text_len(t) {
+        let b = text_byte_at(t, i)
+        if b == 60 {
+            if level == 0 { start = i + 1 }
+            level = level + 1
+        } else if level == 1 && (b == 44 || b == 62) {
+            if index == k { return text_slice(t, start, i) }
+            if b == 62 { break }
+            start = i + 2
+            k = k + 1
+        } else if b == 62 { level = level - 1 }
+    }
+    return ""
+}
+fn typeCount(t: Text) -> Int32 {
+    var count = 0
+    while typeArg(t, count) != "" { count = count + 1 }
+    return count
+}
+fn appendType(body: Text, value: Text) -> Text {
+    if body == "" { return value }
+    return body + ", " + value
+}
+fn applied(name: Text, args: Text) -> Text {
+    if args == "" { return name }
+    return name + "<" + args + ">"
+}
+fn syntaxType(c: Checker, node: Int32, trail: Text) -> Text {
+    if node == 0 || c.words[node] == "~" { return "" }
+    let name = atom(c, node, 1)
+    let alias = number(c, "alias:" + name)
+    var a = child(c, child(c, node, 2), 0)
+    if alias != 0 {
+        if a != 0 { return reject(c, "type alias " + name + " does not accept type arguments") }
+        if text_contains(" " + trail, " " + name + " ") { return reject(c, "cyclic type alias: " + trail + name) }
+        return syntaxType(c, child(c, alias, 2), trail + name + " -> ")
+    }
+    var body = ""
+    while a != 0 {
+        body = appendType(body, syntaxType(c, a, trail))
+        a = sibling(c, a)
+    }
+    return applied(name, body)
+}
+fn typeAt(c: Checker, node: Int32, i: Int32) -> Text {
+    return syntaxType(c, child(c, node, i), "")
+}
+fn compatible(want: Text, got: Text) -> Bool {
+    if want == "" || want == got || want == "Any" || got == "Any" { return true }
+    if baseType(want) == "Ref" && baseType(got) == "MutRef" && typeArg(want, 0) == typeArg(got, 0) { return true }
+    if baseType(want) != baseType(got) { return false }
+    for i in 0..typeCount(want) {
+        if typeArg(want, i) == "Any" || typeArg(got, i) == "Any" { return true }
+    }
+    return false
+}
+fn requireType(c: Checker, want: Text, got: Text) -> Unit {
+    if !compatible(want, got) { reject(c, "expected " + want + ", got " + got) }
+}
+fn requireEffect(c: Checker, effect: Text) -> Unit {
+    if effect == "" || effect == "cpu" { return }
+    mark(c, "uses:" + int_to_text(number(c, "owner")) + ":" + effect, 1)
+    if c.fx == 0 || (c.task && effect == "concurrency") { return }
+    if position(c, c.fx, effect) < 0 { reject(c, "effect " + effect + " is not declared by the current function") }
+}
+// Record resolved call edges, including method receivers and pipeline stages.
+fn recordCall(c: Checker, target: Int32) -> Unit {
+    let index = number(c, "calls") + 1
+    mark(c, "calls", index)
+    let key = int_to_text(index)
+    mark(c, "caller:" + key, number(c, "owner"))
+    mark(c, "callee:" + key, target)
+}
+fn resolveEffects(c: Checker) -> Unit {
+    let limit = number(c, "calls") + 1
+    var changed = true
+    while changed {
+        changed = false
+        for i in 1..limit {
+            let key = int_to_text(i)
+            let caller = number(c, "caller:" + key)
+            let target = number(c, "callee:" + key)
+            for effect in ["concurrency", "ffi", "io"] {
+                let dest = "uses:" + int_to_text(caller) + ":" + effect
+                if number(c, dest) == 0 && number(c, "uses:" + int_to_text(target) + ":" + effect) != 0 {
+                    mark(c, dest, 1)
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 1..limit {
+        let key = int_to_text(i)
+        let caller = number(c, "caller:" + key)
+        let target = number(c, "callee:" + key)
+        var inner = c
+        inner.fx = number(c, "contract:" + int_to_text(caller))
+        inner.task = atom(c, caller, 8) == "true"
+        mark(c, "owner", caller)
+        for effect in ["concurrency", "ffi", "io"] {
+            if number(c, "uses:" + int_to_text(target) + ":" + effect) != 0 { requireEffect(inner, effect) }
+        }
+    }
+}
+fn subst(t: Text, values: Map<Text, Text>) -> Text {
+    if map_contains(values, t) { return values[t] }
+    var args = ""
+    for i in 0..typeCount(t) { args = appendType(args, subst(typeArg(t, i), values)) }
+    return applied(baseType(t), args)
+}
+fn unify(c: Checker, want: Text, got: Text, paramsNode: Int32, mapping: Map<Text, Text>) -> Unit {
+    var values = mapping
+    if position(c, paramsNode, want) >= 0 {
+        if map_contains(values, want) {
+            if values[want] != got { reject(c, "generic parameter " + want + " inferred as both " + values[want] + " and " + got) }
+        } else { values[want] = got }
+        return
+    }
+    if baseType(want) == baseType(got) && typeCount(want) == typeCount(got) {
+        for i in 0..typeCount(want) { unify(c, typeArg(want, i), typeArg(got, i), paramsNode, values) }
+    } else { requireType(c, want, got) }
+}
+fn specialize(c: Checker, decl: Int32, ty: Text) -> Map<Text, Text> {
+    var values: Map<Text, Text> = Map{"#": ""}
+    let paramsNode = child(c, decl, 3)
+    for i in 0..arity(c, paramsNode) {
+        let arg = typeArg(ty, i)
+        if arg != "" { values[atom(c, paramsNode, i)] = arg }
+    }
+    return values
+}
+
+fn unsignedType(t: Text) -> Bool {
+    return t == "UInt8" || t == "UInt16" || t == "UInt32" || t == "UInt64"
+}
+fn fitsUnsigned(value: Text, t: Text) -> Bool {
+    var limit = "18446744073709551615"
+    var digits = 16
+    if t == "UInt8" { limit = "255" digits = 2 }
+    if t == "UInt16" { limit = "65535" digits = 4 }
+    if t == "UInt32" { limit = "4294967295" digits = 8 }
+    let hexadecimal = text_byte_at(value, 1) == 120 || text_byte_at(value, 1) == 88
+    var i = 0
+    if hexadecimal { i = 2 }
+    while text_byte_at(value, i) == 48 { i = i + 1 }
+    let size = text_len(value) - i
+    if hexadecimal { return size <= digits }
+    if size != text_len(limit) { return size < text_len(limit) }
+    for j in 0..size {
+        let a = text_byte_at(value, i + j)
+        let b = text_byte_at(limit, j)
+        if a != b { return a < b }
+    }
+    return true
+}
+fn isRef(t: Text) -> Bool { return baseType(t) == "Ref" || baseType(t) == "MutRef" }
+fn targetType(t: Text) -> Text {
+    if isRef(t) { return typeArg(t, 0) }
+    return t
+}
+fn rootNode(c: Checker, n: Int32) -> Int32 {
+    var k = n
+    while tag(c, k) == "FieldExpr" || tag(c, k) == "IndexExpr" { k = child(c, k, 1) }
+    return k
+}
+fn binaryType(c: Checker, n: Int32) -> Text {
+    let lhs = child(c, n, 1)
+    let rhs = child(c, n, 3)
+    let op = atom(c, n, 2)
+    var l = inferNode(c, lhs, "")
+    var r = inferNode(c, rhs, "")
+    if unsignedType(l) && tag(c, rhs) == "IntLiteral" { r = l }
+    if unsignedType(r) && tag(c, lhs) == "IntLiteral" { l = r }
+    if op == "&&" || op == "||" {
+        requireType(c, "Bool", l)
+        requireType(c, "Bool", r)
+        return "Bool"
+    }
+    if power(op) <= 4 { requireType(c, l, r) return "Bool" }
+    if op == "+" && ((l == "Text" && (r == "Text" || r == "Char")) || (l == "Char" && r == "Text")) { return "Text" }
+    if power(op) <= 8 {
+        if l != r || (l != "Int32" && !unsignedType(l)) { return reject(c, "bitwise operands must have the same integer type") }
+    } else if l != r || (l != "Int32" && l != "Float64" && !unsignedType(l)) {
+        return reject(c, "arithmetic operands must have the same numeric type")
+    }
+    return l
+}
+fn indexType(c: Checker, n: Int32) -> Text {
+    let raw = inferNode(c, child(c, n, 1), "")
+    let collection = targetType(raw)
+    let base = baseType(collection)
+    let key = child(c, n, 2)
+    let idx = inferNode(c, key, "")
+    if base == "PyValue" {
+        requireEffect(c, "ffi")
+        if idx != "Int32" && idx != "Text" && idx != "PyValue" { return reject(c, "PyValue index must be Int32, Text, or PyValue") }
+        return "PyValue"
+    }
+    if base == "Map" { requireType(c, typeArg(collection, 0), idx) return typeArg(collection, 1) }
+    if base == "Array" { requireType(c, "Int32", idx) return typeArg(collection, 0) }
+    if base == "Tuple" {
+        requireType(c, "Int32", idx)
+        if tag(c, key) != "IntLiteral" { return reject(c, "tuple index must be an integer literal") }
+        let value = atom(c, key, 1)
+        for i in 0..typeCount(collection) {
+            if value == int_to_text(i) { return typeArg(collection, i) }
+        }
+        return reject(c, "tuple index out of bounds: " + value)
+    }
+    return reject(c, "indexing expects Array<T>, Tuple<...>, or Map<K,V>")
+}
+fn memberType(c: Checker, n: Int32) -> Text {
+    let obj = child(c, n, 1)
+    let field = atom(c, n, 2)
+    if tag(c, obj) == "NameExpr" && number(c, "enum:" + atom(c, obj, 1)) != 0 {
+        return variantType(c, atom(c, obj, 1), field, 0)
+    }
+    let ty = targetType(inferNode(c, obj, ""))
+    if ty == "PyValue" { requireEffect(c, "ffi") return ty }
+    let decl = number(c, "record:" + baseType(ty))
+    if decl == 0 { return reject(c, "field access expects a record, got " + ty) }
+    let entry = findItem(c, child(c, decl, 2), field)
+    if entry == 0 { return reject(c, "record " + baseType(ty) + " has no field " + field) }
+    return subst(typeAt(c, entry, 2), specialize(c, decl, ty))
+}
+fn constructed(c: Checker, decl: Int32, mapping: Map<Text, Text>, emptyOK: Bool) -> Text {
+    let name = atom(c, decl, 1)
+    var p = child(c, child(c, decl, 3), 0)
+    var args = ""
+    while p != 0 {
+        let key = c.words[p]
+        if map_contains(mapping, key) { args = appendType(args, mapping[key]) }
+        else if emptyOK { args = appendType(args, "Any") }
+        else {
+            if tag(c, decl) == "RecordDecl" { return reject(c, "cannot infer generic parameters for record " + name) }
+            return reject(c, "cannot infer generic parameters for enum " + name)
+        }
+        p = sibling(c, p)
+    }
+    return applied(name, args)
+}
+fn variantType(c: Checker, name: Text, field: Text, args: Int32) -> Text {
+    let decl = number(c, "enum:" + name)
+    let item = findItem(c, child(c, decl, 2), field)
+    if item == 0 { return reject(c, "enum " + name + " has no variant " + field) }
+    let payload = child(c, item, 2)
+    let count = arity(c, payload)
+    if args == 0 && count > 0 { return reject(c, "enum variant " + name + "." + field + " requires constructor arguments") }
+    if count != arity(c, args) { return reject(c, "enum variant " + name + "." + field + " expects " + int_to_text(count) + " arguments") }
+    let mapping = specialize(c, decl, "")
+    for i in 0..count {
+        let got = inferNode(c, child(c, args, i), "")
+        unify(c, typeAt(c, payload, i), got, child(c, decl, 3), mapping)
+    }
+    return constructed(c, decl, mapping, args == 0)
+}
+fn precedes(left: Text, right: Text) -> Bool {
+    for i in 0..text_len(left) {
+        if i >= text_len(right) { return false }
+        let a = text_byte_at(left, i)
+        let b = text_byte_at(right, i)
+        if a != b { return a < b }
+    }
+    return text_len(left) < text_len(right)
+}
+fn unmatchedNames(c: Checker, items: Int32, field: Int32, other: Int32, otherField: Int32) -> Text {
+    var names: Map<Int32, Text> = Map{0: ""}
+    var size = 0
+    var k = child(c, items, 0)
+    while k != 0 {
+        let name = atom(c, k, field)
+        var j = child(c, other, 0)
+        while j != 0 && atom(c, j, otherField) != name { j = sibling(c, j) }
+        if j == 0 {
+            var i = size
+            while i > 0 {
+                if !precedes(name, names[i]) { break }
+                names[i + 1] = names[i]
+                i = i - 1
+            }
+            names[i + 1] = name
+            size = size + 1
+        }
+        k = sibling(c, k)
+    }
+    var result = ""
+    for i in 0..size { result = appendType(result, "'" + names[i + 1] + "'") }
+    return result
+}
+fn recordType(c: Checker, n: Int32) -> Text {
+    let name = atom(c, n, 1)
+    let decl = number(c, "record:" + name)
+    if decl == 0 { return reject(c, "unknown record " + name) }
+    let members = child(c, decl, 2)
+    let entries = child(c, n, 2)
+    var seen: Map<Text, Bool> = Map{"": false}
+    let mapping = specialize(c, decl, "")
+    var k = child(c, entries, 0)
+    while k != 0 {
+        let field = atom(c, k, 0)
+        if map_contains(seen, field) { return reject(c, "duplicate field in " + name + " literal") }
+        seen[field] = true
+        k = sibling(c, k)
+    }
+    let missing = unmatchedNames(c, members, 1, entries, 0)
+    if missing != "" { return reject(c, "invalid fields for " + name + ": missing [" + missing + "]") }
+    let extra = unmatchedNames(c, entries, 0, members, 1)
+    if extra != "" { return reject(c, "invalid fields for " + name + ": unknown [" + extra + "]") }
+    k = child(c, entries, 0)
+    while k != 0 {
+        let m = findItem(c, members, atom(c, k, 0))
+        let want = typeAt(c, m, 2)
+        let got = inferNode(c, child(c, k, 1), subst(want, mapping))
+        unify(c, want, got, child(c, decl, 3), mapping)
+        k = sibling(c, k)
+    }
+    return constructed(c, decl, mapping, false)
+}
+fn inferNode(c: Checker, n: Int32, expected: Text) -> Text {
+    let ty = inferInner(c, n, expected)
+    save(c, "ty" + int_to_text(n), ty)
+    return ty
+}
+fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
+    if c.facts["!"] != "" { return "Any" }
+    if n == 0 || c.words[n] == "~" { return "Unit" }
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let word = c.words[a]
+    if kind == "IntLiteral" { return "Int32" }
+    if kind == "FloatLiteral" { return "Float64" }
+    if kind == "CharLiteral" { return "Char" }
+    if kind == "StringLiteral" { return "Text" }
+    if kind == "BoolLiteral" { return "Bool" }
+    if kind == "NameExpr" {
+        let key = lookup(c, word)
+        if key == "" { return reject(c, "unknown binding " + word) }
+        if number(c, "moved" + key) != 0 { return reject(c, "use of moved binding " + word) }
+        return fact(c, key)
+    }
+    if kind == "BinaryExpr" { return binaryType(c, n) }
+    if kind == "FieldExpr" { return memberType(c, n) }
+    if kind == "IndexExpr" { return indexType(c, n) }
+    if kind == "RecordLiteral" { return recordType(c, n) }
+    if kind == "CallExpr" { return callType(c, a, b) }
+    if kind == "MatchExpr" { return checkMatch(c, n, true) }
+    if kind == "LambdaExpr" || kind == "AsyncExpr" { return closureType(c, n, expected) }
+    if kind == "IfExpr" {
+        requireType(c, "Bool", inferNode(c, a, ""))
+        let state = snapshotMoves(c)
+        let yes = inferNode(c, b, expected)
+        parkMoves(c, state)
+        let no = inferNode(c, child(c, n, 3), expected)
+        parkMoves(c, state)
+        joinMoves(c, state)
+        requireType(c, yes, no)
+        return yes
+    }
+    if kind == "RangeExpr" {
+        requireType(c, "Int32", inferNode(c, a, ""))
+        requireType(c, "Int32", inferNode(c, b, ""))
+        return "Range<Int32>"
+    }
+    if kind == "TupleLiteral" || kind == "ArrayLiteral" || kind == "MapLiteral" {
+        var elements = ""
+        var keyType = ""
+        var itemType = ""
+        var k = child(c, a, 0)
+        while k != 0 && c.facts["!"] == "" {
+            var value = k
+            if kind == "MapLiteral" {
+                let key = inferNode(c, child(c, k, 0), "")
+                requireType(c, keyType, key)
+                if keyType == "" { keyType = key }
+                value = child(c, k, 1)
+            }
+            let item = inferNode(c, value, "")
+            if kind == "TupleLiteral" { elements = appendType(elements, item) }
+            else {
+                requireType(c, itemType, item)
+                if itemType == "" { itemType = item }
+            }
+            k = sibling(c, k)
+        }
+        if kind == "TupleLiteral" { return applied("Tuple", elements) }
+        if itemType == "" { itemType = "Any" keyType = "Any" }
+        if kind == "ArrayLiteral" { return applied("Array", itemType) }
+        return applied("Map", appendType(keyType, itemType))
+    }
+    if kind == "UnaryExpr" {
+        let t = inferNode(c, b, "")
+        if word == "-" && t != "Float64" && t != "Int32" { return reject(c, "unary - expects Int32 or Float64") }
+        if word == "!" && t != "Bool" { return reject(c, "! expects Bool") }
+        return t
+    }
+    if kind == "ComptimeExpr" {
+        checkPure(c, a, "")
+        var isolated = c
+        isolated.scope = 0
+        isolated.fx = 1
+        isolated.task = false
+        let scalar = inferNode(isolated, a, "")
+        if !ffiType(scalar) || scalar == "Unit" || scalar == "PyValue" { return reject(c, "comptime result must be a scalar or Text, got " + scalar) }
+        return scalar
+    }
+    let ty = inferNode(c, a, "")
+    if kind == "AwaitExpr" {
+        requireEffect(c, "concurrency")
+        if baseType(ty) != "Future" { return reject(c, "await expects Future<T>") }
+        return typeArg(ty, 0)
+    }
+    if kind == "TryExpr" {
+        if baseType(ty) != "Result" { return reject(c, "? expects Result<T, E>") }
+        if baseType(c.result) != "Result" { return reject(c, "? can only be used in a function returning Result<T, E>") }
+        requireType(c, typeArg(c.result, 1), typeArg(ty, 1))
+        return typeArg(ty, 0)
+    }
+    if kind == "CastExpr" {
+        let to = typeAt(c, n, 2)
+        if ty != to && ((ty != "Int32" && ty != "Float64") || (to != "Int32" && to != "Float64")) {
+            return reject(c, "unsupported cast from " + ty + " to " + to)
+        }
+        return to
+    }
+    if kind == "DerefExpr" {
+        if !isRef(ty) { return reject(c, "cannot dereference a non-reference value") }
+        return typeArg(ty, 0)
+    }
+    if kind == "BorrowExpr" {
+        if c.words[b] == "true" {
+            let root = rootNode(c, a)
+            if tag(c, root) != "NameExpr" { return reject(c, "cannot mutably borrow a temporary value") }
+            let name = atom(c, root, 1)
+            let key = lookup(c, name)
+            if number(c, "var" + key) == 0 && baseType(fact(c, key)) != "MutRef" {
+                return reject(c, "cannot borrow immutable binding " + name + " as mutable")
+            }
+            return applied("MutRef", ty)
+        }
+        return applied("Ref", ty)
+    }
+    return reject(c, "unsupported expression")
+}
+
+fn ffiType(t: Text) -> Bool {
+    return unsignedType(t) || text_contains(" Int32 Float64 Char Text Unit Bool PyValue ", " " + t + " ")
+}
+fn marshalable(t: Text) -> Bool {
+    if t == "Any" || ffiType(t) { return true }
+    if baseType(t) == "Array" && typeCount(t) == 1 { return marshalable(typeArg(t, 0)) }
+    if baseType(t) == "Map" && typeCount(t) == 2 { return marshalable(typeArg(t, 0)) && marshalable(typeArg(t, 1)) }
+    return false
+}
+fn pyArgs(c: Checker, args: Int32) -> Text {
+    requireEffect(c, "ffi")
+    var arg = child(c, args, 0)
+    while arg != 0 {
+        let t = inferNode(c, arg, "")
+        if !marshalable(t) { return reject(c, "cannot marshal " + t + " to PyValue") }
+        arg = sibling(c, arg)
+    }
+    return "PyValue"
+}
+fn simpleCall(c: Checker, name: Text, sig: Text, args: Int32) -> Text {
+    if sig == "PyValue" { return pyArgs(c, args) }
+    let builtin = name != "function"
+    if builtin { requireEffect(c, effectOf(name)) }
+    let count = typeCount(sig) - 1
+    if count != arity(c, args) { return reject(c, name + " expects " + int_to_text(count) + " arguments") }
+    var first = ""
+    var second = ""
+    for i in 0..count {
+        let want = typeArg(sig, i)
+        let got = inferNode(c, child(c, args, i), want)
+        if i == 0 { first = got }
+        if i == 1 { second = got }
+        if !builtin { requireType(c, want, got) }
+        else if name != "select" && name != "map_get" && name != "map_contains" && !(name == "len" && baseType(got) == "Map") {
+            if want != "Any" && want != got && !(typeCount(want) > 0 && baseType(want) == baseType(got)) {
+                return reject(c, "argument type " + got + " does not match " + want)
+            }
+        }
+    }
+    let inner = typeArg(first, 0)
+    let outer = baseType(first)
+    if name == "print" && first == "Bytes" { return reject(c, "print expects text_from_utf8 conversion for Bytes") }
+    if name == "select" {
+        var channelTy = first
+        if outer == "Array" { channelTy = inner }
+        if baseType(channelTy) != "Channel" || typeCount(channelTy) != 1 { return reject(c, "select expects Channel<T> or Array<Channel<T>>") }
+        return applied("Option", typeArg(channelTy, 0))
+    }
+    if name == "map_get" || name == "map_contains" {
+        if outer != "Map" || typeCount(first) != 2 { return reject(c, name + " expects Map<K,V> as its first argument") }
+        requireType(c, inner, second)
+        if name == "map_get" { return applied("Option", typeArg(first, 1)) }
+    }
+    if name == "some" { return applied("Option", first) }
+    if name == "ok" { return applied("Result", first + ", Any") }
+    if name == "err" { return applied("Result", "Any, " + first) }
+    if name == "atomic" { return applied("Atomic", first) }
+    if name == "mutex" { return applied("Mutex", first) }
+    if inner != "" {
+        if name == "recv_cancel" { return applied("Option", inner) }
+        if name == "recv" || name == "atomic_load" || name == "mutex_get" { return inner }
+        if name == "unwrap" && (outer == "Result" || outer == "Option") { return inner }
+        if name == "send" || name == "atomic_store" || name == "mutex_set" { requireType(c, inner, second) }
+    }
+    let sent = child(c, args, 1)
+    if name == "send" && tag(c, sent) == "NameExpr" {
+        let key = lookup(c, atom(c, sent, 1))
+        moveKey(c, key)
+    }
+    return typeArg(sig, count)
+}
+fn declaredCall(c: Checker, decl: Int32, args: Int32, receiver: Text) -> Text {
+    let name = atom(c, decl, 1)
+    let params = child(c, decl, 2)
+    var generics = child(c, decl, 5)
+    var fx = child(c, decl, 6)
+    if tag(c, decl) == "ExternDecl" { fx = child(c, decl, 5) generics = child(c, decl, 6) }
+    let delayed = atom(c, decl, 8) == "true"
+    var skip = 0
+    if receiver != "" { skip = 1 }
+    if delayed { requireEffect(c, "concurrency") }
+    for i in 0..arity(c, fx) { requireEffect(c, atom(c, fx, i)) }
+    if tag(c, decl) != "ExternDecl" { recordCall(c, decl) }
+    let count = arity(c, params) - skip
+    if count != arity(c, args) { return reject(c, name + " expects " + int_to_text(count) + " arguments") }
+    if skip == 1 { requireType(c, typeAt(c, child(c, params, 0), 2), receiver) }
+    let mapping: Map<Text, Text> = Map{"#": ""}
+    // Resolve ordinary arguments before contextual typing of lambdas.
+    for passIndex in 0..2 {
+        for i in 0..count {
+            let arg = child(c, args, i)
+            if (tag(c, arg) == "LambdaExpr") == (passIndex == 1) {
+                let formal = typeAt(c, child(c, params, i + skip), 2)
+                let actual = inferNode(c, arg, subst(formal, mapping))
+                unify(c, formal, actual, generics, mapping)
+            }
+        }
+    }
+    // Keep each call's inferred type arguments for native specialization.
+    for i in 0..arity(c, generics) {
+        let param = atom(c, generics, i)
+        if map_contains(mapping, param) {
+            save(c, "actual:" + int_to_text(args) + ":" + param, mapping[param])
+        }
+    }
+    let bounds = child(c, decl, 7)
+    for i in 0..arity(c, bounds) {
+        let pair = child(c, bounds, i)
+        let key = atom(c, pair, 0)
+        let iface = atom(c, pair, 1)
+        if !map_contains(mapping, key) { return reject(c, "cannot infer constrained generic parameter " + key) }
+        let actual = mapping[key]
+        if number(c, "impl:" + baseType(actual) + ":" + iface) == 0 { return reject(c, "type " + actual + " does not implement " + iface) }
+    }
+    let result = subst(typeAt(c, decl, 3), mapping)
+    if delayed { return applied("Future", result) }
+    return result
+}
+fn callType(c: Checker, callee: Int32, args: Int32) -> Text {
+    let name = atom(c, callee, 1)
+    if tag(c, callee) == "FieldExpr" {
+        let obj = child(c, callee, 1)
+        let owner = atom(c, obj, 1)
+        let field = atom(c, callee, 2)
+        if tag(c, obj) == "NameExpr" && number(c, "enum:" + owner) != 0 { return variantType(c, owner, field, args) }
+        let receiver = inferNode(c, obj, "")
+        if receiver == "PyValue" { return pyArgs(c, args) }
+        let method = number(c, "method:" + baseType(receiver) + "." + field)
+        if method == 0 { return reject(c, "no method " + field + " for " + receiver) }
+        return declaredCall(c, method, args, receiver)
+    }
+    if tag(c, callee) == "NameExpr" {
+        if name == "py_from" {
+            if arity(c, args) != 1 { return reject(c, "py_from expects one argument") }
+            return pyArgs(c, args)
+        }
+        if text_contains(" py_int py_bool py_float py_text py_len ", " " + name + " ") {
+            requireEffect(c, "ffi")
+            if arity(c, args) != 1 || inferNode(c, child(c, args, 0), "") != "PyValue" { return reject(c, name + " expects PyValue") }
+            if name == "py_float" { return "Float64" }
+            if name == "py_text" { return "Text" }
+            if name == "py_bool" { return "Bool" }
+            return "Int32"
+        }
+        let pipelineId = number(c, "pipeline:" + name)
+        if pipelineId != 0 { return pipelineCall(c, pipelineId, args) }
+        let sig = intrinsic(name)
+        if sig != "" { return simpleCall(c, name, sig, args) }
+        let decl = number(c, "fn:" + name)
+        if decl != 0 { return declaredCall(c, decl, args, "") }
+        if lookup(c, name) == "" { return reject(c, "unknown function " + name) }
+    }
+    let ty = inferNode(c, callee, "")
+    if ty != "PyValue" && (baseType(ty) != "Fn" || typeCount(ty) == 0) {
+        if tag(c, callee) == "NameExpr" { return reject(c, "binding " + name + " is not callable") }
+        return reject(c, "call target must have a function type")
+    }
+    return simpleCall(c, "function", ty, args)
+}
+
+fn closureType(c: Checker, n: Int32, expected: Text) -> Text {
+    var inner = enter(c, n)
+    inner.infer = n
+    inner.result = ""
+    let delayed = tag(c, n) == "AsyncExpr"
+    var body = child(c, n, 1)
+    var signature = ""
+    if delayed { requireEffect(c, "concurrency") }
+    else {
+        let count = arity(c, body)
+        if expected != "" {
+            if baseType(expected) != "Fn" || typeCount(expected) == 0 { return reject(c, "lambda expected a function type, got " + expected) }
+            if typeCount(expected) != count + 1 { return reject(c, "lambda parameter count does not match expected function type") }
+        }
+        for i in 0..count {
+            let param = child(c, body, i)
+            let name = atom(c, param, 1)
+            var ty = typeAt(c, param, 2)
+            let hint = typeArg(expected, i)
+            if ty == "" { ty = hint }
+            if ty == "" { return reject(c, "lambda parameter " + name + " requires a type annotation or function context") }
+            requireType(c, hint, ty)
+            if lookup(inner, name) != "" { return reject(c, "duplicate lambda parameter " + name) }
+            bind(inner, name, ty, false)
+            signature = appendType(signature, ty)
+        }
+        inner.result = typeAt(c, n, 2)
+        let resultHint = typeArg(expected, count)
+        if inner.result == "" { inner.result = resultHint }
+        requireType(c, resultHint, inner.result)
+        body = child(c, n, 3)
+    }
+    checkBlock(inner, body)
+    var result = inner.result
+    if result == "" { result = fact(c, "return" + int_to_text(n)) }
+    if result == "" { result = "Unit" }
+    if delayed { return applied("Future", result) }
+    return applied("Fn", appendType(signature, result))
+}
+fn checkPure(c: Checker, n: Int32, prefix: Text) -> Unit {
+    if c.words[n] != "(" || c.facts["!"] != "" { return }
+    let kind = tag(c, n)
+    let msg = "comptime expression must be pure: " + prefix
+    if kind == "SpawnStmt" || kind == "SelectStmt" || kind == "AsyncExpr" || kind == "AwaitExpr" {
+        reject(c, msg + kind + " is not allowed at compile time")
+    }
+    let callee = child(c, n, 1)
+    if kind == "NameExpr" && number(c, "py:" + c.words[callee]) != 0 { reject(c, msg + "python import " + c.words[callee] + " cannot run at compile time") }
+    if kind == "CallExpr" && (tag(c, callee) == "NameExpr" || tag(c, callee) == "FieldExpr") {
+        var name = atom(c, callee, 1)
+        var decl = number(c, "fn:" + name)
+        if tag(c, callee) == "FieldExpr" {
+            name = atom(c, callee, 2)
+            decl = number(c, "pureMethod:" + name)
+        } else {
+            if effectOf(name) != "" || text_contains(" now_ms sleep_ms env_get tcp_listen tcp_listener_port tcp_accept tcp_connect tcp_read tcp_write tcp_read_bytes tcp_write_bytes tcp_close mutex file_cap program_args py_int py_float py_bool py_text py_len py_from ", " " + name + " ") {
+                reject(c, msg + "builtin " + name + " has side effects")
+            }
+            if tag(c, decl) == "ExternDecl" { reject(c, msg + "extern function " + name + " cannot run at compile time") }
+        }
+        let key = "visiting" + int_to_text(decl)
+        if decl != 0 && number(c, key) == 0 {
+            mark(c, key, 1)
+            checkPure(c, child(c, decl, 4), prefix + name + ": ")
+            mark(c, key, 0)
+        }
+    }
+    var k = child(c, n, 0)
+    while k != 0 { checkPure(c, k, prefix) k = sibling(c, k) }
+}
+// A move in one alternative is visible after the join, never in its siblings.
+fn moveKey(c: Checker, key: Text) -> Unit {
+    if number(c, "tracked" + key) == 0 {
+        let count = number(c, "moves") + 1
+        mark(c, "moves", count)
+        mark(c, "tracked" + key, 1)
+        save(c, "move" + int_to_text(count), key)
+    }
+    mark(c, "moved" + key, 1)
+}
+record MoveSet { initial: Map<Text, Bool>, merged: Map<Text, Bool> }
+fn snapshotMoves(c: Checker) -> MoveSet {
+    var initial: Map<Text, Bool> = Map{"": false}
+    for i in 0..number(c, "moves") {
+        let key = "moved" + fact(c, "move" + int_to_text(i + 1))
+        if number(c, key) != 0 { initial[key] = true }
+    }
+    return MoveSet { initial: initial, merged: Map{"": false} }
+}
+fn parkMoves(c: Checker, state: MoveSet) -> Unit {
+    var merged = state.merged
+    for i in 0..number(c, "moves") {
+        let key = "moved" + fact(c, "move" + int_to_text(i + 1))
+        if number(c, key) != 0 { merged[key] = true }
+        if map_contains(state.initial, key) { mark(c, key, 1) } else { mark(c, key, 0) }
+    }
+}
+fn joinMoves(c: Checker, state: MoveSet) -> Unit {
+    for i in 0..number(c, "moves") {
+        let key = "moved" + fact(c, "move" + int_to_text(i + 1))
+        if map_contains(state.merged, key) { mark(c, key, 1) } else { mark(c, key, 0) }
+    }
+}
+fn checkMatch(c: Checker, n: Int32, expr: Bool) -> Text {
+    let ty = inferNode(c, child(c, n, 1), "")
+    let name = baseType(ty)
+    let decl = number(c, "enum:" + name)
+    if decl == 0 {
+        if expr { return reject(c, "match expression subject must have an enum type") }
+        return reject(c, "match subject must have an enum type")
+    }
+    let variants = child(c, decl, 2)
+    let arms = child(c, n, 2)
+    let bindings = child(c, n, 3)
+    let prefix = "arm" + int_to_text(n) + ":"
+    var wildcard = false
+    var duplicate = ""
+    var missing = ""
+    for i in 0..arity(c, arms) {
+        let arm = child(c, arms, i)
+        let variant = atom(c, arm, 1)
+        if variant == "_" || tag(c, arm) == "_" {
+            if wildcard { duplicate = appendType(duplicate, "_") }
+            wildcard = true
+        } else {
+            let item = findItem(c, variants, variant)
+            if item == 0 { return reject(c, "unknown enum variant " + variant) }
+            if wildcard || number(c, prefix + variant) != 0 { duplicate = appendType(duplicate, variant) }
+            mark(c, prefix + variant, 1)
+            let want = arity(c, child(c, item, 2))
+            let got = arity(c, child(c, bindings, i))
+            if want != got { return reject(c, "pattern " + variant + " expects " + int_to_text(want) + " bindings, got " + int_to_text(got)) }
+        }
+    }
+    if !wildcard {
+        var item = child(c, variants, 0)
+        while item != 0 {
+            let variant = atom(c, item, 1)
+            if number(c, prefix + variant) == 0 { missing = appendType(missing, variant) }
+            item = sibling(c, item)
+        }
+    }
+    if missing != "" { return reject(c, "non-exhaustive match, missing: " + missing) }
+    if duplicate != "" { return reject(c, "duplicate or unreachable match arm: " + duplicate) }
+    let mapping = specialize(c, decl, ty)
+    var result = ""
+    let start = snapshotMoves(c)
+    for i in 0..arity(c, arms) {
+        let arm = child(c, arms, i)
+        let owner = tag(c, arm)
+        let variant = atom(c, arm, 1)
+        let inner = enter(c, arm)
+        let body = child(c, arm, 2)
+        if owner != "_" && variant != "_" {
+            if owner != name {
+                if expr { return reject(c, "invalid match expression arm " + owner + "." + variant) }
+                return reject(c, "match arm uses " + owner + ", expected " + name)
+            }
+            let payload = child(c, findItem(c, variants, variant), 2)
+            let names = child(c, bindings, i)
+            for j in 0..arity(c, names) {
+                let key = atom(c, names, j)
+                if key != "_" {
+                    if lookup(inner, key) != "" { return reject(c, "duplicate binding " + key) }
+                    bind(inner, key, subst(typeAt(c, payload, j), mapping), false)
+                }
+            }
+        }
+        if expr {
+            let actual = inferNode(inner, body, "")
+            if result == "" { result = actual } else { requireType(c, result, actual) }
+        } else { checkBlock(inner, body) }
+        parkMoves(c, start)
+    }
+    joinMoves(c, start)
+    if result == "" { return "Unit" }
+    return result
+}
+
+fn captures(c: Checker, n: Int32, prefix: Text, collect: Bool) -> Unit {
+    if c.words[n] != "(" { return }
+    let kind = tag(c, n)
+    let name = atom(c, n, 1)
+    if collect {
+        if kind == "LetStmt" || kind == "ForStmt" || kind == "SelectCase" { mark(c, prefix + name, 1) }
+        if kind == "MatchStmt" || kind == "MatchExpr" {
+            var names = child(c, child(c, n, 3), 0)
+            while names != 0 {
+                for i in 0..arity(c, names) { mark(c, prefix + atom(c, names, i), 1) }
+                names = sibling(c, names)
+            }
+        }
+    } else if kind == "NameExpr" || kind == "AssignStmt" {
+        let key = lookup(c, name)
+        if number(c, prefix + name) == 0 && number(c, "var" + key) != 0 {
+            let base = baseType(fact(c, key))
+            if base != "Channel" && base != "Mutex" && base != "Atomic" && base != "CancelToken" {
+                let prior = fact(c, prefix)
+                if prior == "" || precedes(name, prior) { save(c, prefix, name) }
+            }
+        }
+    }
+    var k = child(c, n, 0)
+    while k != 0 { captures(c, k, prefix, collect) k = sibling(c, k) }
+}
+fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
+    let obj = child(c, target, 1)
+    let ty = inferNode(c, obj, "")
+    let base = baseType(ty)
+    if !field && ty == "PyValue" {
+        indexType(c, target)
+        let actual = inferNode(c, value, "")
+        if !marshalable(actual) { reject(c, "cannot marshal " + actual + " to PyValue") }
+        return
+    }
+    if base == "Ref" { reject(c, "cannot assign through immutable reference") }
+    if tag(c, obj) == "DerefExpr" && (field || base == "Array") {
+        let refTy = baseType(inferNode(c, child(c, obj, 1), ""))
+        if refTy == "Ref" || (!field && refTy != "MutRef") { reject(c, "cannot assign through immutable reference") }
+        if refTy != "MutRef" { reject(c, "field assignment target must be a mutable reference") }
+    } else if base != "MutRef" {
+        let name = atom(c, obj, 1)
+        if tag(c, obj) != "NameExpr" {
+            if field { reject(c, "field assignment target must be a record binding") }
+            else { reject(c, "index assignment target must be an array or map binding") }
+        }
+        if number(c, "var" + lookup(c, name)) == 0 {
+            if field { reject(c, "cannot assign to field of immutable binding " + name) }
+            else { reject(c, "cannot assign through immutable binding " + name) }
+        }
+    }
+    requireType(c, inferNode(c, target, ""), inferNode(c, value, ""))
+}
+fn checkSelect(c: Checker, cases: Int32, fallback: Int32) -> Unit {
+    requireEffect(c, "concurrency")
+    var arm = child(c, cases, 0)
+    let start = snapshotMoves(c)
+    while arm != 0 {
+        let op = child(c, arm, 2)
+        let callee = child(c, op, 1)
+        let args = child(c, op, 2)
+        if tag(c, op) != "CallExpr" || tag(c, callee) != "NameExpr" { reject(c, "select case must receive with recv(channel)") return }
+        if atom(c, callee, 1) != "recv" || arity(c, args) != 1 { reject(c, "select case must use recv(channel)") return }
+        let ty = inferNode(c, child(c, args, 0), "")
+        if baseType(ty) != "Channel" || typeCount(ty) != 1 { reject(c, "select case recv expects Channel<T>") return }
+        let inner = enter(c, arm)
+        let name = atom(c, arm, 1)
+        if name != "~" { bind(inner, name, typeArg(ty, 0), false) }
+        checkBlock(inner, child(c, arm, 3))
+        parkMoves(c, start)
+        arm = sibling(c, arm)
+    }
+    if tag(c, fallback) == "Block" { checkBlock(enter(c, fallback), fallback) parkMoves(c, start) }
+    joinMoves(c, start)
+}
+fn checkParallelBody(c: Checker, n: Int32, nested: Bool) -> Unit {
+    let kind = tag(c, n)
+    if kind == "ReturnStmt" || kind == "TryExpr" { reject(c, "parallel for cannot return or propagate errors") }
+    if !nested && (kind == "BreakStmt" || kind == "ContinueStmt") { reject(c, "parallel for cannot break or continue") }
+    let inside = nested || kind == "ForStmt" || kind == "WhileStmt" || kind == "DoWhileStmt"
+    var k = child(c, n, 0)
+    while k != 0 { checkParallelBody(c, k, inside) k = sibling(c, k) }
+}
+fn checkStatement(c: Checker, n: Int32) -> Unit {
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let d = child(c, n, 3)
+    let name = c.words[a]
+    if kind == "ParallelForStmt" {
+        requireEffect(c, "concurrency")
+        if name != "~" {
+            var workers = 0
+            for i in 0..text_len(name) {
+                if workers <= 32 { workers = workers * 10 + (text_byte_at(name, i) - 48) }
+            }
+            if workers < 1 || workers > 32 { reject(c, "parallel for expects 1..32 workers") }
+        }
+        if tag(c, child(c, b, 2)) != "RangeExpr" { reject(c, "parallel for requires an Int32 range") }
+        let body = child(c, b, 3)
+        checkParallelBody(c, body, false)
+        let prefix = "local" + int_to_text(n) + ":"
+        mark(c, prefix + atom(c, b, 1), 1)
+        captures(c, body, prefix, true)
+        captures(c, body, prefix, false)
+        let blocked = fact(c, prefix)
+        if blocked != "" { reject(c, "parallel for cannot capture mutable " + blocked) }
+        checkStatement(c, b)
+    } else if kind == "LetStmt" {
+        var ty = typeAt(c, n, 2)
+        var actual = inferNode(c, d, ty)
+        if ty == "" { ty = actual }
+        if unsignedType(ty) && actual == "Int32" {
+            if tag(c, d) == "IntLiteral" && !fitsUnsigned(atom(c, d, 1), ty) { reject(c, "integer literal out of range for " + ty) }
+            actual = ty
+        }
+        requireType(c, ty, actual)
+        if lookup(c, name) != "" { reject(c, "duplicate binding " + name) }
+        bind(c, name, ty, atom(c, n, 4) == "true")
+    } else if kind == "AssignStmt" {
+        let key = lookup(c, name)
+        if key == "" { reject(c, "unknown binding " + name) }
+        if number(c, "var" + key) == 0 { reject(c, "cannot assign to immutable binding " + name) }
+        requireType(c, fact(c, key), inferNode(c, b, ""))
+        mark(c, "moved" + key, 0)
+    } else if kind == "DerefAssignStmt" {
+        let raw = inferNode(c, a, "")
+        if baseType(raw) == "Ref" { reject(c, "cannot assign through immutable reference") }
+        if baseType(raw) != "MutRef" || typeCount(raw) != 1 { reject(c, "assignment target must be a mutable reference") }
+        requireType(c, typeArg(raw, 0), inferNode(c, b, ""))
+    } else if kind == "IndexAssignStmt" || kind == "FieldAssignStmt" {
+        assignPart(c, a, b, kind == "FieldAssignStmt")
+    } else if kind == "ExprStmt" { inferNode(c, a, "") }
+    else if kind == "ReturnStmt" {
+        let actual = inferNode(c, a, "")
+        if c.result == "" {
+            let key = "return" + int_to_text(c.infer)
+            let previous = fact(c, key)
+            if previous == "" { save(c, key, actual) }
+            else if previous != actual && tag(c, c.infer) == "LambdaExpr" { reject(c, "lambda return statements have inconsistent types") }
+            else { requireType(c, previous, actual) }
+        } else { requireType(c, c.result, actual) }
+    } else if kind == "IfStmt" || kind == "TryCatchStmt" {
+        if kind == "IfStmt" { requireType(c, "Bool", inferNode(c, a, "")) }
+        let start = snapshotMoves(c)
+        if kind == "IfStmt" {
+            checkBlock(enter(c, b), b)
+        } else { checkBlock(enter(c, a), a) }
+        parkMoves(c, start)
+        if tag(c, d) == "Block" {
+            let other = enter(c, d)
+            if kind == "TryCatchStmt" { bind(other, c.words[b], "Text", false) }
+            checkBlock(other, d)
+            parkMoves(c, start)
+        }
+        joinMoves(c, start)
+    } else if kind == "ForStmt" || kind == "WhileStmt" || kind == "DoWhileStmt" {
+        var inner = enter(c, n)
+        inner.loops = c.loops + 1
+        if kind == "ForStmt" {
+            let ty = inferNode(c, b, "")
+            if (baseType(ty) != "Range" && baseType(ty) != "Array") || typeCount(ty) != 1 { reject(c, "for-in expects Array<T> or Range<Int32>") }
+            bind(inner, name, typeArg(ty, 0), false)
+            checkBlock(inner, d)
+        } else if kind == "WhileStmt" {
+            requireType(c, "Bool", inferNode(c, a, ""))
+            checkBlock(inner, b)
+        } else {
+            checkBlock(inner, a)
+            requireType(c, "Bool", inferNode(inner, b, ""))
+        }
+    } else if kind == "BreakStmt" || kind == "ContinueStmt" {
+        if c.loops == 0 {
+            if kind == "BreakStmt" { reject(c, "break is only valid inside a loop") }
+            else { reject(c, "continue is only valid inside a loop") }
+        }
+    } else if kind == "MatchStmt" { checkMatch(c, n, false) }
+    else if kind == "SelectStmt" { checkSelect(c, a, b) }
+    else if kind == "DeferStmt" || kind == "SpawnStmt" {
+        if kind == "SpawnStmt" {
+            requireEffect(c, "concurrency")
+            let prefix = "local" + int_to_text(n) + ":"
+            captures(c, a, prefix, true)
+            captures(c, a, prefix, false)
+            let blocked = fact(c, prefix)
+            if blocked != "" { reject(c, "spawn cannot capture mutable " + blocked + ": use Channel, Mutex, Atomic, or CancelToken") }
+        }
+        checkBlock(enter(c, n), a)
+    } else { reject(c, "unsupported statement " + kind) }
+}
+fn checkBlock(c: Checker, body: Int32) -> Unit {
+    var item = child(c, child(c, body, 1), 0)
+    while item != 0 && c.facts["!"] == "" {
+        checkStatement(c, item)
+        item = sibling(c, item)
+    }
+}
+
+fn pendingError(c: Checker, message: Text) -> Unit {
+    if fact(c, "pending") == "" { save(c, "pending", message) }
+}
+fn cycleFrom(c: Checker, edges: Int32, name: Text) -> Bool {
+    let key = "visit" + int_to_text(edges) + ":" + name
+    let color = number(c, key)
+    if color != 0 { return color == 1 }
+    mark(c, key, 1)
+    var edge = child(c, edges, 0)
+    while edge != 0 {
+        if tag(c, edge) == name && atom(c, edge, 2) == "false" {
+            if cycleFrom(c, edges, atom(c, edge, 1)) { return true }
+        }
+        edge = sibling(c, edge)
+    }
+    mark(c, key, 2)
+    return false
+}
+fn checkEdges(c: Checker, n: Int32) -> Unit {
+    let edges = child(c, n, 2)
+    let name = atom(c, n, 1)
+    var e = child(c, edges, 0)
+    while e != 0 {
+        let src = tag(c, e)
+        let dst = atom(c, e, 1)
+        let label = src + " -> " + dst
+        let key = "edge" + int_to_text(n) + ":" + label
+        if number(c, "stage:" + src) == 0 || number(c, "stage:" + dst) == 0 { pendingError(c, "pipeline edge " + label + " references unknown stage") }
+        if number(c, key) != 0 { pendingError(c, "pipeline " + name + " repeats edge " + label) }
+        mark(c, key, 1)
+        e = sibling(c, e)
+    }
+    e = child(c, edges, 0)
+    while e != 0 {
+        if cycleFrom(c, edges, tag(c, e)) { pendingError(c, "pipeline " + name + " contains a cycle; declare feedback before enabling it") return }
+        e = sibling(c, e)
+    }
+}
+fn pipelineCall(c: Checker, n: Int32, args: Int32) -> Text {
+    let edges = child(c, n, 2)
+    let name = atom(c, n, 1)
+    var seen: Map<Text, Bool> = Map{"": true}
+    var external = ""
+    var e = child(c, edges, 0)
+    while e != 0 {
+        for side in 0..2 {
+            let title = atom(c, e, side)
+            if map_contains(seen, title) { continue }
+            seen[title] = true
+            let decl = number(c, "stage:" + title)
+            if decl == 0 { return reject(c, fact(c, "pending")) }
+            recordCall(c, decl)
+            let fx = child(c, decl, 4)
+            for i in 0..arity(c, fx) { requireEffect(c, atom(c, fx, i)) }
+            let params = child(c, decl, 2)
+            var count = 0
+            for passIndex in 0..2 {
+                var edge = child(c, edges, 0)
+                var index = 0
+                while edge != 0 {
+                    if atom(c, edge, 1 - passIndex) == title {
+                        let ty = typeAt(c, child(c, params, count), 2)
+                        var direction = "input"
+                        if passIndex == 1 { direction = "output" }
+                        index = index + 1
+                        if ty != "" && (baseType(ty) != "Channel" || typeCount(ty) != 1) {
+                            return reject(c, "stage " + title + " " + direction + " parameter " + int_to_text(index) + " must be Channel<T>")
+                        }
+                        save(c, direction + int_to_text(edge), ty)
+                        count = count + 1
+                    }
+                    edge = sibling(c, edge)
+                }
+            }
+            if arity(c, params) < count { return reject(c, "stage " + title + " in pipeline " + name + " requires at least " + int_to_text(count) + " channel parameters") }
+            for i in count..arity(c, params) { external = appendType(external, typeAt(c, child(c, params, i), 2)) }
+        }
+        e = sibling(c, e)
+    }
+    e = child(c, edges, 0)
+    while e != 0 {
+        if fact(c, "input" + int_to_text(e)) != fact(c, "output" + int_to_text(e)) {
+            return reject(c, "pipeline " + name + " edge " + tag(c, e) + " -> " + atom(c, e, 1) + " has mismatched channel element types")
+        }
+        e = sibling(c, e)
+    }
+    let sig = applied("Args", external)
+    if arity(c, args) != typeCount(sig) { return reject(c, name + " expects " + int_to_text(typeCount(sig)) + " arguments") }
+    for i in 0..arity(c, args) { requireType(c, typeArg(sig, i), inferNode(c, child(c, args, i), "")) }
+    requireEffect(c, "concurrency")
+    return "Unit"
+}
+fn registerList(c: Checker, index: Int32, prefix: Text, duplicate: Text) -> Unit {
+    var item = child(c, child(c, 1, index), 0)
+    while item != 0 {
+        let key = prefix + atom(c, item, 1)
+        if number(c, key) != 0 && duplicate != "" { pendingError(c, duplicate) }
+        mark(c, key, item)
+        item = sibling(c, item)
+    }
+}
+fn checkImpl(c: Checker, n: Int32) -> Unit {
+    let owner = atom(c, child(c, n, 2), 1)
+    let iface = atom(c, n, 1)
+    let methods = child(c, n, 3)
+    let decl = number(c, "interface:" + iface)
+    let prototypes = child(c, decl, 2)
+    mark(c, "impl:" + owner + ":" + iface, n)
+    var m = child(c, methods, 0)
+    while m != 0 {
+        let name = atom(c, m, 1)
+        let key = "method:" + owner + "." + name
+        if number(c, key) != 0 { pendingError(c, "duplicate method implementation") }
+        mark(c, key, m)
+        mark(c, "pureMethod:" + name, m)
+        m = sibling(c, m)
+    }
+    if iface == "~" { return }
+    if decl == 0 { pendingError(c, "unknown interface " + iface) return }
+    for side in 0..2 {
+        var items = prototypes
+        var other = methods
+        if side == 1 { items = methods other = prototypes }
+        let absent = unmatchedNames(c, items, 1, other, 1)
+        if absent != "" {
+            if side == 0 { pendingError(c, "impl " + iface + " for " + owner + " misses [" + absent + "]") }
+            else { pendingError(c, "impl has methods not in " + iface + ": [" + absent + "]") }
+        }
+    }
+    m = child(c, methods, 0)
+    while m != 0 {
+        let name = atom(c, m, 1)
+        let proto = findItem(c, prototypes, name)
+        let left = child(c, proto, 2)
+        let right = child(c, m, 2)
+        if arity(c, left) != arity(c, right) { pendingError(c, "method signature mismatch for " + name) }
+        for i in 0..arity(c, left) {
+            if typeAt(c, child(c, left, i), 2) != typeAt(c, child(c, right, i), 2) { pendingError(c, "method parameter mismatch for " + name) }
+        }
+        if typeAt(c, proto, 3) != typeAt(c, m, 3) { pendingError(c, "method return type mismatch for " + name) }
+        m = sibling(c, m)
+    }
+}
+fn checkBody(c: Checker, n: Int32) -> Unit {
+    var inner = enter(c, n)
+    var body = child(c, n, 4)
+    inner.fx = child(c, n, 6)
+    if tag(c, n) == "StageDecl" {
+        body = child(c, n, 5)
+        inner.fx = child(c, n, 4)
+    } else {
+        inner.result = typeAt(c, n, 3)
+        inner.task = atom(c, n, 8) == "true"
+        var pair = child(c, child(c, n, 7), 0)
+        while pair != 0 {
+            if position(c, child(c, n, 5), tag(c, pair)) < 0 { pendingError(c, "constraint uses unknown generic parameter " + tag(c, pair)) }
+            let iface = atom(c, pair, 1)
+            if number(c, "interface:" + iface) == 0 { pendingError(c, "constraint uses unknown interface " + iface) }
+            pair = sibling(c, pair)
+        }
+    }
+    if atom(c, n, arity(c, n) - 1) != "true" { inner.fx = 0 }
+    mark(c, "owner", n)
+    mark(c, "contract:" + int_to_text(n), inner.fx)
+    var param = child(c, child(c, n, 2), 0)
+    while param != 0 {
+        bind(inner, atom(c, param, 1), typeAt(c, param, 2), false)
+        param = sibling(c, param)
+    }
+    checkBlock(inner, body)
+}
+fn checkTree(c: Checker) -> Text {
+    registerList(c, 1, "fn:", "")
+    var n = child(c, child(c, 1, 12), 0)
+    while n != 0 {
+        let alias = atom(c, n, 2)
+        if number(c, "fn:" + alias) != 0 { pendingError(c, "Python import alias " + alias + " conflicts with function name") }
+        if number(c, "py:" + alias) != 0 { pendingError(c, "duplicate Python import alias") }
+        mark(c, "py:" + alias, n)
+        save(c, "py:" + alias, "PyValue")
+        n = sibling(c, n)
+    }
+    if number(c, "fn:main") == 0 { pendingError(c, "program must define fn main()") }
+    registerList(c, 2, "record:", "duplicate record declaration")
+    registerList(c, 3, "enum:", "duplicate enum declaration")
+    registerList(c, 6, "alias:", "duplicate type alias")
+    registerList(c, 7, "interface:", "duplicate interface declaration")
+    registerList(c, 9, "stage:", "duplicate stage declaration")
+    registerList(c, 10, "pipeline:", "duplicate pipeline declaration")
+    for index in 8..11 {
+        n = child(c, child(c, 1, index), 0)
+        while n != 0 {
+            if index == 8 { checkImpl(c, n) }
+            if index == 9 && atom(c, n, 3) == "0" { pendingError(c, "stage " + atom(c, n, 1) + " capacity must be positive") }
+            if index == 10 { checkEdges(c, n) }
+            n = sibling(c, n)
+        }
+    }
+    for index in 2..4 {
+        n = child(c, child(c, 1, index), 0)
+        while n != 0 {
+            let items = child(c, n, 2)
+            var item = child(c, items, 0)
+            while item != 0 {
+                if findItem(c, items, atom(c, item, 1)) != item {
+                    if index == 2 { pendingError(c, "duplicate field in record " + atom(c, n, 1)) }
+                    else { pendingError(c, "duplicate variant in enum " + atom(c, n, 1)) }
+                }
+                item = sibling(c, item)
+            }
+            n = sibling(c, n)
+        }
+    }
+    n = child(c, child(c, 1, 11), 0)
+    while n != 0 {
+        let name = atom(c, n, 1)
+        let previous = number(c, "fn:" + name)
+        if tag(c, previous) == "ExternDecl" { pendingError(c, "duplicate extern declaration") }
+        else if previous != 0 { pendingError(c, "extern " + name + " conflicts with a LanFlow function") }
+        mark(c, "fn:" + name, n)
+        var param = child(c, child(c, n, 2), 0)
+        while param != 0 {
+            let ty = typeAt(c, param, 2)
+            if !ffiType(ty) || ty == "Unit" { pendingError(c, "extern " + name + " parameter " + atom(c, param, 1) + " has non-FFI type " + ty) }
+            param = sibling(c, param)
+        }
+        let result = typeAt(c, n, 3)
+        if !ffiType(result) { pendingError(c, "extern " + name + " returns non-FFI type " + result) }
+        n = sibling(c, n)
+    }
+    for index in [1, 8, 9] {
+        n = child(c, child(c, 1, index), 0)
+        while n != 0 && c.facts["!"] == "" {
+            if index == 8 {
+                var m = child(c, child(c, n, 3), 0)
+                while m != 0 { checkBody(c, m) m = sibling(c, m) }
+            } else { checkBody(c, n) }
+            n = sibling(c, n)
+        }
+    }
+    if c.facts["!"] != "" { return c.facts["!"] }
+    resolveEffects(c)
+    if c.facts["!"] != "" { return c.facts["!"] }
+    return fact(c, "pending")
+}
+
+// Persistent loan lists. Forking a block or a call only copies its head.
+// Each origin carries the projection path and whether it came from a parameter.
+record Loans {
+    head: Int32, next: Map<Int32, Int32>, refs: Map<Int32, Text>,
+    roots: Map<Int32, Text>, paths: Map<Int32, Text>, exclusive: Map<Int32, Bool>,
+    params: Int32, returnsRef: Bool, serial: Map<Int32, Int32>
+}
+fn emptyLoans(params: Int32, returnsRef: Bool) -> Loans {
+    return Loans { head: 0, next: Map{0: 0}, refs: Map{0: ""}, roots: Map{0: ""},
+        paths: Map{0: ""}, exclusive: Map{0: false}, params: params, returnsRef: returnsRef, serial: Map{0: 0} }
+}
+fn loanAdd(l: Loans, name: Text, owner: Text, path: Text, exclusive: Bool) -> Loans {
+    var out = l
+    var serial = l.serial
+    let id = serial[0] + 1
+    serial[0] = id
+    var refs = l.refs
+    var roots = l.roots
+    var paths = l.paths
+    var flags = l.exclusive
+    var links = l.next
+    refs[id] = name
+    roots[id] = owner
+    paths[id] = path
+    flags[id] = exclusive
+    links[id] = l.head
+    out.head = id
+    return out
+}
+fn loanFind(l: Loans, name: Text) -> Int32 {
+    var i = l.head
+    while i != 0 {
+        if l.refs[i] == name { return i }
+        i = l.next[i]
+    }
+    return 0
+}
+fn segmentEnd(path: Text, start: Int32) -> Int32 {
+    var i = start
+    while i < text_len(path) && text_byte_at(path, i) != 47 { i = i + 1 }
+    return i
+}
+fn overlap(a: Text, b: Text) -> Bool {
+    var i = 0
+    var j = 0
+    while i < text_len(a) && j < text_len(b) {
+        let x = segmentEnd(a, i)
+        let y = segmentEnd(b, j)
+        let u = text_slice(a, i, x)
+        let v = text_slice(b, j, y)
+        if u != "*" && v != "*" && u != v { return false }
+        i = x + 1
+        j = y + 1
+    }
+    return true
+}
+record Place { owner: Text, path: Text }
+fn placeOf(c: Checker, l: Loans, n: Int32, resolve: Bool) -> Place {
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    if kind == "NameExpr" {
+        let name = c.words[a]
+        if resolve {
+            let id = loanFind(l, name)
+            if id != 0 && text_byte_at(l.roots[id], 0) != 35 {
+                var j = l.next[id]
+                while j != 0 {
+                    if l.refs[j] == name { return Place { owner: name, path: "" } }
+                    j = l.next[j]
+                }
+                return Place { owner: l.roots[id], path: l.paths[id] }
+            }
+        }
+        return Place { owner: name, path: "" }
+    }
+    if kind == "BorrowExpr" || kind == "DerefExpr" { return placeOf(c, l, a, resolve) }
+    if kind == "FieldExpr" || kind == "IndexExpr" {
+        var p = placeOf(c, l, a, resolve)
+        var field = atom(c, n, 2)
+        if kind == "IndexExpr" { field = "*" }
+        p.path = p.path + field + "/"
+        return p
+    }
+    return Place { owner: "", path: "" }
+}
+fn loanAccess(c: Checker, l: Loans, owner: Text, path: Text, action: Text) -> Unit {
+    var i = l.head
+    while i != 0 {
+        if l.roots[i] == owner && overlap(l.paths[i], path) {
+            if action == "exclusive" || action == "shared" {
+                if action == "exclusive" || l.exclusive[i] { reject(c, "cannot borrow already borrowed binding " + owner) }
+            } else if action != "read" || l.exclusive[i] { reject(c, "cannot " + action + " borrowed binding " + owner) }
+        }
+        i = l.next[i]
+    }
+}
+fn inferred(c: Checker, n: Int32) -> Text { return fact(c, "ty" + int_to_text(n)) }
+fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
+    var out = acc
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    if kind == "BorrowExpr" {
+        var p = placeOf(c, l, a, true)
+        if p.owner == "" { p.owner = "#" + int_to_text(n) p.path = "" }
+        return loanAdd(out, "", p.owner, p.path, force || c.words[b] == "true")
+    }
+    if kind == "NameExpr" {
+        var i = l.head
+        while i != 0 {
+            if l.refs[i] == c.words[a] { out = loanAdd(out, "", l.roots[i], l.paths[i], force || l.exclusive[i]) }
+            i = l.next[i]
+        }
+    } else if kind == "IfExpr" {
+        out = origins(c, l, b, out, force)
+        out = origins(c, l, child(c, n, 3), out, force)
+    } else if kind == "MatchExpr" {
+        var arm = child(c, b, 0)
+        while arm != 0 {
+            out = origins(c, l, child(c, arm, 2), out, force)
+            arm = sibling(c, arm)
+        }
+    } else if kind == "CallExpr" && isRef(inferred(c, n)) {
+        var arg = child(c, b, 0)
+        while arg != 0 {
+            out = origins(c, l, arg, out, force || baseType(inferred(c, n)) == "MutRef")
+            arg = sibling(c, arg)
+        }
+    }
+    return out
+}
+fn loanFilter(c: Checker, l: Loans, removeName: Text, prefix: Text, point: Int32) -> Loans {
+    var out = l
+    out.head = 0
+    var i = l.head
+    while i != 0 {
+        let name = l.refs[i]
+        if name != removeName && (point == 0 || number(c, prefix + name) >= point) {
+            out = loanAdd(out, name, l.roots[i], l.paths[i], l.exclusive[i])
+        }
+        i = l.next[i]
+    }
+    return out
+}
+fn registerLoans(c: Checker, l: Loans, list: Loans, name: Text, replace: Bool, sequential: Bool) -> Loans {
+    if list.head == 0 { return l }
+    var out = l
+    if replace { out = loanFilter(c, l, name, "", 0) }
+    var prior = out
+    var i = list.head
+    while i != 0 {
+        var mode = "shared"
+        if list.exclusive[i] { mode = "exclusive" }
+        loanAccess(c, prior, list.roots[i], list.paths[i], mode)
+        out = loanAdd(out, name, list.roots[i], list.paths[i], list.exclusive[i])
+        if sequential { prior = out }
+        i = list.next[i]
+    }
+    return out
+}
+fn escapeLoan(c: Checker, l: Loans, owner: Text) -> Unit {
+    if owner == "" || text_byte_at(owner, 0) == 35 { reject(c, "cannot return reference to temporary value") }
+    else if !map_contains(c.ids, "param" + int_to_text(l.params) + ":" + owner) { reject(c, "cannot return reference to local variable " + owner) }
+}
+fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
+    if c.words[n] != "(" || c.facts["!"] != "" { return }
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    if escape {
+        if kind == "DerefExpr" || (kind == "CallExpr" && !l.returnsRef) { return }
+        if (kind == "FieldExpr" || kind == "IndexExpr") && !l.returnsRef && !isRef(inferred(c, n)) { return }
+        if kind == "BorrowExpr" { let p = placeOf(c, l, a, false) escapeLoan(c, l, p.owner) return }
+        if kind == "NameExpr" {
+            var i = l.head
+            while i != 0 {
+                if l.refs[i] == c.words[a] { escapeLoan(c, l, l.roots[i]) }
+                i = l.next[i]
+            }
+            return
+        }
+    } else {
+        if kind == "NameExpr" { loanAccess(c, l, c.words[a], "", "read") return }
+        if kind == "BorrowExpr" && allow { return }
+        if kind == "DerefExpr" || kind == "FieldExpr" {
+            if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 { return }
+            if kind == "FieldExpr" {
+                let p = placeOf(c, l, n, true)
+                if p.owner != "" { loanAccess(c, l, p.owner, p.path, "read") return }
+            }
+        }
+        if kind == "CallExpr" {
+            if tag(c, a) != "NameExpr" && tag(c, a) != "FieldExpr" { loanExpr(c, l, a, false, false) }
+            var temp = l
+            var arg = child(c, b, 0)
+            while arg != 0 {
+                var empty = l
+                empty.head = 0
+                let list = origins(c, l, arg, empty, false)
+                loanExpr(c, temp, arg, list.head != 0, false)
+                temp = registerLoans(c, temp, list, "#arg", false, true)
+                arg = sibling(c, arg)
+            }
+            let value = child(c, b, 1)
+            if tag(c, a) == "NameExpr" && atom(c, a, 1) == "send" && tag(c, value) == "NameExpr" {
+                loanAccess(c, temp, atom(c, value, 1), "", "move")
+            }
+            return
+        }
+        if kind == "IfExpr" || kind == "MatchExpr" {
+            loanExpr(c, l, a, false, false)
+            if kind == "IfExpr" {
+                loanExpr(c, l, b, allow, false)
+                loanExpr(c, l, child(c, n, 3), allow, false)
+            } else {
+                var arm = child(c, b, 0)
+                while arm != 0 {
+                    loanExpr(c, l, child(c, arm, 2), allow, false)
+                    arm = sibling(c, arm)
+                }
+            }
+            return
+        }
+    }
+    var k = child(c, n, 0)
+    while k != 0 { loanExpr(c, l, k, false, escape) k = sibling(c, k) }
+}
+
+fn loanStatement(c: Checker, l: Loans, n: Int32) -> Loans {
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let d = child(c, n, 3)
+    if kind == "ParallelForStmt" { return loanStatement(c, l, b) }
+    if kind == "LetStmt" || kind == "AssignStmt" {
+        var value = d
+        let replace = kind == "AssignStmt"
+        if replace {
+            loanAccess(c, l, c.words[a], "", "write")
+            value = b
+        }
+        loanExpr(c, l, value, !replace || tag(c, value) == "BorrowExpr", false)
+        var empty = l
+        empty.head = 0
+        return registerLoans(c, l, origins(c, l, value, empty, false), c.words[a], replace, false)
+    }
+    if kind == "ReturnStmt" { loanExpr(c, l, a, false, true) }
+    if kind == "ReturnStmt" || kind == "ExprStmt" { loanExpr(c, l, a, false, false) }
+    if kind == "DerefAssignStmt" {
+        loanExpr(c, l, a, false, false)
+        if tag(c, a) == "NameExpr" {
+            var i = l.head
+            while i != 0 {
+                if l.refs[i] == atom(c, a, 1) && !l.exclusive[i] { reject(c, "cannot assign through immutable reference") }
+                i = l.next[i]
+            }
+        }
+        loanExpr(c, l, b, false, false)
+    }
+    if kind == "IndexAssignStmt" || kind == "FieldAssignStmt" {
+        if kind == "IndexAssignStmt" { loanExpr(c, l, child(c, a, 2), false, false) }
+        let obj = child(c, a, 1)
+        if tag(c, obj) == "DerefExpr" { loanExpr(c, l, obj, false, false) }
+        else {
+            let p = placeOf(c, l, a, true)
+            if p.owner != "" { loanAccess(c, l, p.owner, p.path, "write") }
+        }
+        loanExpr(c, l, b, false, false)
+    }
+    if kind == "WhileStmt" || kind == "IfStmt" || kind == "MatchStmt" { loanExpr(c, l, a, false, false) }
+    if kind == "ForStmt" || kind == "DoWhileStmt" { loanExpr(c, l, b, false, false) }
+    if kind == "MatchStmt" || kind == "SelectStmt" {
+        var arms = b
+        var index = 2
+        if kind == "SelectStmt" { arms = a index = 3 }
+        var arm = child(c, arms, 0)
+        while arm != 0 {
+            loanBlock(c, l, child(c, arm, index))
+            arm = sibling(c, arm)
+        }
+    }
+    for i in 1..4 {
+        let body = child(c, n, i)
+        if tag(c, body) == "Block" { loanBlock(c, l, body) }
+    }
+    return l
+}
+fn loanBlock(c: Checker, initial: Loans, body: Int32) -> Unit {
+    // Last-use indices let each block retire loans before its next statement.
+    let prefix = "last" + int_to_text(body) + ":"
+    for i in body..c.jump[body] {
+        if c.words[i] == "NameExpr" && c.words[i - 1] == "(" { mark(c, prefix + c.words[i + 1], i) }
+    }
+    var l = initial
+    var n = child(c, child(c, body, 1), 0)
+    while n != 0 && c.facts["!"] == "" {
+        if l.head != 0 { l = loanFilter(c, l, "", prefix, n) }
+        l = loanStatement(c, l, n)
+        n = sibling(c, n)
+    }
+}
+fn loanFunction(c: Checker, n: Int32) -> Unit {
+    var body = child(c, n, 4)
+    var params = child(c, n, 2)
+    var returnsRef = false
+    if tag(c, n) == "StageDecl" { body = child(c, n, 5) params = 0 }
+    else { returnsRef = isRef(typeAt(c, n, 3)) }
+    for i in body..c.jump[body] {
+        if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
+            var p = child(c, params, 0)
+            while p != 0 {
+                mark(c, "param" + int_to_text(params) + ":" + atom(c, p, 1), 1)
+                p = sibling(c, p)
+            }
+            loanBlock(c, emptyLoans(params, returnsRef), body)
+            return
+        }
+    }
+}
+fn checkLoans(c: Checker) -> Text {
+    for index in [1, 8, 9] {
+        var n = child(c, child(c, 1, index), 0)
+        while n != 0 && c.facts["!"] == "" {
+            if index == 8 {
+                var m = child(c, child(c, n, 3), 0)
+                while m != 0 { loanFunction(c, m) m = sibling(c, m) }
+            } else { loanFunction(c, n) }
+            n = sibling(c, n)
+        }
+    }
+    return c.facts["!"]
+}
+
+// Memory-form SSA. Each expression defines one fresh immutable value.
+// Addressable locals and join slots are separate from value temporaries.
+record Emitter { c: Checker, lines: Map<Int32, Text>, counters: Map<Text, Int32>, types: Map<Text, Text>, instance: Int32 }
+fn lineOut(e: Emitter, code: Text) -> Unit {
+    var counts = e.counters
+    var lines = e.lines
+    let i = counts["line"]
+    lines[i] = code
+    counts["line"] = i + 1
+}
+fn fresh(e: Emitter) -> Text {
+    var counts = e.counters
+    let i = counts["id"]
+    counts["id"] = i + 1
+    return "v" + int_to_text(i)
+}
+fn tempValue(e: Emitter, rhs: Text) -> Text {
+    let id = fresh(e)
+    lineOut(e, "const BV " + id + "=" + rhs + "; (void)" + id + ";")
+    return id
+}
+// Only address-taken bindings need stable cells. A function id distinguishes
+// unrelated parameters and locals with the same spelling in other functions.
+fn prepareCells(e: Emitter, n: Int32) -> Unit {
+    let c = e.c
+    var counters = e.counters
+    counters["function"] = n
+    let body = child(c, n, 4)
+    for i in body..c.jump[body] {
+        if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
+            let root = rootNode(c, child(c, i - 1, 1))
+            if tag(c, root) == "NameExpr" { mark(c, "cell:" + atom(c, root, 1), n) }
+        }
+    }
+}
+fn needsCell(e: Emitter, name: Text) -> Bool {
+    return number(e.c, "cell:" + name) == e.counters["function"]
+}
+fn bindingRead(e: Emitter, name: Text) -> Text {
+    if needsCell(e, name) { return "b_load(x_" + name + ")" }
+    return "x_" + name
+}
+fn bindingWrite(e: Emitter, name: Text, value: Text) -> Unit {
+    if needsCell(e, name) { lineOut(e, "b_store(x_" + name + "," + value + ");") }
+    else { lineOut(e, "x_" + name + "=" + value + ";") }
+}
+fn emitObject(e: Emitter, n: Int32) -> Text {
+    let value = emitValue(e, n)
+    if isRef(concrete(e, n)) { return tempValue(e, "b_load(" + value + ")") }
+    return value
+}
+fn emitAddress(e: Emitter, n: Int32, mode: Text) -> Text {
+    let c = e.c
+    let kind = tag(c, n)
+    let obj = child(c, n, 1)
+    if kind == "NameExpr" {
+        let name = c.words[obj]
+        if !needsCell(e, name) { return unsupported(e, "unaddressable binding " + name) }
+        return tempValue(e, "b_access(x_" + name + "," + mode + ")")
+    }
+    if kind == "DerefExpr" {
+        let refValue = emitValue(e, obj)
+        return tempValue(e, "b_access(" + refValue + "," + mode + ")")
+    }
+    if kind == "FieldExpr" {
+        var parent = ""
+        if isRef(concrete(e, obj)) { parent = emitValue(e, obj) }
+        else { parent = emitAddress(e, obj, mode) }
+        let field = projection(e, obj, atom(c, n, 2))
+        return tempValue(e, "b_member_ref(" + parent + "," + field + "," + mode + ")")
+    }
+    if kind == "IndexExpr" {
+        let container = emitObject(e, obj)
+        let index = emitValue(e, child(c, n, 2))
+        return tempValue(e, "b_index_ref(" + container + "," + index + "," + mode + ")")
+    }
+    if mode == "1" { return unsupported(e, "mutable temporary") }
+    let value = emitValue(e, n)
+    return tempValue(e, "b_access(b_cell(" + value + "),0)")
+}
+
+fn slot(e: Emitter, name: Text, value: Text) -> Unit {
+    if needsCell(e, name) {
+        lineOut(e, "BV x_" + name + "=b_cell(" + value + "); (void)x_" + name + ";")
+        return
+    }
+    lineOut(e, "BV x_" + name + "=" + value + "; (void)x_" + name + ";")
+}
+fn unsupported(e: Emitter, what: Text) -> Text {
+    reject(e.c, "bootstrap backend does not support " + what)
+    return "bi(0)"
+}
+fn fieldIndex(c: Checker, list: Int32, field: Text) -> Int32 {
+    var item = child(c, list, 0)
+    var index = 0
+    while item != 0 {
+        if atom(c, item, 1) == field { return index }
+        index = index + 1
+        item = sibling(c, item)
+    }
+    reject(c, "unknown projection " + field)
+    return 0
+}
+fn projection(e: Emitter, obj: Int32, field: Text) -> Text {
+    let c = e.c
+    let decl = number(c, "record:" + baseType(targetType(concrete(e, obj))))
+    return int_to_text(fieldIndex(c, child(c, decl, 2), field))
+}
+fn emitBinary(e: Emitter, n: Int32) -> Text {
+    let c = e.c
+    let a = child(c, n, 1)
+    let op = atom(c, n, 2)
+    let left = emitValue(e, a)
+    if op == "&&" || op == "||" {
+        let join = fresh(e)
+        lineOut(e, "BV " + join + "=" + left + ";")
+        var test = left + ".i"
+        if op == "||" { test = "!" + test }
+        lineOut(e, "if(" + test + "){")
+        let rhs = emitValue(e, child(c, n, 3))
+        lineOut(e, join + "=" + rhs + ";}")
+        return tempValue(e, join)
+    }
+    let right = emitValue(e, child(c, n, 3))
+    if power(op) <= 4 {
+        let ty = concrete(e, a)
+        if ty != "Text" && ty != "Bytes" && ty != "Int32" && ty != "Bool" { return unsupported(e, "comparison of " + ty) }
+        return tempValue(e, "bb(b_cmp(" + left + "," + right + ")" + op + "0)")
+    }
+    if op == "+" && concrete(e, n) == "Text" { return tempValue(e, "b_concat(" + left + "," + right + ")") }
+    if op == "/" || op == "%" {
+        var rem = "0"
+        if op == "%" { rem = "1" }
+        return tempValue(e, "b_div(" + left + "," + right + "," + rem + ")")
+    }
+    if op == "<<" || op == ">>" { return unsupported(e, "shift") }
+    return tempValue(e, "bi((int32_t)((uint32_t)" + left + ".i" + op + "(uint32_t)" + right + ".i))")
+}
+fn emitGroup(e: Emitter, items: Int32, kind: Text, fields: Int32, variant: Int32) -> Text {
+    let c = e.c
+    let builder = fresh(e)
+    var i = 0
+    if variant >= 0 { i = 1 }
+    lineOut(e, "BV " + builder + "=b_group(" + kind + "," + int_to_text(arity(c, items) + i) + ");")
+    if variant >= 0 { lineOut(e, builder + ".items[0]=bi(" + int_to_text(variant) + ");") }
+    var k = child(c, items, 0)
+    while k != 0 {
+        var value = k
+        if fields != 0 {
+            i = fieldIndex(c, fields, tag(c, k))
+            value = child(c, k, 1)
+        }
+        let item = emitValue(e, value)
+        lineOut(e, builder + ".items[" + int_to_text(i) + "]=" + item + ";")
+        i = i + 1
+        k = sibling(c, k)
+    }
+    return tempValue(e, builder)
+}
+fn emitVariant(e: Emitter, callee: Int32, args: Int32) -> Text {
+    let c = e.c
+    let name = atom(c, child(c, callee, 1), 1)
+    let decl = number(c, "enum:" + name)
+    if decl == 0 { return unsupported(e, "method calls") }
+    let variant = fieldIndex(c, child(c, decl, 2), atom(c, callee, 2))
+    return emitGroup(e, args, "B_ENUM", 0, variant)
+}
+fn concrete(e: Emitter, n: Int32) -> Text {
+    let ty = inferred(e.c, n)
+    if e.instance == 0 { return ty }
+    return subst(ty, e.types)
+}
+// Reserve an ID before emitting the body, so recursive calls reuse it.
+fn instanceName(e: Emitter, decl: Int32, args: Int32) -> Text {
+    let c = e.c
+    let params = child(c, decl, 5)
+    let count = arity(c, params)
+    if count == 0 { return "f_" + atom(c, decl, 1) }
+    var key = "spec:" + int_to_text(decl)
+    var types = Map{"#": ""}
+    for i in 0..count {
+        let param = atom(c, params, i)
+        let actual = fact(c, "actual:" + int_to_text(args) + ":" + param)
+        if actual == "" { return unsupported(e, "unresolved generic parameter " + param) }
+        let ty = subst(actual, e.types)
+        if text_len(ty) > 4096 { return unsupported(e, "excessive generic type size") }
+        types[param] = ty
+        key = key + ":" + ty
+    }
+    var queue = e.counters
+    if !map_contains(queue, key) {
+        let id = queue["count"] + 1
+        if id > 1024 { return unsupported(e, "more than 1024 generic instances") }
+        queue[key] = id
+        queue["count"] = id
+        queue["decl:" + int_to_text(id)] = decl
+        for i in 0..count {
+            let param = atom(c, params, i)
+            save(c, "inst:" + int_to_text(id) + ":" + param, types[param])
+        }
+    }
+    return "g_" + int_to_text(queue[key]) + "_" + atom(c, decl, 1)
+}
+fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
+    let c = e.c
+    if tag(c, callee) == "FieldExpr" { return emitVariant(e, callee, args) }
+    let name = atom(c, callee, 1)
+    var target = "f_" + name
+    if intrinsic(name) != "" {
+        if !text_contains(" print len some none ok err is_ok is_some unwrap file_cap read_file write_file program_args int_to_text text_len text_byte_at text_contains text_slice bytes_from_text bytes_at bytes_len bytes_slice text_from_utf8 map_get map_contains ", " " + name + " ") {
+            return unsupported(e, "builtin " + name)
+        }
+        target = "b_" + name
+    } else if tag(c, callee) != "NameExpr" || number(c, "fn:" + name) == 0 { return unsupported(e, "indirect call") }
+    else { target = instanceName(e, number(c, "fn:" + name), args) }
+    var values = ""
+    var k = child(c, args, 0)
+    while k != 0 {
+        if name == "print" {
+            let ty = concrete(e, k)
+            if ty != "Int32" && ty != "Bool" && ty != "Text" { return unsupported(e, "print of " + ty) }
+        }
+        values = appendType(values, emitValue(e, k))
+        k = sibling(c, k)
+    }
+    return tempValue(e, target + "(" + values + ")")
+}
+// Preserve LanFlow escape semantics and keep C trigraphs out of literals.
+fn literalC(word: Text) -> Text {
+    var out = "\""
+    var begin = 1
+    var i = 1
+    while i < text_len(word) - 1 {
+        let b = text_byte_at(word, i)
+        if b == 92 {
+            let esc = text_byte_at(word, i + 1)
+            if esc != 110 && esc != 116 && esc != 114 && esc != 34 && esc != 92 && esc != 63 {
+                out = out + text_slice(word, begin, i)
+                begin = i + 1
+            }
+            i = i + 1
+        } else if b == 63 {
+            out = out + text_slice(word, begin, i) + "\\?"
+            begin = i + 1
+        }
+        i = i + 1
+    }
+    return out + text_slice(word, begin, text_len(word))
+}
+fn emitValue(e: Emitter, n: Int32) -> Text {
+    let c = e.c
+    if c.facts["!"] != "" || c.words[n] == "~" { return "bi(0)" }
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let word = c.words[a]
+    let ty = baseType(concrete(e, n))
+    if ty == "UInt8" || ty == "UInt16" || ty == "UInt32" || ty == "UInt64" || ty == "Float64" || ty == "Char" { return unsupported(e, ty) }
+    if kind == "IntLiteral" { return tempValue(e, "b_num(\"" + word + "\")") }
+    if kind == "StringLiteral" {
+        if text_contains(word, "\n") || text_contains(word, "\r") { return unsupported(e, "multiline literal") }
+        return tempValue(e, "bt(" + literalC(word) + ")")
+    }
+    if kind == "BoolLiteral" {
+        if word == "true" { return tempValue(e, "bb(1)") }
+        return tempValue(e, "bb(0)")
+    }
+    if kind == "NameExpr" { return tempValue(e, bindingRead(e, word)) }
+    if kind == "BorrowExpr" {
+        var mode = "0"
+        if c.words[b] == "true" { mode = "1" }
+        return emitAddress(e, a, mode)
+    }
+    if kind == "DerefExpr" {
+        let operand = emitValue(e, a)
+        return tempValue(e, "b_load(" + operand + ")")
+    }
+    if kind == "CallExpr" { return emitCall(e, a, b) }
+    if kind == "BinaryExpr" { return emitBinary(e, n) }
+    if kind == "UnaryExpr" {
+        let operand = emitValue(e, b)
+        if word == "!" { return tempValue(e, "bb(!" + operand + ".i)") }
+        return tempValue(e, "bi((int32_t)(0u-(uint32_t)" + operand + ".i))")
+    }
+    if kind == "FieldExpr" {
+        if tag(c, a) == "NameExpr" && number(c, "enum:" + atom(c, a, 1)) != 0 { return emitVariant(e, n, 0) }
+        let obj = emitObject(e, a)
+        return tempValue(e, "b_field(" + obj + "," + projection(e, a, c.words[b]) + ")")
+    }
+    if kind == "IndexExpr" {
+        let obj = emitObject(e, a)
+        let index = emitValue(e, b)
+        return tempValue(e, "b_at(" + obj + "," + index + ")")
+    }
+    if kind == "ArrayLiteral" { return emitGroup(e, a, "B_ARRAY", 0, -1) }
+    if kind == "RecordLiteral" {
+        let decl = number(c, "record:" + word)
+        return emitGroup(e, b, "B_RECORD", child(c, decl, 2), -1)
+    }
+    if kind == "MapLiteral" {
+        let keyType = typeArg(concrete(e, n), 0)
+        if keyType != "Text" && keyType != "Int32" && keyType != "Bool" && keyType != "Any" { return unsupported(e, "map key " + keyType) }
+        let obj = tempValue(e, "b_map()")
+        var k = child(c, a, 0)
+        while k != 0 {
+            let key = emitValue(e, child(c, k, 0))
+            let value = emitValue(e, child(c, k, 1))
+            lineOut(e, "b_put(" + obj + "," + key + "," + value + ");")
+            k = sibling(c, k)
+        }
+        return obj
+    }
+    if kind == "IfExpr" {
+        let cond = emitValue(e, a)
+        let join = fresh(e)
+        lineOut(e, "BV " + join + ";if(" + cond + ".i){")
+        let yes = emitValue(e, b)
+        lineOut(e, join + "=" + yes + ";}else{")
+        let no = emitValue(e, child(c, n, 3))
+        lineOut(e, join + "=" + no + ";}")
+        return tempValue(e, join)
+    }
+    if kind == "MatchExpr" { return emitMatch(e, n, true) }
+    if kind == "TryExpr" {
+        let res = emitValue(e, a)
+        lineOut(e, "if(!b_is_ok(" + res + ").i)return " + res + ";")
+        return tempValue(e, "b_unwrap(" + res + ")")
+    }
+    return unsupported(e, kind)
+}
+
+fn emitMatch(e: Emitter, n: Int32, expr: Bool) -> Text {
+    let c = e.c
+    let subject = child(c, n, 1)
+    let value = emitValue(e, subject)
+    let arms = child(c, n, 2)
+    let bindings = child(c, n, 3)
+    let decl = number(c, "enum:" + baseType(concrete(e, subject)))
+    let join = fresh(e)
+    if expr { lineOut(e, "BV " + join + "=bi(0);") }
+    for i in 0..arity(c, arms) {
+        let arm = child(c, arms, i)
+        let variant = atom(c, arm, 1)
+        let body = child(c, arm, 2)
+        var test = "1"
+        if variant != "_" && tag(c, arm) != "_" {
+            let index = fieldIndex(c, child(c, decl, 2), variant)
+            test = value + ".items[0].i==" + int_to_text(index)
+        }
+        var prefix = ""
+        if i > 0 { prefix = "else " }
+        lineOut(e, prefix + "if(" + test + "){")
+        let list = child(c, bindings, i)
+        for j in 0..arity(c, list) {
+            let name = atom(c, list, j)
+            if name != "_" { slot(e, name, value + ".items[" + int_to_text(j + 1) + "]") }
+        }
+        if expr {
+            let item = emitValue(e, body)
+            lineOut(e, join + "=" + item + ";")
+        } else { emitBlock(e, body) }
+        lineOut(e, "}")
+    }
+    if expr { return tempValue(e, join) }
+    return "bi(0)"
+}
+fn emitStatement(e: Emitter, n: Int32) -> Unit {
+    let c = e.c
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let d = child(c, n, 3)
+    let name = c.words[a]
+    if kind == "LetStmt" {
+        let ty = typeAt(c, n, 2)
+        if unsignedType(ty) { unsupported(e, ty) return }
+        slot(e, name, emitValue(e, d))
+    } else if kind == "AssignStmt" {
+        let value = emitValue(e, b)
+        bindingWrite(e, name, value)
+    } else if kind == "DerefAssignStmt" {
+        let refValue = emitValue(e, a)
+        let value = emitValue(e, b)
+        lineOut(e, "b_store(" + refValue + "," + value + ");")
+    } else if kind == "FieldAssignStmt" {
+        let root = child(c, a, 1)
+        if tag(c, root) == "DerefExpr" || isRef(concrete(e, root)) {
+            let refValue = emitAddress(e, a, "1")
+            let value = emitValue(e, b)
+            lineOut(e, "b_store(" + refValue + "," + value + ");")
+        } else {
+            if tag(c, root) != "NameExpr" { unsupported(e, "nested record writes") return }
+            let obj = atom(c, root, 1)
+            let field = projection(e, root, atom(c, a, 2))
+            let value = emitValue(e, b)
+            bindingWrite(e, obj, "b_with(" + bindingRead(e, obj) + "," + field + "," + value + ")")
+        }
+    } else if kind == "IndexAssignStmt" {
+        let obj = emitObject(e, child(c, a, 1))
+        let key = emitValue(e, child(c, a, 2))
+        let value = emitValue(e, b)
+        lineOut(e, "b_put(" + obj + "," + key + "," + value + ");")
+    } else if kind == "ReturnStmt" {
+        let value = emitValue(e, a)
+        lineOut(e, "return " + value + ";")
+    } else if kind == "ExprStmt" { emitValue(e, a) }
+    else if kind == "IfStmt" {
+        let cond = emitValue(e, a)
+        lineOut(e, "if(" + cond + ".i){")
+        emitBlock(e, b)
+        if tag(c, d) == "Block" { lineOut(e, "}else{") emitBlock(e, d) }
+        lineOut(e, "}")
+    } else if kind == "WhileStmt" {
+        lineOut(e, "for(;;){")
+        let cond = emitValue(e, a)
+        lineOut(e, "if(!" + cond + ".i)break;")
+        emitBlock(e, b)
+        lineOut(e, "}")
+    } else if kind == "ForStmt" {
+        let index = fresh(e)
+        if tag(c, b) == "RangeExpr" {
+            let lo = emitValue(e, child(c, b, 1))
+            let hi = emitValue(e, child(c, b, 2))
+            lineOut(e, "for(int " + index + "=" + lo + ".i;" + index + "<" + hi + ".i;" + index + "++){")
+            slot(e, name, "bi(" + index + ")")
+        } else {
+            let array = emitValue(e, b)
+            lineOut(e, "for(int " + index + "=0;" + index + "<" + array + ".len;" + index + "++){")
+            slot(e, name, array + ".items[" + index + "]")
+        }
+        emitBlock(e, d)
+        lineOut(e, "}")
+    } else if kind == "BreakStmt" { lineOut(e, "break;") }
+    else if kind == "ContinueStmt" { lineOut(e, "continue;") }
+    else if kind == "MatchStmt" { emitMatch(e, n, false) }
+    else { unsupported(e, kind) }
+}
+fn emitBlock(e: Emitter, body: Int32) -> Unit {
+    var item = child(e.c, child(e.c, body, 1), 0)
+    while item != 0 && e.c.facts["!"] == "" {
+        emitStatement(e, item)
+        item = sibling(e.c, item)
+    }
+}
+fn emitFunction(e: Emitter, n: Int32, prototype: Bool) -> Unit {
+    let c = e.c
+    let name = atom(c, n, 1)
+    let params = child(c, n, 2)
+    if e.instance == 0 && arity(c, child(c, n, 5)) > 0 { return }
+    if atom(c, n, 8) == "true" { unsupported(e, "async functions") return }
+    if name == "main" && (arity(c, params) != 0 || (typeAt(c, n, 3) != "Int32" && typeAt(c, n, 3) != "Unit")) {
+        unsupported(e, "main signature") return
+    }
+    var args = ""
+    var p = child(c, params, 0)
+    while p != 0 {
+        args = appendType(args, "BV x_" + atom(c, p, 1))
+        p = sibling(c, p)
+    }
+    if args == "" { args = "void" }
+    var symbol = "f_" + name
+    if e.instance != 0 { symbol = "g_" + int_to_text(e.instance) + "_" + name }
+    let signature = "BV " + symbol + "(" + args + ")"
+    if prototype { lineOut(e, signature + ";") return }
+    prepareCells(e, n)
+    lineOut(e, signature + "{")
+    p = child(c, params, 0)
+    while p != 0 {
+        let param = atom(c, p, 1)
+        if needsCell(e, param) { lineOut(e, "x_" + param + "=b_cell(x_" + param + ");") }
+        lineOut(e, "(void)x_" + param + ";")
+        p = sibling(c, p)
+    }
+    emitBlock(e, child(c, n, 4))
+    lineOut(e, "return bi(0);}")
+}
+fn emitProgram(c: Checker) -> Int32 {
+    let e = Emitter { c: c, lines: Map{0: ""}, counters: Map{"line": 0, "id": 0, "count": 0}, types: Map{"#": ""}, instance: 0 }
+    for index in [5, 7, 8, 9, 10, 11, 12] {
+        let first = child(c, child(c, 1, index), 0)
+        if first != 0 { unsupported(e, tag(c, first)) }
+    }
+    lineOut(e, "#include \"lf_boot.h\"")
+    for passIndex in 0..2 {
+        var f = child(c, child(c, 1, 1), 0)
+        while f != 0 && c.facts["!"] == "" {
+            if number(c, "fn:" + atom(c, f, 1)) != f { unsupported(e, "duplicate function") }
+            emitFunction(e, f, passIndex == 0)
+            f = sibling(c, f)
+        }
+    }
+    // Bodies may enqueue further instances. Print declarations before all bodies.
+    var id = 1
+    while id <= e.counters["count"] && c.facts["!"] == "" {
+        let decl = e.counters["decl:" + int_to_text(id)]
+        let params = child(c, decl, 5)
+        var mapping = Map{"#": ""}
+        for i in 0..arity(c, params) {
+            let param = atom(c, params, i)
+            mapping[param] = fact(c, "inst:" + int_to_text(id) + ":" + param)
+        }
+        let inner = Emitter { c: c, lines: e.lines, counters: e.counters, types: mapping, instance: id }
+        emitFunction(inner, decl, false)
+        id = id + 1
+    }
+    lineOut(e, "int main(int argc,char **argv){b_start(argc,argv);return f_main().i;}")
+    let end = e.counters["line"]
+    for i in 1..(e.counters["count"] + 1) {
+        let proto = Emitter { c: c, lines: e.lines, counters: e.counters, types: e.types, instance: i }
+        emitFunction(proto, e.counters["decl:" + int_to_text(i)], true)
+    }
+    if c.facts["!"] != "" { print("err " + c.facts["!"]) return 1 }
+    print(e.lines[0])
+    for i in end..e.counters["line"] { print(e.lines[i]) }
+    for i in 1..end { print(e.lines[i]) }
+    return 0
+}
+
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
-    if len(args) == 0 { print("usage: lanflow_front <file.lf>") return 2 }
+    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--emit-c]") return 2 }
     let cap: FileCap = file_cap()
     let result: Result<Text, Text> = read_file(cap, args[0])
     if !is_ok(result) { print("err line=1") return 1 }
-    let s: State = parse(unwrap(result))
+    let s = parse(unwrap(result))
     if s.bad != 0 { print("err line=" + int_to_text(s.bad)) return 1 }
+    if len(args) > 1 {
+        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" {
+            let c = indexTree(s.tree)
+            var diagnostic = checkTree(c)
+            if diagnostic == "" && args[1] != "--check" { diagnostic = checkLoans(c) }
+            if diagnostic == "" && args[1] == "--emit-c" { return emitProgram(c) }
+            if diagnostic != "" { print("err " + diagnostic) return 1 }
+            print("ok")
+            return 0
+        }
+        if args[1] != "--ast" { return 2 }
+        print(s.tree)
+        return 0
+    }
     print("ok tokens=" + int_to_text(s.count) + " fns=" + int_to_text(s.fns) + " records=" + int_to_text(s.records) + " enums=" + int_to_text(s.enums) + " pipelines=" + int_to_text(s.pipelines))
     return 0
 }

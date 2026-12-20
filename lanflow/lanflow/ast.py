@@ -81,6 +81,7 @@ class StageDecl(Node):
     capacity: int
     effects: list[str]
     body: "Block"
+    effects_declared: bool = False
 
 
 @dataclass
@@ -137,6 +138,7 @@ class FunctionDecl(Node):
     effects: list[str] = field(default_factory=list)
     constraints: list[tuple[str, str]] = field(default_factory=list)
     is_async: bool = False
+    effects_declared: bool = False
 
 
 @dataclass
@@ -246,6 +248,7 @@ class ForStmt(Stmt):
     name: str
     iterable: "Expr"
     body: Block
+    parallel_owned: tuple[str, ...] = ()
 
 
 @dataclass

@@ -176,11 +176,10 @@ class Parser:
         params = self._parameters()
         self._expect(TokenKind.CAPACITY, "expected capacity in stage")
         capacity = self._expect(TokenKind.INT, "expected integer capacity")
-        effects: list[str] = []
-        if self._match(TokenKind.EFFECTS):
-            effects = self._effect_names()
+        effects_declared = self._match(TokenKind.EFFECTS)
+        effects = self._effect_names() if effects_declared else []
         body = self._block()
-        return StageDecl(keyword.span, name.lexeme, params, int(capacity.lexeme), effects, body)
+        return StageDecl(keyword.span, name.lexeme, params, int(capacity.lexeme), effects, body, effects_declared)
 
     def _effect_names(self) -> list[str]:
         self._expect(TokenKind.LBRACE, "expected { after effects")
@@ -288,15 +287,8 @@ class Parser:
         params = self._parameters()
         self._expect(TokenKind.ARROW, "expected -> return type")
         return_type = self._type_name()
-        effects: list[str] = []
-        if self._match(TokenKind.EFFECTS):
-            self._expect(TokenKind.LBRACE, "expected { after effects")
-            if not self._at(TokenKind.RBRACE):
-                while True:
-                    effects.append(self._expect(TokenKind.IDENT, "expected effect name").lexeme)
-                    if not self._match(TokenKind.COMMA):
-                        break
-            self._expect(TokenKind.RBRACE, "expected } after effects")
+        effects_declared = self._match(TokenKind.EFFECTS)
+        effects = self._effect_names() if effects_declared else []
         constraints: list[tuple[str, str]] = []
         if self._match(TokenKind.WHERE):
             while True:
@@ -310,7 +302,7 @@ class Parser:
                 if not self._match(TokenKind.COMMA):
                     break
         body = self._block()
-        return FunctionDecl(keyword.span, name.lexeme, params, return_type, body, type_params, effects, constraints, is_async)
+        return FunctionDecl(keyword.span, name.lexeme, params, return_type, body, type_params, effects, constraints, is_async, effects_declared)
 
     def _type_name(self) -> TypeName:
         if self._match(TokenKind.AMP):
@@ -346,6 +338,24 @@ class Parser:
         return Block(start.span, statements)
 
     def _statement(self):
+        if self._at(TokenKind.IDENT) and self.tokens[self.index].lexeme == "parallel":
+            look = [t.kind for t in self.tokens[self.index+1:self.index+5]]
+            explicit = look == [TokenKind.LPAREN, TokenKind.INT, TokenKind.RPAREN, TokenKind.FOR]
+            if explicit or look[:1] == [TokenKind.FOR]:
+                from .parallel import lower_parallel
+                prefix = f"__lf_parallel_{self.index}_"
+                while any(t.lexeme.startswith(prefix) for t in self.tokens):
+                    prefix += "_"
+                self._advance()
+                workers = 8
+                if explicit:
+                    self._advance()
+                    workers = self._prefix().value
+                    self._expect(TokenKind.RPAREN, "expected )")
+                loop = self._statement()
+                result = lower_parallel(loop, workers, prefix)
+                result.parallel_syntax = (loop, workers if explicit else None)
+                return result
         if self._match(TokenKind.LET, TokenKind.VAR, TokenKind.CONST):
             keyword = self.previous
             name = self._expect(TokenKind.IDENT, "expected variable name")

@@ -183,6 +183,68 @@ fn main() -> Int32 {
 }
 """
 
+def _large_soa_source():
+    # A period of 16 distinct records keeps the checked-in source small.
+    fields = ", ".join(f"k{j}: Int32" for j in range(14))
+    bindings = []
+    for i in range(16):
+        cold = ", ".join(f"k{j}: seed + {i + j}" for j in range(14))
+        bindings.append(f"let p{i} = Particle {{ {cold}, weight: seed + {i}, bias: {i % 8} }}")
+    items = ", ".join([f"p{i}" for i in range(16)] * 6250)
+    return f"""
+record Particle {{ {fields}, weight: Int32, bias: Int32 }}
+fn scan(seed: Int32) -> Int32 {{
+    {chr(10).join(bindings)}
+    let particles: Array<Particle> = [{items}]
+    var total: Int32 = 0
+    for r in 0..128 {{
+        let mask = r & 15
+        for i in 0..len(particles) {{
+            let row = particles[i]
+            total = total + (row.weight ^ mask) + row.bias
+        }}
+    }}
+    return total
+}}
+fn main() -> Int32 {{
+    print(scan(0))
+    return 0
+}}
+"""
+
+
+def measure_large_soa(gcc, runs=9):
+    """Same O2 SSA pipeline and O3 compiler, toggling only the layout pass."""
+    from lanflow.ssa_backend import emit_c11_from_ssa
+    source = _large_soa_source()
+    expected = 100000 * 128 * 11
+    samples = {"aos": [], "soa": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        binaries = {}
+        for mode in samples:
+            code = emit_c11_from_ssa(check_source(source), auto_soa=mode == "soa")
+            if ("_soa_block_" in code) != (mode == "soa"):
+                raise RuntimeError(f"unexpected W5 {mode} layout")
+            c = Path(tmp) / f"{mode}.c"
+            c.write_text(code, encoding="utf-8")
+            binaries[mode] = c.with_suffix(".exe")
+            subprocess.run([gcc, "-std=c11", "-O3", "-Wall", "-Werror", str(c),
+                            "-o", str(binaries[mode])], check=True, timeout=90)
+        for turn in range(runs + 1):
+            for mode in (list(samples) if turn % 2 else list(reversed(samples))):
+                start = time.perf_counter()
+                result = subprocess.run([str(binaries[mode])], capture_output=True, check=True, timeout=30)
+                elapsed = (time.perf_counter() - start) * 1000
+                if result.stdout.strip() != str(expected).encode():
+                    raise RuntimeError(f"W5 {mode} checksum mismatch: {result.stdout!r}")
+                if turn:
+                    samples[mode].append(elapsed)
+    medians = {name: round(statistics.median(values), 3) for name, values in samples.items()}
+    return {"elements": 100000, "passes": 128, "runs": runs, "checksum": expected,
+            "median_ms": medians, "speedup": round(medians["aos"] / medians["soa"], 3)}
+
+
+
 W5_AUTOSOA_SOURCE = _make_big_record_soa_source()
 
 W6_STACK_ARRAY_SOURCE = """
@@ -266,8 +328,9 @@ fn main() -> Int32 {
 """
 
 
-def _compile_and_bench_c11(source: str, gcc: str, runs: int = 5, via_ssa: bool = False, optimize: int = 2) -> dict | None:
-    c_src = emit_c11_ssa_source(source, optimize=optimize) if via_ssa else emit_c11_source(source)
+def _compile_and_bench_c11(source: str, gcc: str, runs: int = 5, via_ssa: bool = False, optimize: int = 2, *, fuse_stages: bool | None = None) -> dict | None:
+    options = {} if fuse_stages is None else {"fuse_stages": fuse_stages}
+    c_src = emit_c11_ssa_source(source, optimize=optimize, **options) if via_ssa else emit_c11_source(source)
     c_src = c_src.replace("int32_t main(void) {", "int main(void) {").replace("int32_t main(void);", "int main(void);")
     with tempfile.TemporaryDirectory() as td:
         c_path = Path(td) / "bench.c"
@@ -290,6 +353,59 @@ def _compile_and_bench_c11(source: str, gcc: str, runs: int = 5, via_ssa: bool =
             "exit_code": last.returncode,
             "stdout": last.stdout.strip(),
         }
+
+
+def measure_llvm_map(cc, runs=9, *, runtime=None):
+    """Measure the C ABI directly, including process startup, without LLVM compile time."""
+    from lanflow.llvm_rt import LLVM_RUNTIME_C
+    if runtime is None:
+        runtime = LLVM_RUNTIME_C
+    probe = r"""
+int main(void) {
+    LFMap *m = lf_llvm_map_new(0, sizeof(int32_t));
+    for (int32_t i = 0; i < 100000; ++i) {
+        int32_t v = i + 3;
+        lf_llvm_map_set(m, &i, &v);
+    }
+    for (int32_t i = 0; i < 100000; ++i) {
+        int32_t v = i + 7;
+        lf_llvm_map_set(m, &i, &v);
+    }
+    int64_t sum = 0;
+    for (int32_t i = 99999; i >= 0; --i) {
+        int32_t v;
+        if (!lf_llvm_map_get(m, &i, &v) || v != i + 7) return 1;
+        sum += v;
+    }
+    if (lf_llvm_map_len(m) != 100000) return 2;
+    printf("%lld %zu\n", (long long)sum, allocation_count);
+    return 0;
+}
+"""
+    marker = "static void *lf_alloc(size_t n) {"
+    if runtime.count(marker) != 1:
+        raise RuntimeError("LLVM allocation instrumentation unavailable")
+    code = runtime.replace(marker, "static size_t allocation_count;\n" + marker + " ++allocation_count;")
+    with tempfile.TemporaryDirectory() as tmp:
+        c = Path(tmp) / "map.c"
+        exe = c.with_suffix(".exe")
+        c.write_text(code + probe, encoding="utf-8")
+        flags = [] if sys.platform == "win32" else ["-pthread"]
+        subprocess.run([cc, "-std=c11", "-O3", "-Wall", "-Werror", *flags, str(c),
+                        "-o", str(exe)], check=True, timeout=90)
+        times = []
+        for turn in range(runs + 1):
+            start = time.perf_counter()
+            out = subprocess.check_output([exe], timeout=30)
+            elapsed = (time.perf_counter() - start) * 1000
+            checksum, allocations = map(int, out.split())
+            if checksum != 5000650000:
+                raise RuntimeError(f"LLVM map checksum mismatch: {checksum}")
+            if turn:
+                times.append(elapsed)
+    return {"keys": 100000, "runs": runs, "checksum": checksum, "allocations": allocations,
+            "median_ms": round(statistics.median(times), 3)}
+
 
 
 def main() -> int:
@@ -328,12 +444,17 @@ def main() -> int:
         report["W5_aos_bigrecord_64_O3"] = _compile_and_bench_c11(W5_AUTOSOA_SOURCE, gcc, runs=5, via_ssa=False)
         report["W5_ssa_opt1_aos_64_O3"] = _compile_and_bench_c11(W5_AUTOSOA_SOURCE, gcc, runs=5, via_ssa=True, optimize=1)
         report["W5_ssa_opt2_autosoa_64_O3"] = _compile_and_bench_c11(W5_AUTOSOA_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
+        report["W5_soa_large_100k_O3"] = measure_large_soa(gcc)
         report["W6_ast_arena_arr_O3"] = _compile_and_bench_c11(W6_STACK_ARRAY_SOURCE, gcc, runs=5, via_ssa=False)
         report["W6_ssa_opt1_arena_arr_O3"] = _compile_and_bench_c11(W6_STACK_ARRAY_SOURCE, gcc, runs=5, via_ssa=True, optimize=1)
         report["W6_ssa_opt2_stack_arr_O3"] = _compile_and_bench_c11(W6_STACK_ARRAY_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
+        report["LLVM_map_100k_O3"] = measure_llvm_map(gcc)
         report["W7_pipeline_c11_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=False)
-        # Stage/pipeline topology generation currently reuses the AST C11 emitter.
-        report["W7_pipeline_via_ssa_fallback_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
+        from lanflow.stage_fusion import DEFAULT_STAGE_FUSION
+        alternate = "unfused" if DEFAULT_STAGE_FUSION else "fused"
+        report[f"W7_pipeline_{alternate}_ssa_O3"] = _compile_and_bench_c11(
+            W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=True, fuse_stages=not DEFAULT_STAGE_FUSION)
+        report["W7_pipeline_via_ssa_O3"] = _compile_and_bench_c11(W7_PIPELINE_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
         report["W8_coro_pool_O3"] = _compile_and_bench_c11(W8_CORO_SOURCE, gcc, runs=5, via_ssa=False)
         report["W8_ssa_stackless_coro_O3"] = _compile_and_bench_c11(W8_CORO_SOURCE, gcc, runs=5, via_ssa=True, optimize=2)
 

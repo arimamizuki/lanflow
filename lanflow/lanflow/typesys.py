@@ -9,7 +9,8 @@ from .ast import (
     UnaryExpr, WhileStmt, ComptimeExpr, ExternDecl, SelectStmt as _SelectStmt,
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
-from .errors import LanFlowError
+from .errors import LanFlowError, enrich_error
+from .token import Span
 
 
 @dataclass(frozen=True)
@@ -57,6 +58,7 @@ UINT_TYPES = {Type("UInt8"), Type("UInt16"), Type("UInt32"), Type("UInt64")}
 FLOAT = Type("Float64")
 BOOL = Type("Bool")
 TEXT = Type("Text")
+BYTES = Type("Bytes")
 CHAR = Type("Char")
 UNIT = Type("Unit")
 ANY = Type("Any")
@@ -67,7 +69,7 @@ FFI_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT, UNIT, PY_VALUE} | UINT_TYPES
 COMPTIME_RESULT_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT} | UINT_TYPES
 COMPTIME_IMPURE_BUILTINS = {
     "now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept",
-    "tcp_connect", "tcp_read", "tcp_write", "tcp_close",
+    "tcp_connect", "tcp_read", "tcp_write", "tcp_read_bytes", "tcp_write_bytes", "tcp_close",
     "print", "channel", "send", "recv", "recv_cancel", "select", "close", "mutex", "lock", "unlock",
     "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add",
     "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "program_args",
@@ -93,7 +95,7 @@ class FunctionType:
 
 
 class TypeChecker:
-    def __init__(self, program: Program):
+    def __init__(self, program: Program, strict_effects: bool = False):
         self.program = program
         self.functions: dict[str, FunctionDecl] = {fn.name: fn for fn in program.functions}
         self.py_imports = {d.alias: d for d in getattr(program, "py_imports", [])}
@@ -116,7 +118,42 @@ class TypeChecker:
         self.current_effects: set[str] | None = None
         self.loop_depth = 0
 
+        self.strict_effects = strict_effects
+        self.declarations: list[tuple[str, FunctionDecl | StageDecl]] = [
+            *((fn.name, fn) for fn in program.functions),
+            *((f"{impl.target_type.name}.{m.name}", m) for impl in self.impls for m in impl.methods),
+            *((stage.name, stage) for stage in program.stages),
+        ]
+        self.inferred_effects: dict[int, set[str]] = {}
+        self._calls: list[tuple[int, int, Span, set[str] | None]] = []
+        self.effect_violations: set[int] = set()
+        self._owner = 0
+        self.borrow_facts = None
+
     def check(self) -> None:
+        errors = self.collect_errors()
+        if errors:
+            raise errors[0]
+
+    def collect_errors(self) -> list[LanFlowError]:
+        from .borrowck import Borrowck
+
+        try:
+            self.check_types()
+            self._fold_comptime()
+        except LanFlowError as error:
+            if error not in self.errors:
+                self.errors.append(error)
+        self.borrow_facts = Borrowck().check(self.program)
+        self.errors.extend(self.borrow_facts.violations)
+        return list(map(enrich_error, self.errors))
+
+    def check_types(self) -> None:
+        """Resolve call targets while checking each body, then close the effect graph."""
+        self.errors.clear()
+        self._calls.clear()
+        self.effect_violations.clear()
+        self.inferred_effects = {id(node): set() for _, node in self.declarations}
         for alias in self.py_imports:
             if alias in self.functions:
                 self.errors.append(LanFlowError(f"Python import alias {alias} conflicts with function name"))
@@ -211,19 +248,18 @@ class TypeChecker:
                     self.errors.append(LanFlowError(f"constraint uses unknown generic parameter {parameter}", fn.span))
                 if interface not in self.interfaces:
                     self.errors.append(LanFlowError(f"constraint uses unknown interface {interface}", fn.span))
-            self._function(fn)
-        for impl in self.impls:
-            for method in impl.methods:
-                self._function(method)
-        for stage in self.program.stages:
-            self._stage(stage)
+        # Body errors historically precede pending declaration diagnostics.
+        pending, self.errors = self.errors, []
+        for _, node in self.declarations:
+            self._owner = id(node)
+            try:
+                self._check_body(node)
+            except LanFlowError as error:
+                self.errors.append(error)
+        self._resolve_effects()
+        self.errors.extend(pending)
         if self.errors:
             raise self.errors[0]
-        self._fold_comptime()
-        from .borrowck import Borrowck
-        facts = Borrowck().check(self.program)
-        if facts.violations:
-            raise facts.violations[0]
 
     def _check_externs(self) -> None:
         externs = getattr(self.program, "externs", [])
@@ -368,32 +404,17 @@ class TypeChecker:
         literal.inferred_type = result_type
         return literal
 
-    def _stage(self, stage: StageDecl) -> None:
-        previous_return = self.current_return
-        previous_effects = self.current_effects
-        previous_loop_depth = self.loop_depth
-        self.current_return = UNIT
-        self.current_effects = set(stage.effects) if stage.effects else None
+    def _check_body(self, node: FunctionDecl | StageDecl) -> None:
         self.loop_depth = 0
-        env = {param.name: Symbol(self._convert_type(param.type_name), mutable=False) for param in stage.params}
-        self._block(stage.body, env)
-        self.current_return = previous_return
-        self.current_effects = previous_effects
-        self.loop_depth = previous_loop_depth
-
-    def _function(self, fn: FunctionDecl) -> None:
-        previous_effects = self.current_effects
-        previous_loop_depth = self.loop_depth
-        self.current_return = self._convert_type(fn.return_type)
-        self.current_effects = set(fn.effects) if fn.effects else None
-        if getattr(fn, "is_async", False):
-            self.current_effects = set(self.current_effects or ()) | {"concurrency"}
-        self.loop_depth = 0
-        env = {param.name: Symbol(self._convert_type(param.type_name), mutable=False) for param in fn.params}
+        self.current_return = UNIT if isinstance(node, StageDecl) else self._convert_type(node.return_type)
+        self.current_effects = None
+        if self.strict_effects or node.effects_declared or node.effects:
+            self.current_effects = set(node.effects)
+            if isinstance(node, FunctionDecl) and node.is_async:
+                self.current_effects.add("concurrency")
+        env = {p.name: Symbol(self._convert_type(p.type_name), mutable=False) for p in node.params}
         env.update({alias: Symbol(PY_VALUE, mutable=False) for alias in self.py_imports})
-        self._block(fn.body, env)
-        self.current_effects = previous_effects
-        self.loop_depth = previous_loop_depth
+        self._block(node.body, env)
 
     def _block(self, block: Block, env: dict[str, Symbol]) -> None:
         for statement in block.statements:
@@ -494,6 +515,7 @@ class TypeChecker:
         elif isinstance(statement, IndexAssignStmt):
             collection_type = self._expr(statement.target.collection, env)
             if collection_type == PY_VALUE:
+                self._require_effect("ffi", statement.span)
                 idx_t = self._expr(statement.target.index, env)
                 if idx_t not in {INT, TEXT, PY_VALUE}:
                     raise LanFlowError("PyValue index must be Int32, Text, or PyValue", statement.target.index.span)
@@ -504,7 +526,11 @@ class TypeChecker:
                 return
             if collection_type.name == "Ref":
                 raise LanFlowError("cannot assign through immutable reference", statement.span)
-            if collection_type.name != "MutRef":
+            if isinstance(statement.target.collection, DerefExpr) and collection_type.name == "Array":
+                reference = statement.target.collection.operand.inferred_type
+                if reference.name != "MutRef":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+            elif collection_type.name != "MutRef":
                 if not isinstance(statement.target.collection, NameExpr):
                     raise LanFlowError("index assignment target must be an array or map binding", statement.span)
                 symbol = self._symbol(statement.target.collection.name, env, statement.span)
@@ -674,13 +700,14 @@ class TypeChecker:
             previous_return = self.current_return
             previous_effects = self.current_effects
             self.current_return = Type("__AsyncInfer__")
-            self.current_effects = None
+            self._require_effect("concurrency", expression.span)
             self._block(expression.body, dict(env))
             resolved_ret = UNIT if self.current_return.name == "__AsyncInfer__" else self.current_return
             self.current_return = previous_return
             self.current_effects = previous_effects
             return Type("Future", (resolved_ret,))
         if isinstance(expression, AwaitExpr):
+            self._require_effect("concurrency", expression.span)
             future = self._expr(expression.operand, env)
             if future.name != "Future" or len(future.args) != 1:
                 raise LanFlowError("await expects Future<T>", expression.span)
@@ -788,7 +815,14 @@ class TypeChecker:
             index_type = self._expr(expression.index, env)
             if collection.name in {"Ref", "MutRef"} and len(collection.args) == 1:
                 collection = collection.args[0]
+                if collection.name == "Array":
+                    # Normalize p[i] and (*p)[i] to the same typed place. The
+                    # assignment checker above still validates write access.
+                    operand = expression.collection
+                    expression.collection = DerefExpr(operand.span, operand)
+                    expression.collection.inferred_type = collection
             if collection == PY_VALUE:
+                self._require_effect("ffi", expression.span)
                 if index_type not in {INT, TEXT, PY_VALUE}:
                     raise LanFlowError("PyValue index must be Int32, Text, or PyValue", expression.index.span)
                 return PY_VALUE
@@ -848,6 +882,7 @@ class TypeChecker:
             if record_type.name in {"Ref", "MutRef"} and len(record_type.args) == 1:
                 record_type = record_type.args[0]
             if record_type == PY_VALUE:
+                self._require_effect("ffi", expression.span)
                 return PY_VALUE
             record = self.records.get(record_type.name)
             if record is None:
@@ -908,10 +943,12 @@ class TypeChecker:
 
     def _call(self, expression: CallExpr, env: dict[str, Symbol]) -> Type:
         if isinstance(expression.callee, NameExpr) and expression.callee.name in {"py_int", "py_float", "py_bool", "py_text", "py_len"}:
+            self._require_effect("ffi", expression.span)
             if len(expression.arguments) != 1 or self._expr(expression.arguments[0], env) != PY_VALUE:
                 raise LanFlowError(f"{expression.callee.name} expects PyValue", expression.span)
             return {"py_int": INT, "py_float": FLOAT, "py_bool": BOOL, "py_text": TEXT, "py_len": INT}[expression.callee.name]
         if isinstance(expression.callee, NameExpr) and expression.callee.name == "py_from":
+            self._require_effect("ffi", expression.span)
             if len(expression.arguments) != 1:
                 raise LanFlowError("py_from expects one argument", expression.span)
             arg_t = self._expr(expression.arguments[0], env)
@@ -939,6 +976,7 @@ class TypeChecker:
                 return Type(enum.name)
             receiver_type = self._expr(expression.callee.target, env)
             if receiver_type == PY_VALUE:
+                self._require_effect("ffi", expression.span)
                 for argument in expression.arguments:
                     at = self._expr(argument, env)
                     if not self._is_py_marshalable(at):
@@ -947,15 +985,18 @@ class TypeChecker:
             method = self.methods.get((receiver_type.name, expression.callee.field_name))
             if method is None:
                 raise LanFlowError(f"no method {expression.callee.field_name} for {receiver_type}", expression.span)
+            self._call_effects(method, expression.span)
             actuals = [receiver_type] + [self._expr(argument, env) for argument in expression.arguments]
             if len(actuals) != len(method.params):
                 raise LanFlowError(f"{expression.callee.field_name} expects {len(method.params) - 1} arguments", expression.span)
             for param, actual in zip(method.params, actuals):
                 self._require_same(self._convert_type(param.type_name), actual, expression.span)
-            return self._convert_type(method.return_type)
+            result = self._convert_type(method.return_type)
+            return Type("Future", (result,)) if method.is_async else result
         if not isinstance(expression.callee, NameExpr):
             callee_type = self._expr(expression.callee, env)
             if callee_type == PY_VALUE:
+                self._require_effect("ffi", expression.span)
                 for argument in expression.arguments:
                     at = self._expr(argument, env)
                     if not self._is_py_marshalable(at):
@@ -988,7 +1029,10 @@ class TypeChecker:
                     order.append(target)
             external: list[tuple[str, Type]] = []
             for stage_name in order:
+                if stage_name not in self.stages:
+                    raise LanFlowError(f"pipeline {name} references unknown stage {stage_name}", pipeline.span)
                 stage = self.stages[stage_name]
+                self._call_effects(stage, expression.span)
                 in_edges = incoming.get(stage_name, [])
                 out_edges = outgoing.get(stage_name, [])
                 required = len(in_edges) + len(out_edges)
@@ -1059,6 +1103,11 @@ class TypeChecker:
             "read_file": FunctionType((Type("FileCap"), TEXT), Type("Result", (TEXT, TEXT))),
             "write_file": FunctionType((Type("FileCap"), TEXT, TEXT), Type("Result", (UNIT, TEXT))),
             "text_contains": FunctionType((TEXT, TEXT), BOOL),
+            "bytes_from_text": FunctionType((TEXT,), BYTES),
+            "bytes_slice": FunctionType((BYTES, INT, INT), BYTES),
+            "bytes_len": FunctionType((BYTES,), INT),
+            "bytes_at": FunctionType((BYTES, INT), INT),
+            "text_from_utf8": FunctionType((BYTES,), Type("Result", (TEXT, TEXT))),
             "text_len": FunctionType((TEXT,), INT),
             "text_byte_at": FunctionType((TEXT, INT), INT),
             "text_slice": FunctionType((TEXT, INT, INT), TEXT),
@@ -1074,6 +1123,8 @@ class TypeChecker:
             "tcp_listener_port": FunctionType((INT,), INT),
             "tcp_accept": FunctionType((INT,), Type("Result", (INT, TEXT))),
             "tcp_connect": FunctionType((TEXT, INT), Type("Result", (INT, TEXT))),
+            "tcp_read_bytes": FunctionType((INT, INT), Type("Result", (BYTES, TEXT))),
+            "tcp_write_bytes": FunctionType((INT, BYTES), Type("Result", (INT, TEXT))),
             "tcp_read": FunctionType((INT, INT), Type("Result", (TEXT, TEXT))),
             "tcp_write": FunctionType((INT, TEXT), Type("Result", (INT, TEXT))),
             "tcp_close": FunctionType((INT,), UNIT),
@@ -1082,6 +1133,8 @@ class TypeChecker:
         }
         if name in builtin:
             builtin_effects = {
+                "file_cap": "io",
+                "program_args": "io",
                 "now_ms": "io",
                 "sleep_ms": "concurrency",
                 "env_get": "io",
@@ -1089,6 +1142,8 @@ class TypeChecker:
                 "tcp_listener_port": "io",
                 "tcp_accept": "io",
                 "tcp_connect": "io",
+                "tcp_read_bytes": "io",
+                "tcp_write_bytes": "io",
                 "tcp_read": "io",
                 "tcp_write": "io",
                 "tcp_close": "io",
@@ -1099,6 +1154,7 @@ class TypeChecker:
                 "recv_cancel": "concurrency",
                 "select": "concurrency",
                 "close": "concurrency",
+                "mutex": "concurrency",
                 "lock": "concurrency",
                 "unlock": "concurrency",
                 "mutex_get": "concurrency",
@@ -1119,6 +1175,8 @@ class TypeChecker:
             if len(expression.arguments) != len(signature.params):
                 raise LanFlowError(f"{name} expects {len(signature.params)} arguments", expression.span)
             actuals = [self._expr(arg, env) for arg in expression.arguments]
+            if name == "print" and actuals[0] == BYTES:
+                raise LanFlowError("print expects text_from_utf8 conversion for Bytes", expression.span)
             if name == "len" and actuals[0].name == "Map":
                 return INT
             if name == "select":
@@ -1172,6 +1230,7 @@ class TypeChecker:
         if fn is None and name in env:
             callable_type = env[name].type
             if callable_type == PY_VALUE:
+                self._require_effect("ffi", expression.span)
                 expression.callee.inferred_type = PY_VALUE
                 for argument in expression.arguments:
                     at = self._expr(argument, env)
@@ -1194,10 +1253,7 @@ class TypeChecker:
             return result
         if fn is None:
             raise LanFlowError(f"unknown function {name}", expression.span)
-        if getattr(fn, "is_async", False):
-            self._require_effect("concurrency", expression.span)
-        for effect in fn.effects:
-            self._require_effect(effect, expression.span)
+        self._call_effects(fn, expression.span)
         if len(expression.arguments) != len(fn.params):
             raise LanFlowError(f"{name} expects {len(fn.params)} arguments", expression.span)
         actuals: list[Type | None] = [None] * len(expression.arguments)
@@ -1409,6 +1465,37 @@ class TypeChecker:
             for impl in self.impls
         )
 
-    def _require_effect(self, effect: str, span) -> None:
-        if self.current_effects is not None and effect not in self.current_effects:
-            raise LanFlowError(f"effect {effect} is not declared by the current function", span)
+    def _require_effect(self, effect: str, span: Span) -> None:
+        self.inferred_effects[self._owner].add(effect)
+        self._validate_effect(self._owner, effect, self.current_effects, span)
+
+    def _validate_effect(self, owner: int, effect: str, allowed: set[str] | None, span: Span) -> None:
+        if allowed is not None and effect != "cpu" and effect not in allowed:
+            self.effect_violations.add(owner)
+            self.errors.append(LanFlowError(f"effect {effect} is not declared by the current function", span))
+
+    def _call_effects(self, target: FunctionDecl | StageDecl | ExternDecl, span: Span) -> None:
+        if isinstance(target, ExternDecl):
+            for effect in target.effects:
+                self._require_effect(effect, span)
+            return
+        if getattr(target, "is_async", False):
+            self._require_effect("concurrency", span)
+        self._calls.append((self._owner, id(target), span, self.current_effects))
+
+    def _resolve_effects(self) -> None:
+        # A callee may promise a wider contract than its implementation uses.
+        # Keep those requirements separate from actual effects in the audit.
+        required = {id(node): set(node.effects) | self.inferred_effects[id(node)]
+                    for _, node in self.declarations}
+        for graph in (self.inferred_effects, required):
+            changed = True
+            while changed:
+                changed = False
+                for caller, target, _, _ in self._calls:
+                    if not graph[target] <= graph[caller]:
+                        graph[caller].update(graph[target])
+                        changed = True
+        for caller, target, span, allowed in self._calls:
+            for effect in sorted(required[target]):
+                self._validate_effect(caller, effect, allowed, span)

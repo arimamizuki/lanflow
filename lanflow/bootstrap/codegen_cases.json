@@ -1,0 +1,188 @@
+[
+  {
+    "name": "int32_arithmetic",
+    "source": "fn main() -> Int32 {\n    let value: Int32 = (7 + 5) * 3 - 4 / 2\n    print(value)\n    return 0\n}\n",
+    "stdout": "34\n",
+    "status": 0
+  },
+  {
+    "name": "recursive_factorial",
+    "source": "fn fact(n: Int32) -> Int32 {\n    if n <= 1 { return 1 }\n    return n * fact(n - 1)\n}\nfn main() -> Int32 {\n    print(fact(5))\n    return 0\n}\n",
+    "stdout": "120\n",
+    "status": 0
+  },
+  {
+    "name": "loop_and_short_circuit",
+    "source": "fn main() -> Int32 {\n    var i: Int32 = 0\n    var total: Int32 = 0\n    while i < 5 && !(i == 3) {\n        total = total + i\n        i = i + 1\n    }\n    print(total)\n    return 0\n}\n",
+    "stdout": "3\n",
+    "status": 0
+  },
+  {
+    "name": "record_copy_update",
+    "source": "record Point { x: Int32, y: Int32 }\nfn main() -> Int32 {\n    let original: Point = Point { x: 2, y: 4 }\n    var changed: Point = original\n    changed.x = 9\n    print(original.x)\n    print(changed.x)\n    return 0\n}\n",
+    "stdout": "2\n9\n",
+    "status": 0
+  },
+  {
+    "name": "array_and_map_updates_queries",
+    "source": "fn main() -> Int32 {\n    var values: Array<Int32> = [4, 8]\n    values[1] = values[0] + values[1]\n    var scores: Map<Text, Int32> = Map{\"a\": 2}\n    scores[\"a\"] = values[1]\n    if map_contains(scores, \"a\") {\n        let found: Option<Int32> = map_get(scores, \"a\")\n        print(unwrap(found))\n    }\n    return 0\n}\n",
+    "stdout": "12\n",
+    "status": 0
+  },
+  {
+    "name": "enum_construct_match",
+    "source": "enum Shape { Circle(Int32), Empty }\nfn main() -> Int32 {\n    let shape: Shape = Shape.Circle(7)\n    let area_code: Int32 = match shape {\n        Shape.Circle(radius) => radius * radius\n        Shape.Empty => 0\n    }\n    print(area_code)\n    return 0\n}\n",
+    "stdout": "49\n",
+    "status": 0
+  },
+  {
+    "name": "option_result_question_mark",
+    "source": "fn read_value(flag: Bool) -> Result<Int32, Text> {\n    let maybe: Option<Int32> = some(6)\n    let value: Int32 = unwrap(maybe)\n    if flag { return err(\"bad\") }\n    return ok(value + 1)\n}\nfn add_one(flag: Bool) -> Result<Int32, Text> {\n    let value: Int32 = read_value(flag)?\n    return ok(value + 1)\n}\nfn main() -> Int32 {\n    let result: Result<Int32, Text> = add_one(false)\n    print(unwrap(result))\n    return 0\n}\n",
+    "stdout": "8\n",
+    "status": 0
+  },
+  {
+    "name": "bytes_slice_to_text",
+    "source": "fn main() -> Int32 {\n    let raw: Bytes = bytes_from_text(\"ahello!\")\n    let part: Bytes = bytes_slice(raw, 1, 6)\n    let decoded: Result<Text, Text> = text_from_utf8(part)\n    print(unwrap(decoded))\n    return 0\n}\n",
+    "stdout": "hello\n",
+    "status": 0
+  },
+  {
+    "name": "short_circuit_trap",
+    "source": "fn main() -> Int32 { let a = [3] if false && a[4] == 0 { return 1 } if true || a[9] == 1 { print(17) } return 0 }",
+    "stdout": "17\n",
+    "status": 0
+  },
+  {
+    "name": "result_failure",
+    "source": "fn fail() -> Result<Int32, Text> { return err(\"no\") } fn test() -> Result<Int32, Text> { let x = fail()? print(x) return ok(0) } fn main() -> Int32 { if !is_ok(test()) { print(\"caught\") } return 0 }",
+    "stdout": "caught\n",
+    "status": 0
+  },
+  {
+    "name": "exit_status",
+    "source": "fn main() -> Int32 { print(\"ready\") return 23 }",
+    "stdout": "ready\n",
+    "status": 23
+  },
+  {
+    "name": "shadowed_loop",
+    "source": "fn main() -> Int32 { let i = 8 var sum = 0 for i in 0..4 { if i == 1 { continue } sum = sum + i } print(sum + i) return 0 }",
+    "stdout": "13\n",
+    "status": 0
+  },
+  {
+    "name": "borrow_then_read",
+    "source": "fn main() -> Int32 {\n    var x: Int32 = 7\n    let r = &x\n    print(*r)\n    return 0\n}\n",
+    "stdout": "7\n",
+    "status": 0
+  },
+  {
+    "name": "modify_local_through_borrow",
+    "source": "fn main() -> Int32 {\n    var x: Int32 = 4\n    let r = &mut x\n    *r = *r + 3\n    print(x)\n    return 0\n}\n",
+    "stdout": "7\n",
+    "status": 0
+  },
+  {
+    "name": "mut_int32_parameter",
+    "source": "fn inc(p: &mut Int32) -> Unit {\n    *p = *p + 1\n}\nfn main() -> Int32 {\n    var x: Int32 = 9\n    inc(&mut x)\n    print(x)\n    return 0\n}\n",
+    "stdout": "10\n",
+    "status": 0
+  },
+  {
+    "name": "record_field_direct_borrow",
+    "source": "record Pair { left: Int32, right: Int32 }\nfn main() -> Int32 {\n    var p: Pair = Pair { left: 2, right: 8 }\n    let r = &mut p.left\n    *r = *r + 5\n    print(p.left)\n    print(p.right)\n    return 0\n}\n",
+    "stdout": "7\n8\n",
+    "status": 0
+  },
+  {
+    "name": "array_element_borrow",
+    "source": "fn main() -> Int32 {\n    var xs: Array<Int32> = [3, 6]\n    let r = &mut xs[1]\n    *r = *r + 4\n    print(xs[0])\n    print(xs[1])\n    return 0\n}\n",
+    "stdout": "3\n10\n",
+    "status": 0
+  },
+  {
+    "name": "write_after_borrow_scope",
+    "source": "fn main() -> Int32 {\n    var x: Int32 = 1\n    if true {\n        let r = &mut x\n        *r = 6\n        print(*r)\n    }\n    x = 10\n    print(x)\n    return 0\n}\n",
+    "stdout": "6\n10\n",
+    "status": 0
+  },
+  {
+    "name": "record_projection_preserves_sibling",
+    "source": "record Pair { a: Int32, b: Int32 } fn main() -> Int32 { var x = Pair { a: 1, b: 2 } let old = x let r = &mut x.a x.b = 7\n*r = 4 print(x.a + x.b) print(old.a) return 0 }",
+    "stdout": "11\n1\n",
+    "status": 0
+  },
+  {
+    "name": "record_mut_parameter",
+    "source": "record P { a: Int32 } fn set(p: &mut P) -> Unit { p.a = p.a + 6 } fn main() -> Int32 { var x = P { a: 3 } set(&mut x) print(x.a) return 0 }",
+    "stdout": "9\n",
+    "status": 0
+  },
+  {
+    "name": "array_mut_parameter",
+    "source": "fn set(p: &mut Array<Int32>) -> Unit { p[0] = p[1] + 6 } fn main() -> Int32 { var x = [2,3] set(&mut x) print(x[0]) return 0 }",
+    "stdout": "9\n",
+    "status": 0
+  },
+  {
+    "name": "two_fields",
+    "source": "record P { a: Int32, b: Int32 } fn main() -> Int32 { var x = P { a: 1, b: 2 } let p = &mut x.a let q = &mut x.b\n*p = 5\n*q = 4 print(x.a + x.b) return 0 }",
+    "stdout": "9\n",
+    "status": 0
+  },
+  {
+    "name": "conditional_ref",
+    "source": "fn main() -> Int32 { var x = 5 var y = 6 let r = if false { &mut x } else { &mut y }\n*r = 7 print(x + y) return 0 }",
+    "stdout": "12\n",
+    "status": 0
+  },
+  {
+    "name": "map_growth",
+    "source": "fn main() -> Int32 { var x = Map{0: 11} var y = x let r = &mut x[0] for i in 1..50 { y[i] = i }\n*r = 7 print(x[0]) print(len(y)) return 0 }",
+    "stdout": "7\n50\n",
+    "status": 0
+  },
+  {
+    "name": "return_ref",
+    "source": "fn choose(x: &Int32) -> &Int32 { return x } fn main() -> Int32 { let x = 8 let r = choose(&x) print(*r) return 0 }",
+    "stdout": "8\n",
+    "status": 0
+  },
+  {
+    "name": "record_deref",
+    "source": "record P { a: Int32 } fn set(p: &mut P) -> Unit { (*p).a = 7 } fn main() -> Int32 { var x = P { a: 1 } set(&mut x) print(x.a) return 0 }",
+    "stdout": "7\n",
+    "status": 0
+  },
+  {
+    "name": "map_reference_update",
+    "source": "fn main() -> Int32 {\n    var m = Map{\"name\": \"before\"}\n    var other = m\n    let ref = &mut m[\"name\"]\n    other[\"name\"] = \"after\"\n    print(*ref)\n    *ref = \"done\"\n    print(unwrap(map_get(other, \"name\")))\n    return 0\n}",
+    "stdout": "after\ndone\n",
+    "status": 0
+  },
+  {
+    "name": "generic_reuse",
+    "source": "fn keep<T>(x: T) -> T { return x } fn main() -> Int32 { print(keep(\"ok\")) print(keep(20) + keep(22)) return 0 }",
+    "stdout": "ok\n42\n",
+    "status": 0
+  },
+  {
+    "name": "generic_nested",
+    "source": "fn keep<T>(x: T) -> T { return x } fn forward<U>(x: U) -> U { return keep(x) } fn main() -> Int32 { print(forward(\"abc\")) print(forward(3)) return 0 }",
+    "stdout": "abc\n3\n",
+    "status": 0
+  },
+  {
+    "name": "generic_recursive",
+    "source": "fn again<T>(x: T, n: Int32) -> T { if n == 0 { return x } return again(x, n-1) } fn main() -> Int32 { print(again(42, 8)) return 0 }",
+    "stdout": "42\n",
+    "status": 0
+  },
+  {
+    "name": "generic_pair",
+    "source": "fn first<A,B>(x: A, y: B) -> A { return x } fn main() -> Int32 { print(first(\"a\", 2)) print(first(42, true)) return 0 }",
+    "stdout": "a\n42\n",
+    "status": 0
+  }
+]

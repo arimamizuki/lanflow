@@ -1,0 +1,182 @@
+[
+  {
+    "name": "main_basic",
+    "source": "fn main() -> Int32 { return 0 }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "local_shadow",
+    "source": "fn main() -> Int32 { let x: Int32 = 1 if true { let x: Int32 = 2 } return x }",
+    "expected": "duplicate binding x",
+    "origin": "original"
+  },
+  {
+    "name": "local_leak",
+    "source": "fn main() -> Int32 { if true { let x: Int32 = 2 } return x }",
+    "expected": "unknown binding x",
+    "origin": "original"
+  },
+  {
+    "name": "param_ok",
+    "source": "fn id(x: Int32) -> Int32 { return x } fn main() -> Int32 { return id(1) }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "param_wrong_type",
+    "source": "fn id(x: Int32) -> Int32 { return x } fn main() -> Int32 { return id(true) }",
+    "expected": "expected Int32, got Bool",
+    "origin": "original"
+  },
+  {
+    "name": "return_ok",
+    "source": "fn value() -> Int32 { return 1 } fn main() -> Int32 { return value() }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "return_mismatch",
+    "source": "fn value() -> Int32 { return true } fn main() -> Int32 { return 0 }",
+    "expected": "expected Int32, got Bool",
+    "origin": "original"
+  },
+  {
+    "name": "if_non_bool",
+    "source": "fn main() -> Int32 { if 1 { return 1 } return 0 }",
+    "expected": "expected Bool, got Int32",
+    "origin": "original"
+  },
+  {
+    "name": "while_non_bool",
+    "source": "fn main() -> Int32 { while 1 { break } return 0 }",
+    "expected": "expected Bool, got Int32",
+    "origin": "original"
+  },
+  {
+    "name": "match_exhaustive",
+    "source": "enum E { A, B } fn main() -> Int32 { let e: E = E.A match e { E.A => { return 1 } E.B => { return 2 } } return 0 }",
+    "expected": "ok",
+    "origin": "test_enum_match_exhaustiveness"
+  },
+  {
+    "name": "match_missing",
+    "source": "enum E { A, B } fn main() -> Int32 { let e: E = E.A match e { E.A => { return 1 } } return 0 }",
+    "expected": "non-exhaustive match, missing: B",
+    "origin": "test_enum_match_exhaustiveness"
+  },
+  {
+    "name": "match_duplicate",
+    "source": "enum E { A, B } fn main() -> Int32 { let e: E = E.A match e { E.A => { return 1 } E.A => { return 2 } E.B => { return 0 } } return 0 }",
+    "expected": "duplicate or unreachable match arm: A",
+    "origin": "original"
+  },
+  {
+    "name": "enum_payload_ok",
+    "source": "enum E { A(Int32), B } fn main() -> Int32 { let e: E = E.A(3) match e { E.A(x) => { return x } E.B => { return 0 } } return 0 }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "enum_payload_wrong",
+    "source": "enum E { A(Int32), B } fn main() -> Int32 { let e: E = E.A(true) return 0 }",
+    "expected": "expected Int32, got Bool",
+    "origin": "original"
+  },
+  {
+    "name": "effects_io_ok",
+    "source": "fn main() -> Int32 effects {io} { print(1) return 0 }",
+    "expected": "ok",
+    "origin": "test_effect_annotation_boundary"
+  },
+  {
+    "name": "effects_io_missing",
+    "source": "fn main() -> Int32 { print(1) return 0 }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "effects_cpu_invalid",
+    "source": "fn main() -> Int32 effects {cpu} { print(1) return 0 }",
+    "expected": "effect io is not declared by the current function",
+    "origin": "test_effect_annotation_boundary"
+  },
+  {
+    "name": "spawn_mutable_capture",
+    "source": "fn main() -> Int32 { var total: Int32 = 0 spawn { total = 1 } return 0 }",
+    "expected": "spawn cannot capture mutable total: use Channel, Mutex, Atomic, or CancelToken",
+    "origin": "test_spawn_capture_requires_synchronization"
+  },
+  {
+    "name": "generic_identity",
+    "source": "fn id<T>(x: T) -> T { return x } fn main() -> Int32 { return id(3) }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "generic_mismatch",
+    "source": "fn id<T>(x: T) -> T { return x } fn main() -> Int32 { return id(3) + id(true) }",
+    "expected": "arithmetic operands must have the same numeric type",
+    "origin": "original"
+  },
+  {
+    "name": "unknown_name",
+    "source": "fn main() -> Int32 { return absent }",
+    "expected": "unknown binding absent",
+    "origin": "original"
+  },
+  {
+    "name": "wrong_binding_type",
+    "source": "fn main() -> Int32 { let x: Int32 = true return 0 }",
+    "expected": "expected Int32, got Bool",
+    "origin": "original"
+  },
+  {
+    "name": "bool_if_else",
+    "source": "fn main() -> Int32 { if true { return 1 } else { return 0 } }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "if_expr_send",
+    "source": "fn main() -> Int32 { let ch: Channel<Int32> = channel(1) var x = 1 let y = if true { send(ch, x) } else { send(ch, x) } return 0 }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "send_reset",
+    "source": "fn main() -> Int32 { let ch: Channel<Int32> = channel(1) var x = 1 send(ch, x) if true { x = 2 } else { x = 3 } return x }",
+    "expected": "ok",
+    "origin": "original"
+  },
+  {
+    "name": "send_partial_reset",
+    "source": "fn main() -> Int32 { let ch: Channel<Int32> = channel(1) var x = 1 send(ch, x) if true { x = 2 } else { print(1) } return x }",
+    "expected": "use of moved binding x",
+    "origin": "original"
+  },
+  {
+    "name": "send_join",
+    "source": "fn main() -> Int32 { let ch: Channel<Int32> = channel(1) var x = 1 if true { send(ch, x) } else { print(x) } return x }",
+    "expected": "use of moved binding x",
+    "origin": "original"
+  },
+  {
+    "name": "alias_loop",
+    "source": "type A = B type B = A fn main() -> Int32 { let x: A = 0 return x }",
+    "expected": "cyclic type alias: A -> B -> A",
+    "origin": "original"
+  },
+  {
+    "name": "missing_fields",
+    "source": "record P { z: Int32, a: Int32 } fn main() -> Int32 { let p = P { x: 0 } return 0 }",
+    "expected": "invalid fields for P: missing ['a', 'z']",
+    "origin": "original"
+  },
+  {
+    "name": "wrong_field",
+    "source": "record P { z: Int32 } fn main() -> Int32 { let p = P { z: 1, a: 0 } return 0 }",
+    "expected": "invalid fields for P: unknown ['a']",
+    "origin": "original"
+  }
+]

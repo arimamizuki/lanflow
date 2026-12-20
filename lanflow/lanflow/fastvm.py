@@ -159,11 +159,12 @@ class _Compiler:
             self.scopes.append({})
             if isinstance(stmt.iterable, RangeExpr):
                 self._expr(stmt.iterable.start)
-                iter_slot = self._alloc(stmt.name)
-                self._emit("STORE_RAW", iter_slot)
+                # Both bounds are expressions in the enclosing scope.
                 self._expr(stmt.iterable.end)
                 end_slot = self._alloc(f"__end_{self.num_slots}")
                 self._emit("STORE_RAW", end_slot)
+                iter_slot = self._alloc(stmt.name)
+                self._emit("STORE_RAW", iter_slot)
                 loop_cond = len(self.code)
                 self._emit("LOAD_LT_JUMP_FALSE", iter_slot, end_slot, 0)
                 jmp_exit = len(self.code) - 1
