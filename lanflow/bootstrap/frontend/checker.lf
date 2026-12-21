@@ -243,6 +243,8 @@ fn lookup(c: Checker, name: Text) -> Text {
 }
 fn bind(c: Checker, name: Text, ty: Text, writable: Bool) -> Unit {
     let key = localKey(c.scope, name)
+    if number(c,"tracked"+key) != 0 { mark(c,"moved"+key,0) }
+    if number(c,"parts:"+key+":") != 0 { movedFields(c,key,"",true) }
     mark(c, "scope:" + key, c.scope)
     save(c, key, ty)
     if writable { mark(c, "var" + key, 1) }
@@ -851,6 +853,7 @@ fn simpleCall(c: Checker, name: Text, sig: Text, args: Int32) -> Text {
         if key != "" && suffix != "" {
             let part = key + suffix
             if number(c,"tracked"+part) == 0 {
+                mark(c,"scope:"+part,number(c,"scope:"+key))
                 let prefix = "parts:"+key+":"
                 let partCount = number(c,prefix)
                 save(c,prefix+int_to_text(partCount),part)
@@ -1055,6 +1058,51 @@ fn joinMoves(c: Checker, state: MoveSet) -> Unit {
     for i in 0..number(c, "moves") {
         let key = "moved" + fact(c, "move" + int_to_text(i + 1))
         if map_contains(state.merged, key) { mark(c, key, 1) } else { mark(c, key, 0) }
+    }
+}
+// The loop node identifies the destination of a break or continue. A store
+// later in the block cannot restore a value on an edge which bypassed it.
+fn saveLoopEdge(c: Checker, kind: Text) -> Unit {
+    let prefix = kind + int_to_text(c.loops) + ":"
+    for i in 0..number(c,"moves") {
+        let key = fact(c,"move"+int_to_text(i+1))
+        if number(c,"moved"+key) != 0 { mark(c,prefix+key,1) }
+    }
+}
+fn loopMoves(c: Checker, inner: Checker, n: Int32, body: Int32, condition: Int32, post: Bool) -> Unit {
+    let entry = snapshotMoves(c)
+    let skip = "ContinueStmt"+int_to_text(n)+":"
+    let exitKey = "BreakStmt"+int_to_text(n)+":"
+    var last = child(c,child(c,body,1),0)
+    while last != 0 && sibling(c,last) != 0 { last = sibling(c,last) }
+    let falls = tag(c,last) != "BreakStmt" && tag(c,last) != "ContinueStmt" && tag(c,last) != "ReturnStmt"
+    // Each path is generated, killed or left unchanged. Revisit uses only
+    // when an outer binding acquires a new move on the back edge.
+    for pass in 0..2 {
+        if tag(c,n) == "ForStmt" {
+            let key = localKey(n,atom(c,n,1))
+            mark(c,"moved"+key,0)
+            movedFields(c,key,"",true)
+        }
+        checkBlock(inner,body)
+        var changed = false
+        for i in 0..number(c,"moves") {
+            let key = fact(c,"move"+int_to_text(i+1))
+            let scope = number(c,"scope:"+key)
+            if scope >= n && scope < c.jump[n] { continue }
+            let moved = "moved"+key
+            if !falls { mark(c,moved,0) }
+            if number(c,skip+key) != 0 { mark(c,moved,1) }
+            if number(c,moved) != 0 && !map_contains(entry.initial,moved) { changed = true }
+        }
+        if post { requireType(c,"Bool",inferNode(inner,condition,"")) }
+        if !changed || pass != 0 || c.facts["!"] != "" { break }
+        if !post && condition != 0 { requireType(c,"Bool",inferNode(c,condition,"")) }
+    }
+    for i in 0..number(c,"moves") {
+        let key = fact(c,"move"+int_to_text(i+1))
+        let moved = "moved"+key
+        if (!post && map_contains(entry.initial,moved)) || number(c,exitKey+key) != 0 { mark(c,moved,1) }
     }
 }
 fn checkMatch(c: Checker, n: Int32, expr: Bool) -> Text {
@@ -1280,7 +1328,9 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
             actual = ty
         }
         requireType(c, ty, actual)
-        if lookup(c, name) != "" { reject(c, "duplicate binding " + name) }
+        let site = "declared:"+localKey(c.scope,name)
+        if lookup(c, name) != "" && number(c,site) != n { reject(c, "duplicate binding " + name) }
+        mark(c,site,n)
         bind(c, name, ty, atom(c, n, 4) == "true")
     } else if kind == "AssignStmt" {
         let key = lookup(c, name)
@@ -1323,32 +1373,23 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
         joinMoves(c, start)
     } else if kind == "ForStmt" || kind == "WhileStmt" || kind == "DoWhileStmt" {
         var inner = enter(c, n)
-        inner.loops = c.loops + 1
+        inner.loops = n
         if kind == "ForStmt" {
             let ty = inferNode(c, b, "")
             if (baseType(ty) != "Range" && baseType(ty) != "Array") || typeCount(ty) != 1 { reject(c, "for-in expects Array<T> or Range<Int32>") }
             bind(inner, name, typeArg(ty, 0), false)
-            let start = snapshotMoves(c)
-            checkBlock(inner, d)
-            parkMoves(c,start)
-            parkMoves(c,start)
-            joinMoves(c,start)
+            loopMoves(c,inner,n,d,0,false)
         } else if kind == "WhileStmt" {
             requireType(c, "Bool", inferNode(c, a, ""))
-            let start = snapshotMoves(c)
-            checkBlock(inner, b)
-            parkMoves(c,start)
-            parkMoves(c,start)
-            joinMoves(c,start)
+            loopMoves(c,inner,n,b,a,false)
         } else {
-            checkBlock(inner, a)
-            requireType(c, "Bool", inferNode(inner, b, ""))
+            loopMoves(c,inner,n,a,b,true)
         }
     } else if kind == "BreakStmt" || kind == "ContinueStmt" {
         if c.loops == 0 {
             if kind == "BreakStmt" { reject(c, "break is only valid inside a loop") }
             else { reject(c, "continue is only valid inside a loop") }
-        }
+        } else { saveLoopEdge(c,kind) }
     } else if kind == "MatchStmt" { checkMatch(c, n, false) }
     else if kind == "SelectStmt" { checkSelect(c, a, b) }
     else if kind == "DeferStmt" || kind == "SpawnStmt" {

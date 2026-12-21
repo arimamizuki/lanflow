@@ -119,6 +119,7 @@ class TypeChecker:
         self.current_return = UNIT
         self.current_effects: set[str] | None = None
         self.loop_depth = 0
+        self._loop_moves = []
 
         self.strict_effects = strict_effects
         self.declarations: list[tuple[str, FunctionDecl | StageDecl]] = [
@@ -492,6 +493,46 @@ class TypeChecker:
             for _, _, branch in expression.arms:
                 TypeChecker._refine_expr_type(branch, expected)
 
+    def _move_loop(self, stmt, env, item=None):
+        # A move either generates a missing path or a store kills it. The
+        # second traversal checks uses on all back edges. Locals start fresh.
+        entry = self._clone_env(env)
+        exits = [] if isinstance(stmt, DoWhileStmt) else [entry]
+        head = self._clone_env(entry)
+        self.loop_depth += 1
+        try:
+            for _ in range(2):
+                current = self._clone_env(head)
+                if item is not None:
+                    current[stmt.name] = Symbol(item, mutable=False)
+                back = []
+                self._loop_moves.append((exits, back))
+                try:
+                    self._block(stmt.body, current)
+                finally:
+                    self._loop_moves.pop()
+                tail = stmt.body.statements[-1] if stmt.body.statements else None
+                if not isinstance(tail, (BreakStmt, ContinueStmt, ReturnStmt)):
+                    back.append(current)
+                if isinstance(stmt, DoWhileStmt):
+                    condition_env = self._clone_env(current)
+                    if back:
+                        self._merge_moved(condition_env, back)
+                    self._require_same(BOOL, self._expr(stmt.condition, condition_env), stmt.condition.span)
+                if not back:
+                    break
+                exits.extend(back)
+                before = self._clone_env(head)
+                self._merge_moved(head, [entry, *back])
+                if head == before:
+                    break
+                if isinstance(stmt, WhileStmt):
+                    self._require_same(BOOL, self._expr(stmt.condition, head), stmt.condition.span)
+        finally:
+            self.loop_depth -= 1
+        if exits:
+            self._merge_moved(env, exits)
+
     def _statement(self, statement, env: dict[str, Symbol]) -> None:
         if isinstance(statement, LetStmt):
             declared = self._convert_type(statement.type_name) if statement.type_name else None
@@ -630,22 +671,9 @@ class TypeChecker:
             self._merge_moved(env, branch_envs)
         elif isinstance(statement, WhileStmt):
             self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
-            body_env = self._clone_env(env)
-            self.loop_depth += 1
-            try:
-                self._block(statement.body, body_env)
-            finally:
-                self.loop_depth -= 1
-            self._merge_moved(env, [env, body_env])
+            self._move_loop(statement, env)
         elif isinstance(statement, DoWhileStmt):
-            body_env = self._clone_env(env)
-            self.loop_depth += 1
-            try:
-                self._block(statement.body, body_env)
-            finally:
-                self.loop_depth -= 1
-            self._require_same(BOOL, self._expr(statement.condition, body_env), statement.condition.span)
-            self._merge_moved(env, [body_env])
+            self._move_loop(statement, env)
         elif isinstance(statement, MatchStmt):
             subject_type = self._expr(statement.subject, env)
             enum = self.enums.get(subject_type.name)
@@ -701,14 +729,7 @@ class TypeChecker:
             iterable = self._expr(statement.iterable, env)
             if iterable.name not in {"Array", "Range"} or len(iterable.args) != 1:
                 raise LanFlowError("for-in expects Array<T> or Range<Int32>", statement.iterable.span)
-            loop_env = self._clone_env(env)
-            loop_env[statement.name] = Symbol(iterable.args[0], mutable=False)
-            self.loop_depth += 1
-            try:
-                self._block(statement.body, loop_env)
-            finally:
-                self.loop_depth -= 1
-            self._merge_moved(env, [env, loop_env])
+            self._move_loop(statement, env, iterable.args[0])
         elif isinstance(statement, SpawnStmt):
             self._require_effect("concurrency", statement.span)
             captured: list[tuple[str, Type]] = []
@@ -728,6 +749,8 @@ class TypeChecker:
             if self.loop_depth == 0:
                 keyword = "break" if isinstance(statement, BreakStmt) else "continue"
                 raise LanFlowError(f"{keyword} is only valid inside a loop", statement.span)
+            exits, back = self._loop_moves[-1]
+            (exits if isinstance(statement, BreakStmt) else back).append(self._clone_env(env))
 
     @staticmethod
     def _checked_unsigned(expr: Expr, target: Type) -> CastExpr:
