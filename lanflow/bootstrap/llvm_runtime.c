@@ -29,8 +29,21 @@ void *lf_alloc(int64_t bytes) {
     if (bytes <= 0) bytes = 1;
     return b_alloc(1, (size_t)bytes);
 }
-void lf_start(int argc, char **argv) { b_start(argc, argv); }
-void lf_finish(void) { (void)b_status(bi(0)); }
+#ifdef LF_PARALLEL_POOL
+static void lf_pool_stop(void);
+#endif
+void lf_start(int argc, char **argv) {
+    b_start(argc, argv);
+#ifdef LF_PARALLEL_POOL
+    if (atexit(lf_pool_stop)) b_fail("pool cleanup failed");
+#endif
+}
+void lf_finish(void) {
+    (void)b_status(bi(0));
+#ifdef LF_PARALLEL_POOL
+    lf_pool_stop();
+#endif
+}
 BV *lf_program_args(void) { return &b_args; }
 
 BV *lf_concat(BV *a, BV *b) { return box(b_concat(*a, *b)); }
@@ -159,21 +172,29 @@ BV *lf_stage(BV *fn, BV *args, int32_t start, int32_t end) {
     task.items[4] = bi(end);
     return box(b_launch(task));
 }
+static int32_t lf_partition(int32_t lo, int32_t hi, int i, int workers) {
+#ifdef LF_STDLIB
+    return lfcore_partition(lo,hi,i,workers);
+#else
+    return (int32_t)(lo + ((int64_t)hi-lo)*i/workers);
+#endif
+}
+#ifdef LF_PARALLEL_POOL
+#include "parallel_pool.h"
+#endif
 void lf_parallel(BV *fn, int32_t lo, int32_t hi, int32_t workers) {
     if (workers < 1 || workers > 32) b_fail("invalid parallel worker count");
     int64_t length = (int64_t)hi - lo;
     if (length <= 0) return;
     if (length < workers) workers = (int32_t)length;
+#ifdef LF_PARALLEL_POOL
+    if (lf_pool_run(*fn,lo,hi,workers)) return;
+#endif
     BV *jobs[32];
     for (int i = 0; i < workers; i++) {
         BV args = b_group(B_ARRAY, 2);
-#ifdef LF_STDLIB
-        args.items[0] = bi(lfcore_partition(lo,hi,i,workers));
-        args.items[1] = bi(lfcore_partition(lo,hi,i+1,workers));
-#else
-        args.items[0] = bi((int32_t)(lo + length * i / workers));
-        args.items[1] = bi((int32_t)(lo + length * (i + 1) / workers));
-#endif
+        args.items[0] = bi(lf_partition(lo,hi,i,workers));
+        args.items[1] = bi(lf_partition(lo,hi,i+1,workers));
         jobs[i] = lf_launch(fn, &args);
     }
     for (int i = 0; i < workers; i++) (void)b_await(*jobs[i]);
@@ -199,10 +220,48 @@ BV *lf_cancel(BV *tok) { b_cancel(*tok); return NULL; }
 BV *lf_is_cancelled(BV *tok) { return box(b_is_cancelled(*tok)); }
 BV *lf_recv_cancel(BV *q, BV *tok) { return box(b_recv_cancel(*q, *tok)); }
 
-BV *lf_atomic(BV *v) { return box(b_atomic(*v)); }
-BV *lf_atomic_load(BV *v) { return box(b_atomic_load(*v)); }
-BV *lf_atomic_store(BV *v, BV *x) { b_atomic_store(*v, *x); return NULL; }
-BV *lf_atomic_add(BV *v, BV *delta) { return box(b_atomic_add(*v, *delta)); }
+#ifdef LF_ATOMIC_I32
+#include <stdatomic.h>
+/* A private, immutable tag distinguishes the cell from generic Atomic<T>.
+   Using unsigned storage preserves Int32 wrapping and fetch-add returns old. */
+enum { LF_WORD_CELL = B_UINT64 + 1 };
+typedef _Atomic(uint32_t) LFWord;
+#endif
+BV *lf_atomic(BV *v) {
+#ifdef LF_ATOMIC_I32
+    if (v->kind == B_INT) {
+        LFWord *p = b_alloc(1,sizeof *p);
+        atomic_init(p,(uint32_t)v->i);
+        return box((BV){LF_WORD_CELL,0,.ptr=p});
+    }
+#endif
+    return box(b_atomic(*v));
+}
+BV *lf_atomic_load(BV *v) {
+#ifdef LF_ATOMIC_I32
+    if (v->kind == LF_WORD_CELL) return box(bi((int32_t)atomic_load((LFWord *)v->ptr)));
+#endif
+    return box(b_atomic_load(*v));
+}
+BV *lf_atomic_store(BV *v, BV *x) {
+#ifdef LF_ATOMIC_I32
+    if (v->kind == LF_WORD_CELL) {
+        atomic_store((LFWord *)v->ptr,(uint32_t)x->i);
+        return NULL;
+    }
+#endif
+    b_atomic_store(*v, *x);
+    return NULL;
+}
+BV *lf_atomic_add(BV *v, BV *delta) {
+#ifdef LF_ATOMIC_I32
+    if (v->kind == LF_WORD_CELL) {
+        uint32_t old = atomic_fetch_add((LFWord *)v->ptr,(uint32_t)delta->i);
+        return box(bi((int32_t)old));
+    }
+#endif
+    return box(b_atomic_add(*v, *delta));
+}
 BV *lf_mutex(BV *v) { return box(b_mutex(*v)); }
 BV *lf_lock(BV *v) { b_mutex_lock(*v); return NULL; }
 BV *lf_unlock(BV *v) { b_mutex_unlock(*v); return NULL; }
