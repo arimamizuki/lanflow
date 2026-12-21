@@ -21,8 +21,15 @@ class OwnershipFacts:
     violations: list[LanFlowError]
 
 
+# A reborrow keeps the parent handle live but reads and writes its referent.
+# This segment cannot be an identifier or a dynamic index.
+_DEREF = "^"
+
+
 def _paths_overlap(p1: tuple[str, ...], p2: tuple[str, ...]) -> bool:
     for seg1, seg2 in zip(p1, p2):
+        if _DEREF in (seg1, seg2):
+            return True
         if seg1 != "*" and seg2 != "*" and seg1 != seg2:
             return False
     return True
@@ -178,7 +185,7 @@ class Borrowck:
         if isinstance(expr, BorrowExpr):
             if isinstance(expr.operand, DerefExpr) and isinstance(expr.operand.operand, NameExpr):
                 ref = expr.operand.operand.name
-                return [(ref, (), expr.mutable, ref not in params, expr.span)]
+                return [(ref, (_DEREF,), expr.mutable, ref not in params, expr.span)]
             owner, path = self._place(expr.operand, None if isinstance(expr.operand, NameExpr) else active)
             eff_owner = owner or f"<temp@{expr.span.line}:{expr.span.column}>"
             return [(eff_owner, path if owner else (), expr.mutable, (owner is None) or (owner not in params), expr.span)]
@@ -197,7 +204,7 @@ class Borrowck:
             if (isinstance(base, NameExpr)
                     and self._resolve_type_name(base.inferred_type) in {"Ref", "MutRef"}):
                 return [(b.owner, b.path, b.mutable, b.origin_local, expr.span)
-                        for ptr in active.get(base.name, ()) for b in active.get(ptr.owner, ())]
+                        for b in self._stored_sources(active, base.name)]
             return self._extract_borrow_origins(base, active, params)
         if isinstance(expr, IfExpr):
             return (
@@ -235,6 +242,34 @@ class Borrowck:
             self._violate(facts, f"cannot capture borrowed binding {ref} in {kind}", node.span)
             break
 
+    @staticmethod
+    def _stored_sources(active, name):
+        """Follow all possible reborrows when reading a stored reference."""
+        pending, seen = [name], set()
+        while pending:
+            ref = pending.pop()
+            if ref in seen:
+                continue
+            seen.add(ref)
+            for ptr in active.get(ref, ()):
+                if ptr.path[:1] == (_DEREF,):
+                    pending.append(ptr.owner)
+                else:
+                    yield from active.get(ptr.owner, ())
+
+    @staticmethod
+    def _storage_place(active, owner, path):
+        """Only a unique route permits writing back to a particular binding."""
+        seen = set()
+        while path[:1] == (_DEREF,):
+            parents = active.get(owner, ())
+            if owner in seen or len(parents) != 1 or not parents[0].mutable:
+                return None
+            seen.add(owner)
+            parent = parents[0]
+            owner, path = parent.owner, parent.path + path[1:]
+        return owner, path
+
     def _storage_arg(self, arg):
         ty = getattr(arg, "inferred_type", None)
         return (getattr(ty, "name", None) == "MutRef" and ty.args
@@ -267,6 +302,8 @@ class Borrowck:
             if not self._storage_arg(dst) or not self._may_store(node.callee):
                 continue
             targets = self._extract_borrow_origins(dst, active, params)
+            place = (self._storage_place(active, targets[0][0], targets[0][1])
+                     if len(targets) == 1 and targets[0][2] else None)
             for src in node.arguments:
                 if src is dst or not self._contains_reference(getattr(src, "inferred_type", None)):
                     continue
@@ -275,18 +312,18 @@ class Borrowck:
                     continue
                 if any(owner.startswith("<temp") for owner, *_ in origins):
                     self._violate(facts, "cannot store reference to temporary value", src.span)
-                elif len(targets) != 1 or not targets[0][2] or targets[0][0] in params:
+                elif place is None or place[0] in params:
                     if any(local for _, _, _, local, _ in origins):
                         self._violate(facts, "cannot store borrowed value through unresolved reference", src.span)
                 else:
                     # The callee may update only one member, or skip the
                     # store. Retain the other possible origins as well.
-                    self._register_origins(targets[0][0], origins, active, records, facts)
+                    self._register_origins(place[0], origins, active, records, facts)
 
     def _store_borrows(self, target, value, params, active, records, facts, whole=False):
         """Keep stored origins until the last use of the containing binding."""
         origins = self._extract_borrow_origins(value, active, params)
-        if not origins:
+        if not origins and not whole:
             return
         # A projection may leave other members intact, or alias a dynamic index.
         # Keep their possible owners. A mutable reference is a route to the
@@ -306,11 +343,14 @@ class Borrowck:
                 self._register_origins(name, origins, active, records, facts)
                 return
             loans = active.get(name, ())
-            if len(loans) == 1 and loans[0].mutable and loans[0].owner not in params:
-                self._register_origins(loans[0].owner, origins, active, records, facts,
-                                       replace=whole and not loans[0].path)
-                return
-        self._violate(facts, "cannot store borrowed value through unresolved reference", value.span)
+            if len(loans) == 1 and loans[0].mutable:
+                place = self._storage_place(active, loans[0].owner, loans[0].path)
+                if place is not None and place[0] not in params:
+                    self._register_origins(place[0], origins, active, records, facts,
+                                           replace=whole and not place[1])
+                    return
+        if origins:
+            self._violate(facts, "cannot store borrowed value through unresolved reference", value.span)
 
     def _statement(self, stmt, active, records, facts, fn_name, return_name, params, live_out):
         if isinstance(stmt, (BreakStmt, ContinueStmt)):

@@ -58,6 +58,7 @@ fn overlap(a: Text, b: Text) -> Bool {
         let y = segmentEnd(b, j)
         let u = text_slice(a, i, x)
         let v = text_slice(b, j, y)
+        if u == "^" || v == "^" { return true }
         if u != "*" && v != "*" && u != v { return false }
         i = x + 1
         j = y + 1
@@ -65,6 +66,47 @@ fn overlap(a: Text, b: Text) -> Bool {
     return true
 }
 record Place { owner: Text, path: Text }
+// The ^/ path segment denotes &*handle, distinct from &handle. A write
+// follows only an unambiguous chain of exclusive parents.
+fn storagePlace(l: Loans, owner: Text, path: Text) -> Place {
+    var name = owner
+    var suffix = path
+    var seen = " "
+    while text_byte_at(suffix,0) == 94 {
+        let id = loanFind(l,name)
+        if id == 0 || text_contains(seen," "+name+" ") { return Place {owner:"",path:""} }
+        var rest = l
+        rest.head = l.next[id]
+        if !l.exclusive[id] || loanFind(rest,name) != 0 { return Place {owner:"",path:""} }
+        seen = seen+name+" "
+        name = l.roots[id]
+        suffix = l.paths[id]+text_slice(suffix,2,text_len(suffix))
+    }
+    return Place { owner:name, path:suffix }
+}
+// A load may observe any of the routes reaching this point.
+fn storedSources(l: Loans, name: Text, acc: Loans, force: Bool, seen: Text) -> Loans {
+    if text_contains(seen," "+name+" ") { return acc }
+    var out = acc
+    var ptr = l.head
+    while ptr != 0 {
+        if l.refs[ptr] == name {
+            if text_byte_at(l.paths[ptr],0) == 94 {
+                out = storedSources(l,l.roots[ptr],out,force,seen+name+" ")
+            } else {
+                var stored = l.head
+                while stored != 0 {
+                    if l.refs[stored] == l.roots[ptr] {
+                        out = loanAdd(out,"",l.roots[stored],l.paths[stored],force || l.exclusive[stored])
+                    }
+                    stored = l.next[stored]
+                }
+            }
+        }
+        ptr = l.next[ptr]
+    }
+    return out
+}
 fn placeOf(c: Checker, l: Loans, n: Int32, resolve: Bool) -> Place {
     let kind = tag(c, n)
     let a = child(c, n, 1)
@@ -192,7 +234,7 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
     if kind == "LambdaExpr" { return captureLoans(c,l,n,acc,"") }
     if kind == "BorrowExpr" {
         if tag(c,a) == "DerefExpr" && tag(c,child(c,a,1)) == "NameExpr" {
-            return loanAdd(out,"",atom(c,child(c,a,1),1),"",force || c.words[b] == "true")
+            return loanAdd(out,"",atom(c,child(c,a,1),1),"^/",force || c.words[b] == "true")
         }
         var p = placeOf(c, l, a, tag(c,a) != "NameExpr")
         if p.owner == "" { p.owner = "#" + int_to_text(n) p.path = "" }
@@ -218,19 +260,7 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
     } else if (kind == "FieldExpr" || kind == "IndexExpr" || kind == "DerefExpr") && loanCarrier(c,inferred(c,n)) {
         // p[i] or (*p)[i] loads the origins in the container, not p's loan.
         if tag(c,a) == "NameExpr" && isRef(inferred(c,a)) {
-            var ptr = l.head
-            while ptr != 0 {
-                if l.refs[ptr] == atom(c,a,1) {
-                    var stored = l.head
-                    while stored != 0 {
-                        if l.refs[stored] == l.roots[ptr] {
-                            out = loanAdd(out,"",l.roots[stored],l.paths[stored],force || l.exclusive[stored])
-                        }
-                        stored = l.next[stored]
-                    }
-                }
-                ptr = l.next[ptr]
-            }
+            out = storedSources(l,atom(c,a,1),out,force," ")
         } else { out = origins(c,l,a,out,force) }
     } else if kind == "IfExpr" {
         out = origins(c, l, b, out, force)
@@ -486,11 +516,14 @@ fn callStores(c: Checker, initial: Loans, n: Int32) -> Loans {
         if storageArg(c,dst) && mayStore(c,child(c,n,1)) {
             let targets = origins(c,l,dst,empty,false)
             let id = targets.head
-            var resolved = false
+            var place = Place { owner:"",path:"" }
             let prefix = "param"+int_to_text(l.params)+":"
             if id != 0 {
-                resolved = targets.next[id] == 0 && targets.exclusive[id] && !map_contains(c.ids,prefix+targets.roots[id])
+                if targets.next[id] == 0 && targets.exclusive[id] {
+                    place = storagePlace(l,targets.roots[id],targets.paths[id])
+                }
             }
+            let resolved = place.owner != "" && !map_contains(c.ids,prefix+place.owner)
             for j in 0..arity(c,args) {
                 let src = child(c,args,j)
                 if i != j && loanCarrier(c,inferred(c,src)) {
@@ -505,7 +538,7 @@ fn callStores(c: Checker, initial: Loans, n: Int32) -> Loans {
                         }
                         k = list.next[k]
                     }
-                    if resolved { l = registerLoans(c,l,list,targets.roots[id],false,false) }
+                    if resolved { l = registerLoans(c,l,list,place.owner,false,false) }
                 }
             }
         }
@@ -516,7 +549,7 @@ fn storeLoans(c: Checker, l: Loans, target: Int32, value: Int32, whole: Bool) ->
     var empty = l
     empty.head = 0
     let list = origins(c,l,value,empty,false)
-    if list.head == 0 { return l }
+    if list.head == 0 && !whole { return l }
     var obj = target
     while tag(c,obj) == "FieldExpr" || tag(c,obj) == "IndexExpr" || tag(c,obj) == "DerefExpr" {
         if baseType(inferred(c,obj)) == "MutRef" { break }
@@ -527,15 +560,15 @@ fn storeLoans(c: Checker, l: Loans, target: Int32, value: Int32, whole: Bool) ->
         if baseType(inferred(c,obj)) != "MutRef" { return registerLoans(c,l,list,name,false,false) }
         let id = loanFind(l,name)
         if id != 0 && l.exclusive[id] {
-            let owner = l.roots[id]
+            let place = storagePlace(l,l.roots[id],l.paths[id])
             var rest = l
             rest.head = l.next[id]
-            if loanFind(rest,name) == 0 && !map_contains(c.ids,"param"+int_to_text(l.params)+":"+owner) {
-                return registerLoans(c,l,list,owner,whole && l.paths[id] == "",false)
+            if loanFind(rest,name) == 0 && place.owner != "" && !map_contains(c.ids,"param"+int_to_text(l.params)+":"+place.owner) {
+                return registerLoans(c,l,list,place.owner,whole && place.path == "",false)
             }
         }
     }
-    reject(c,"cannot store borrowed value through unresolved reference")
+    if list.head != 0 { reject(c,"cannot store borrowed value through unresolved reference") }
     return l
 }
 fn loanExit(c: Checker, l: Loans, body: Int32, live: Text, after: Int32) -> Loans {
@@ -711,12 +744,19 @@ fn loanBlock(c: Checker, initial: Loans, body: Int32, parent: Text, after: Int32
         }
         if l.head != 0 {
             // A child reference keeps its parent alive during the reborrow.
-            var entry = l.head
-            while entry != 0 {
-                let owner = l.roots[entry]
-                let end = number(c,prefix+l.refs[entry])
-                if loanFind(l,owner) != 0 && end > number(c,prefix+owner) { mark(c,prefix+owner,end) }
-                entry = l.next[entry]
+            var extended = true
+            while extended {
+                extended = false
+                var entry = l.head
+                while entry != 0 {
+                    let owner = l.roots[entry]
+                    let end = number(c,prefix+l.refs[entry])
+                    if loanFind(l,owner) != 0 && end > number(c,prefix+owner) {
+                        mark(c,prefix+owner,end)
+                        extended = true
+                    }
+                    entry = l.next[entry]
+                }
             }
             l = loanFilter(c, l, "", prefix, n)
         }
