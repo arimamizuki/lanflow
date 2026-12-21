@@ -58,11 +58,28 @@ class _DocState:
     hover_docs: dict[str, str] = field(default_factory=dict)
 
 
+def _units(s: str) -> int:
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _lines(text: str) -> list[str]:
+    # Keep the final empty line. Other Unicode separators can be string data.
+    return re.split(r"\r\n|\r|\n", text)
+
+
 def _ident_at(text: str, line_zero: int, char_zero: int) -> str | None:
-    lines = text.splitlines()
+    lines = _lines(text)
     if line_zero < 0 or line_zero >= len(lines):
         return None
     line_s = lines[line_zero]
+    if not line_s.isascii():
+        try:
+            prefix = line_s.encode("utf-16-le")[:2*char_zero]
+            if len(prefix) != 2*char_zero:
+                return None
+            char_zero = len(prefix.decode("utf-16-le"))
+        except UnicodeError:
+            return None
     if char_zero < 0 or char_zero > len(line_s):
         return None
     pos = min(char_zero, max(0, len(line_s) - 1))
@@ -90,12 +107,32 @@ class LspServer:
     @staticmethod
     def _analyze_document(uri: str, text: str, version: int = 0) -> _DocState:
         state = _DocState(uri=uri, text=text, version=version)
+        lines = _lines(text)
+
+        def diagnostic_range(span):
+            ln = min(len(lines)-1,max(0,span.line-1)) if span else 0
+            start = max(0,span.column-1) if span else 0
+            stop = start + (max(1,span.length) if span else 1)
+            return {"start":{"line":ln,"character":_units(lines[ln][:start])},
+                    "end":{"line":ln,"character":_units(lines[ln][:stop])}}
+
         try:
-            prog = Parser(Lexer(text).tokenize()).parse()
+            tokens = Lexer(text).tokenize()
+            prog = Parser(tokens).parse()
+            # Declaration spans point at the keyword. Use the identifier token
+            # so that hovering and jumping select the same source characters.
+            names = {(t.span.line,t.span.column):u for t,u in zip(tokens,tokens[1:])
+                     if t.lexeme in ("fn","record","enum")}
+            def name_position(node):
+                span = node.span
+                token = names.get((span.line,span.column))
+                if token and token.lexeme == node.name:
+                    span = token.span
+                ln = max(0,span.line-1)
+                return ln,_units(lines[ln][:max(0,span.column-1)])
             state.program = prog
             for fn in prog.functions:
-                ln = max(0, fn.span.line - 1)
-                col = max(0, fn.span.column - 1)
+                ln, col = name_position(fn)
                 params_s = ", ".join(f"{p.name}: {_AstFormatter._type(p.type_name)}" for p in fn.params)
                 sig = f"fn {fn.name}({params_s}) -> {_AstFormatter._type(fn.return_type)}"
                 state.definitions[fn.name] = (ln, col)
@@ -103,47 +140,43 @@ class LspServer:
                 state.symbols.append({
                     "name": fn.name,
                     "kind": 12,
-                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(fn.name)}},
-                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(fn.name)}},
+                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(fn.name)}},
+                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(fn.name)}},
                 })
             for rec in prog.records:
-                ln, col = max(0, rec.span.line - 1), max(0, rec.span.column - 1)
+                ln, col = name_position(rec)
                 flds = ", ".join(f"{f.name}: {_AstFormatter._type(f.type_name)}" for f in rec.fields)
                 state.definitions[rec.name] = (ln, col)
                 state.hover_docs[rec.name] = f"```lanflow\nrecord {rec.name} {{ {flds} }}\n```"
                 state.symbols.append({
                     "name": rec.name,
                     "kind": 23,
-                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(rec.name)}},
-                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(rec.name)}},
+                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(rec.name)}},
+                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(rec.name)}},
                 })
             for en in prog.enums:
-                ln, col = max(0, en.span.line - 1), max(0, en.span.column - 1)
+                ln, col = name_position(en)
                 vars_s = ", ".join(v.name for v in en.variants)
                 state.definitions[en.name] = (ln, col)
                 state.hover_docs[en.name] = f"```lanflow\nenum {en.name} {{ {vars_s} }}\n```"
                 state.symbols.append({
                     "name": en.name,
                     "kind": 10,
-                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(en.name)}},
-                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(en.name)}},
+                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(en.name)}},
+                    "selectionRange": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(en.name)}},
                 })
             TypeChecker(prog).check()
             facts = Borrowck().check(prog)
             for v in facts.violations:
-                vline = max(0, (v.span.line - 1)) if v.span else 0
-                vcol = max(0, (v.span.column - 1)) if v.span else 0
                 state.diagnostics.append({
-                    "range": {"start": {"line": vline, "character": vcol}, "end": {"line": vline, "character": vcol + 1}},
+                    "range": diagnostic_range(v.span),
                     "severity": 1,
                     "source": "lanflow",
                     "message": str(v),
                 })
         except LanFlowError as err:
-            line = max(0, (err.span.line - 1)) if err.span else 0
-            col = max(0, (err.span.column - 1)) if err.span else 0
             state.diagnostics.append({
-                "range": {"start": {"line": line, "character": col}, "end": {"line": line, "character": col + 1}},
+                "range": diagnostic_range(err.span),
                 "severity": 1,
                 "source": "lanflow",
                 "message": str(err),
@@ -163,6 +196,7 @@ class LspServer:
                 "id": msg_id,
                 "result": {
                     "capabilities": {
+                        "positionEncoding": "utf-16",
                         "textDocumentSync": 1,
                         "completionProvider": {"triggerCharacters": [".", ":"]},
                         "hoverProvider": True,
@@ -191,7 +225,7 @@ class LspServer:
             out.append({
                 "jsonrpc": "2.0",
                 "method": "textDocument/publishDiagnostics",
-                "params": {"uri": uri, "diagnostics": st.diagnostics},
+                "params": {"uri": uri, "version": st.version, "diagnostics": st.diagnostics},
             })
             return out
 
@@ -199,13 +233,19 @@ class LspServer:
             doc = params.get("textDocument", {})
             uri = doc["uri"]
             changes = params.get("contentChanges", [])
+            previous = self.docs.get(uri)
+            if previous and "version" in doc and doc["version"] <= previous.version:
+                return out
+            if changes and "range" in changes[-1]:
+                # Only full-document synchronization is advertised.
+                return out
             new_text = changes[-1]["text"] if changes else self.docs.get(uri, _DocState(uri, "")).text
             st = self._analyze_document(uri, new_text, doc.get("version", 0))
             self.docs[uri] = st
             out.append({
                 "jsonrpc": "2.0",
                 "method": "textDocument/publishDiagnostics",
-                "params": {"uri": uri, "diagnostics": st.diagnostics},
+                "params": {"uri": uri, "version": st.version, "diagnostics": st.diagnostics},
             })
             return out
 
@@ -213,6 +253,8 @@ class LspServer:
             uri = params.get("textDocument", {}).get("uri")
             if uri:
                 self.docs.pop(uri, None)
+                out.append({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics",
+                            "params":{"uri":uri,"diagnostics":[]}})
             return out
 
         if method == "textDocument/documentSymbol":
@@ -246,7 +288,7 @@ class LspServer:
                 ln, col = st.definitions[ident]
                 res = {
                     "uri": uri,
-                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + len(ident)}},
+                    "range": {"start": {"line": ln, "character": col}, "end": {"line": ln, "character": col + _units(ident)}},
                 }
             out.append({"jsonrpc": "2.0", "id": msg_id, "result": res})
             return out
@@ -282,10 +324,16 @@ class LspServer:
             edits: list[dict] = []
             if st:
                 try:
-                    formatted = format_source(st.text)
-                    lines = st.text.splitlines()
-                    end_line = len(lines)
-                    end_char = len(lines[-1]) if lines else 0
+                    options = params.get("options") or {}
+                    width = options.get("tabSize",4)
+                    if not isinstance(width,int) or not 1 <= width <= 32:
+                        width = 4
+                    lines = _lines(st.text)
+                    formatted = format_source("\n".join(lines),indent_width=width)
+                    if "\r\n" in st.text:
+                        formatted = formatted.replace("\n","\r\n")
+                    end_line = len(lines)-1
+                    end_char = _units(lines[-1])
                     edits.append({
                         "range": {"start": {"line": 0, "character": 0}, "end": {"line": end_line, "character": end_char}},
                         "newText": formatted,

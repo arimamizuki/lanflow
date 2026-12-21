@@ -528,9 +528,16 @@ def format_source(source: str, indent_width: int = 4) -> str:
 def format_file(path: str | Path, *, write: bool = False, indent_width: int = 4) -> tuple[str, bool]:
     """Format a LanFlow file on disk, optionally rewriting it in place."""
     p = Path(path)
-    original = p.read_text(encoding="utf-8")
-    formatted = format_source(original, indent_width=indent_width)
+    raw = p.read_bytes()
+    encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+    original = raw.decode(encoding)
+    normalized = original.replace("\r\n", "\n").replace("\r", "\n")
+    formatted = format_source(normalized, indent_width=indent_width)
+    if "\r\n" in original:
+        formatted = formatted.replace("\n", "\r\n")
+    elif "\r" in original:
+        formatted = formatted.replace("\n", "\r")
     changed = formatted != original
     if write and changed:
-        p.write_text(formatted, encoding="utf-8")
+        p.write_bytes(formatted.encode(encoding))
     return formatted, changed
