@@ -7,11 +7,14 @@ from pathlib import Path
 import tempfile
 
 from bootstrap.check_direct import HERE, invoke
+from bootstrap.width_cases import rejected as width_rejections
 from lanflow.compiler import check_source
 from lanflow.errors import LanFlowError
 
 
 def cases():
+    for bits in (8, 16, 32, 64):
+        yield from width_rejections(bits)
     for filename in ("semantic_rejections.json", "borrow_cases.json"):
         for row in json.loads((HERE / filename).read_text(encoding="utf-8")):
             if row["expected"] != "ok":

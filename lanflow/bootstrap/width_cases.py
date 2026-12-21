@@ -2,11 +2,37 @@
 from bootstrap.check_direct import Case
 
 
+def zero_cases():
+    for bits in (8, 16, 32, 64):
+        for name, op in (("div", "/"), ("rem", "%")):
+            yield Case("trap", f"u{bits}_{name}_zero", 0, "", f"""
+fn calculate(x: UInt{bits}, y: UInt{bits}) -> UInt{bits} {{ return x {op} y }}
+fn main() -> Int32 {{
+    let high: UInt{bits} = {1 << (bits-1)}
+    print(calculate(high, 0))
+    return 0
+}}
+""")
+
+
 def cases(bits):
     typ = f"UInt{bits}"
     high = 1 << (bits - 1)
     maximum = (high << 1) - 1
     mask = (1 << min(bits, 32)) - 1
+    yield Case("width", f"u{bits}_dynamic", 42, "42\n", f"""
+record Box {{ value: {typ} }}
+fn narrow(src: Int32) -> {typ} {{
+    let x: {typ} = src
+    var b = Box {{ value: x }}
+    b.value = src
+    var a: Array<{typ}> = [0]
+    a[0] = src
+    if a[0] != b.value {{ return 0 }}
+    return x
+}}
+fn main() -> Int32 {{ print(narrow(42)) return 42 }}
+""")
     yield Case("width", f"u{bits}_scalar", 42, f"{maximum}\n{high}\n0\n", f"""
 fn twice(x: {typ}, by: {typ}) -> {typ} {{
     return x << by
@@ -62,6 +88,22 @@ fn main() -> Int32 {{
     return 42
 }}
 """)
+    yield Case("width", f"u{bits}_module", 42, f"{maximum}\n", f"""module app
+import numbers
+fn main() -> Int32 {{
+    let all: {typ} = 0x{maximum:X}
+    let items: Array<{typ}> = [0, {maximum}]
+    var index: Map<{typ},{typ}> = Map{{0: 1, {maximum}: 0}}
+    index[0] = roundtrip(items[1])
+    if index[0] != all || index[all] != 0 {{ return 1 }}
+    let wide = all as UInt64
+    if wide != {maximum} {{ return 2 }}
+    let negative = -1
+    if (negative as {typ}) != all {{ return 3 }}
+    print(roundtrip(all))
+    return 42
+}}
+""", (("numbers", f"module numbers\nfn roundtrip(n: {typ}) -> {typ} {{ return n }}\n"),))
 
 
 def rejected(bits):
@@ -72,4 +114,7 @@ def rejected(bits):
             "expected": f"integer literal out of range for {typ}"}
     yield {"name": f"u{bits}_operand_overflow", "source": (
         f"fn main() -> Int32 {{ let n: {typ} = 0 print(n + {1 << bits}) return 0 }}"),
+        "expected": f"integer literal out of range for {typ}"}
+    yield {"name": f"u{bits}_negative", "source": (
+        f"fn main() -> Int32 {{ let n: {typ} = -1 print(n) return 0 }}"),
         "expected": f"integer literal out of range for {typ}"}

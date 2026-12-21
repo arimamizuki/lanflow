@@ -127,7 +127,9 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--edges-only", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--edges-only", action="store_true")
+    group.add_argument("--widths-only", action="store_true")
     args = parser.parse_args(argv)
     args.opt = [0, 3]
     args.compiler = args.compiler.resolve(strict=True)
@@ -144,6 +146,12 @@ def main(argv=None):
     inputs += [direct.Case("edge", **row) for row in edges]
     inputs.append(direct.Case("edge", "direct_regressions", 0, "42\n",
                               (direct.HERE / "direct_regressions.lf").read_text(encoding="utf-8")))
+    if args.widths_only:
+        inputs.clear()
+    if not args.edges_only:
+        from bootstrap.width_cases import cases as width_cases
+        for bits in (8, 16, 32, 64):
+            inputs.extend(width_cases(bits))
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         rows = list(pool.map(lambda case: compare(case, args), inputs))
     modes = list(rows[0]["results"])

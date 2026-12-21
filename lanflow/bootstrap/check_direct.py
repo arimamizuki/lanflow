@@ -28,6 +28,7 @@ class Case:
     status: int
     stdout: str
     source: str | None = None
+    modules: tuple[tuple[str, str], ...] = ()
 
 
 def cases(path: Path, suite: str):
@@ -76,6 +77,10 @@ def prepare(case, work):
                         ignore=shutil.ignore_patterns("*.exe", "*.o", "*.ll", ".lanflow-cache"))
         return Path("examples") / (case.name + ".lf")
     src = Path("input.lf")
+    for name, contents in case.modules:
+        if not name.isidentifier() or name == "input":
+            raise ValueError(f"invalid module name: {name}")
+        (work / f"{name}.lf").write_bytes(contents.encode("utf-8"))
     (work / src).write_bytes(case.source.encode("utf-8"))
     return src
 
