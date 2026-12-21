@@ -4,6 +4,13 @@ from lanflow.compiler import run_source
 from lanflow.numeric import saturating_i32
 
 
+def test_record_literal_first_field_after_newline(capsys):
+    from bootstrap.check_direct import HERE, cases
+    case = next(c for c in cases(HERE / "semantic_edges.json", "codegen") if c.name == "multiline_record")
+    assert run_source(case.source) == case.status
+    assert capsys.readouterr().out == case.stdout
+
+
 def test_direct_backend_regressions_on_interpreter(capsys):
     source = Path(__file__).resolve().parents[1] / "bootstrap" / "direct_regressions.lf"
     assert run_source(source.read_text(encoding="utf-8")) == 0

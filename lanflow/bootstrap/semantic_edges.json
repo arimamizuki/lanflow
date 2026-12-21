@@ -1,5 +1,11 @@
 [
   {
+    "name": "multiline_record",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 {\n    let p = Pair {\n        // Keep the first field on its own line.\n        a: 12,\n        b: 30\n    }\n    let ok = true\n    if ok {\n        print(p.a+p.b)\n    }\n    return 0\n}\n",
+    "status": 0,
+    "stdout": "42\n"
+  },
+  {
     "name": "nested_option",
     "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    defer { print(7) }\n    try {\n        defer { print(5) }\n        try {\n            defer { print(1) }\n            return unwrap(x)\n        } catch msg {\n            defer { print(3) }\n            print(2)\n        }\n        print(4)\n    } catch e { return 99 }\n    print(6)\n    return 0\n}\n",
     "status": 0,
