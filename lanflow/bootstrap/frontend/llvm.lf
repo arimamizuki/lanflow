@@ -1470,6 +1470,8 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lanes = name
             if lanes == "~" { lanes = "8" }
             llLine(g,"  call void @lf_parallel(ptr "+worker+", i32 "+low+", i32 "+high+", i32 "+lanes+")")
+            // Joining a failed worker sets the caller's pending error, as await does.
+            if number(c,"usesCatch") != 0 { llPropagate(g) }
         } else if kind == "SpawnStmt" {
             let task = llClosure(g,item)
             llLine(g,"  call ptr @lf_launch(ptr "+task+", ptr null)")
