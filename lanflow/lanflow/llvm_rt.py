@@ -129,9 +129,58 @@ char *lf_llvm_text_concat(const char *a, const char *b) {
 }
 
 
+// Keep the Array ABI out of the C call boundary (different aggregate
+// conventions on Win64 and SysV). Store the strings behind the pointer table.
+char **lf_llvm_text_split(const char *s, const char *sep, int32_t *count) {
+    size_t len = strlen(s), step = strlen(sep);
+    size_t n = step ? 1 : len;
+    if (step) {
+        const char *p = s;
+        while ((p = strstr(p, sep)) != NULL) { ++n; p += step; }
+    }
+    if (n > INT32_MAX || n > (SIZE_MAX - len) / (sizeof(char *) + 1)) abort();
+    *count = (int32_t)n;
+    char **table = lf_alloc(n * (sizeof(char *) + 1) + len);
+    char *dest = (char *)(table + n);
+    for (size_t i = 0; i < n; ++i) {
+        const char *end = step ? strstr(s, sep) : s + 1;
+        size_t bytes = end ? (size_t)(end - s) : strlen(s);
+        table[i] = dest;
+        memcpy(dest, s, bytes);
+        dest[bytes] = '\0';
+        dest += bytes + 1;
+        if (end) s = end + step;
+    }
+    return table;
+}
+char *lf_llvm_text_join(int32_t count, const char *const *parts, const char *sep) {
+    size_t total = 1, step = strlen(sep);
+    for (int32_t i = 0; i < count; ++i) {
+        size_t n = strlen(parts[i]);
+        if (n > SIZE_MAX - total) abort();
+        total += n;
+        if (i && step > SIZE_MAX - total) abort();
+        if (i) total += step;
+    }
+    char *out = lf_alloc(total), *p = out;
+    for (int32_t i = 0; i < count; ++i) {
+        if (i) { memcpy(p, sep, step); p += step; }
+        size_t n = strlen(parts[i]);
+        memcpy(p, parts[i], n);
+        p += n;
+    }
+    *p = '\0';
+    return out;
+}
+
 // Index plus one leaves zero as the empty-slot sentinel. Dense payloads
 // stay in insertion order, independent of the probing layout.
-typedef struct { uint64_t hash; union { char *text; int32_t number; }; uint32_t slot; } LFMapEntry;
+typedef struct {
+    uint64_t hash;
+    union { char *text; int32_t number; };
+    uint32_t slot;
+    unsigned char *borrowed;
+} LFMapEntry;
 typedef struct { int32_t text_key, width, size, cap; LFMapEntry *entries; unsigned char *values; } LFMap;
 static void lf_map_storage(LFMap *m, int32_t cap) {
     size_t stride = sizeof(LFMapEntry) + (size_t)m->width;
@@ -141,6 +190,7 @@ static void lf_map_storage(LFMap *m, int32_t cap) {
     m->values = (unsigned char *)(m->entries + cap);
 }
 static unsigned char *lf_map_value(LFMap *m, LFMapEntry *e) {
+    if (e->borrowed) return e->borrowed;
     return m->values + (size_t)(e->slot - 1) * (size_t)m->width;
 }
 static uint64_t lf_hash(const void *key, int text) {
@@ -207,12 +257,26 @@ bool lf_llvm_map_get(void *map, const void *key, void *out) {
     else memset(out, 0, (size_t)m->width);
     return e->slot != 0;
 }
+// Promote only borrowed payloads. The entry (including the pointer) moves
+// on rehash, but all reads, writes and aliases keep using the same cell.
+void *lf_llvm_map_borrow(void *map, const void *key) {
+    LFMap *m = (LFMap *)map;
+    LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->text_key));
+    if (!e->slot) abort();
+    if (!e->borrowed) {
+        unsigned char *cell = lf_alloc((size_t)m->width);
+        memcpy(cell, lf_map_value(m, e), (size_t)m->width);
+        e->borrowed = cell;
+    }
+    return e->borrowed;
+}
 void lf_llvm_map_free(void *map) {
     LFMap *m = (LFMap *)map;
     // Text keys are copied on insertion. Values are shallow byte copies.
-    if (m->text_key)
-        for (int32_t i = 0; i < m->cap; ++i)
-            if (m->entries[i].slot) free(m->entries[i].text);
+    for (int32_t i = 0; i < m->cap; ++i) {
+        if (m->text_key && m->entries[i].slot) free(m->entries[i].text);
+        free(m->entries[i].borrowed);
+    }
     free(m->entries);
     free(m);
 }

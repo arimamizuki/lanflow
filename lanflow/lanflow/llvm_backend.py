@@ -547,7 +547,10 @@ class _LLVMEmitter:
                         val_types[ins.result] = "ptr"
                     elif ins.op == "borrow.index" and ins.args:
                         arr_raw = raw_types.get(ins.args[0], "Array<Int32>")
-                        inner = arr_raw[6:-1].strip() if arr_raw.startswith("Array<") else "Int32"
+                        if arr_raw.startswith("Map<"):
+                            inner = _split_top_args(arr_raw[4:-1])[1]
+                        else:
+                            inner = arr_raw[6:-1].strip() if arr_raw.startswith("Array<") else "Int32"
                         mode = ins.args[2] if len(ins.args) > 2 else "ref"
                         raw_types[ins.result] = f"{'MutRef' if mode == 'mut' else 'Ref'}<{inner}>"
                         val_types[ins.result] = "ptr"
@@ -1036,7 +1039,7 @@ class _LLVMEmitter:
                     for fidx, fname in enumerate(fnames):
                         fv = fmap[fname]
                         _, fv_v = load_val(fv, val_types)
-                        ft = _llvm_ty(rdecl.fields[fidx].type_name.name, self.record_names, self.payload_enums) if rdecl else load_val(fv, val_types)[0]
+                        ft = _llvm_ty(_raw_tn(rdecl.fields[fidx].type_name), self.record_names, self.payload_enums) if rdecl else load_val(fv, val_types)[0]
                         is_last = (fidx == len(fnames) - 1)
                         dst_tmp = ins.result if is_last else self._next_tmp()
                         lines.append(f"  {dst_tmp} = insertvalue {rty} {cur}, {ft} {fv_v}, {fidx}")
@@ -1142,6 +1145,12 @@ class _LLVMEmitter:
                     lines.append(f"  {ins.result} = getelementptr inbounds %rec.{rec_raw}, ptr {base_ptr}, i32 0, i32 {fidx}")
                 elif op == "borrow.index" and ins.result:
                     arr_raw = raw_types.get(ins.args[0], "Array<Int32>")
+                    if arr_raw.startswith("Map<"):
+                        self.rt_symbols.add("map_borrow")
+                        _, m = load_val(ins.args[0])
+                        key = value_slot(ins.args[1])
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_map_borrow(ptr {m}, ptr {key})")
+                        continue
                     eraw = arr_raw[6:-1].strip() if arr_raw.startswith("Array<") else "Int32"
                     ety = _llvm_ty(eraw, self.record_names, self.payload_enums)
                     _, av = load_val(ins.args[0], val_types)
@@ -1278,6 +1287,26 @@ class _LLVMEmitter:
                         self.rt_symbols.add("text_len")
                         _, value = load_val(ins.args[0])
                         lines.append(f"  {ins.result} = call i32 @lf_llvm_text_len(ptr {value})")
+                    elif callee == "text_split":
+                        self.rt_symbols.add("text_split")
+                        _, text = load_val(ins.args[0])
+                        _, sep = load_val(ins.args[1])
+                        count = scratch_slot("i32")
+                        data, n, part = self._next_tmp(), self._next_tmp(), self._next_tmp()
+                        lines.append(f"  {data} = call ptr @lf_llvm_text_split(ptr {text}, ptr {sep}, ptr {count})")
+                        lines.append(f"  {n} = load i32, ptr {count}")
+                        lines.append(f"  {part} = insertvalue {{ i32, ptr }} undef, i32 {n}, 0")
+                        lines.append(f"  {ins.result} = insertvalue {{ i32, ptr }} {part}, ptr {data}, 1")
+                        initialize_result(ins.result, lines)
+                    elif callee == "text_join":
+                        self.rt_symbols.add("text_join")
+                        _, parts = load_val(ins.args[0])
+                        _, sep = load_val(ins.args[1])
+                        n, data = self._next_tmp(), self._next_tmp()
+                        lines.append(f"  {n} = extractvalue {{ i32, ptr }} {parts}, 0")
+                        lines.append(f"  {data} = extractvalue {{ i32, ptr }} {parts}, 1")
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_text_join(i32 {n}, ptr {data}, ptr {sep})")
+                        initialize_result(ins.result, lines)
                     elif callee == "print":
                         self.needs_printf = True
                         ty, av = load_val(ins.args[0], val_types)
@@ -1673,6 +1702,8 @@ class _LLVMEmitter:
             "text_join_eq": "i32 @lf_llvm_text_join_eq(ptr, ptr, ptr)",
             "text_from_utf8": "ptr @lf_llvm_text_from_utf8(ptr, i32, ptr)",
             "text_len": "i32 @lf_llvm_text_len(ptr)",
+            "text_split": "ptr @lf_llvm_text_split(ptr, ptr, ptr)",
+            "text_join": "ptr @lf_llvm_text_join(i32, ptr, ptr)",
             "text_concat": "ptr @lf_llvm_text_concat(ptr, ptr)",
             "text_cmp": "i32 @lf_llvm_text_cmp(ptr, ptr)",
             "rt_init_small": "void @lf_llvm_rt_init_small()",
@@ -1682,6 +1713,7 @@ class _LLVMEmitter:
             "soa_pack_i32": "ptr @lf_llvm_soa_pack_i32(ptr, i32, i32, i32)",
             "soa_free": "void @lf_llvm_soa_free(ptr)",
             "map_new": "ptr @lf_llvm_map_new(i32, i32)", "map_set": "void @lf_llvm_map_set(ptr, ptr, ptr)",
+            "map_borrow": "ptr @lf_llvm_map_borrow(ptr, ptr)",
             "map_get": "i1 @lf_llvm_map_get(ptr, ptr, ptr)", "map_len": "i32 @lf_llvm_map_len(ptr)",
             "chan_new": "ptr @lf_llvm_chan_new(i32, i32)", "chan_send": "void @lf_llvm_chan_send(ptr, ptr)",
             "chan_recv": "void @lf_llvm_chan_recv(ptr, ptr)", "chan_close": "void @lf_llvm_chan_close(ptr)",

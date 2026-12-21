@@ -490,7 +490,12 @@ class Interpreter:
             return arguments[0]
         if name == "print":
             value = arguments[0]
-            print(int(value) if isinstance(value, bool) else value)
+            # C11 and LLVM use %g for Float64 and print Bool numerically.
+            if isinstance(value, float):
+                value = format(value, "g")
+            elif isinstance(value, bool):
+                value = int(value)
+            print(value)
             return None
         if name == "channel":
             return Channel(int(arguments[0]))
