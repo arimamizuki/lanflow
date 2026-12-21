@@ -44,6 +44,21 @@ def cases():
         yield name, source
 
 
+def sample_path(root: Path, label: str) -> Path | None:
+    if label == "lanflow_front.lf":
+        return root / "bootstrap" / label
+    if Path(label).name == label and label.endswith(".lf"):
+        candidate = root / "examples" / label
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def copy_samples(work: Path) -> None:
+    shutil.copytree(ROOT / "examples", work / "examples")
+    shutil.copytree(ROOT / "bootstrap/frontend", work / "bootstrap/frontend")
+
+
 def verify(executables, cases):
     """Compare each executable's --check output and status against the host."""
     if not executables:
@@ -52,14 +67,10 @@ def verify(executables, cases):
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
-        examples = work / "examples"
-        shutil.copytree(ROOT / "examples", examples)
+        copy_samples(work)
         for label, source in cases:
-            # Only real examples get sibling files. Extracted snippets with
-            # unresolved imports must report the missing module on both sides.
-            example = examples / label
-            path = (example if Path(label).name == label and label.endswith(".lf")
-                    and example.is_file() else work / "source.lf")
+            # Extracted snippets must not see modules next to real entry files.
+            path = sample_path(work, label) or work / "source.lf"
             path.write_text(source, encoding="utf8")
             expected = host(source, path=path)
             expected_stdout = "ok" if expected == "ok" else "err " + expected

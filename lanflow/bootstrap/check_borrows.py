@@ -12,16 +12,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lanflow.compiler import parse_source
+from lanflow.compiler import load_file, parse_source
 from lanflow.errors import LanFlowError
 from lanflow.typesys import TypeChecker
 from lanflow.borrowck import Borrowck
 
 
-def result(source: str) -> str | None:
+def result(source: str, *, path: Path | None = None) -> str | None:
     """Return the expected marker/message, skipping programs that do not type-check."""
     try:
-        program = parse_source(source)
+        program = load_file(path) if path else parse_source(source)
         TypeChecker(program).check_types()
     except LanFlowError:
         return None
@@ -44,25 +44,30 @@ def cases():
 
 def corpus():
     """Combine validated borrow fixtures with type-correct frontend samples."""
-    from bootstrap.check_semantics import corpus as semantic_corpus
+    from bootstrap.check_semantics import corpus as semantic_corpus, sample_path
 
     inputs = list(cases())
     for label, source in semantic_corpus()[0]:
-        if result(source) is not None:
+        if result(source, path=sample_path(ROOT, label)) is not None:
             inputs.append((label, source))
     return inputs
 
 
 def verify(executables, inputs):
     """Compare native --borrow output and status; return accepted/rejected counts."""
+    from bootstrap.check_semantics import copy_samples, sample_path
+
     if not executables:
         raise ValueError("provide at least one native frontend")
     ok_count = err_count = 0
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "source.lf"
+        work = Path(tmp)
+        copy_samples(work)
         for label, source in inputs:
-            expected = result(source)
+            path = sample_path(work, label) or work / "source.lf"
+            path.write_text(source, encoding="utf8")
+            expected = result(source, path=path)
             if expected is None:
                 raise AssertionError(f"{label}: input failed type checking")
             stdout = "ok" if expected == "ok" else "err " + expected
@@ -71,7 +76,6 @@ def verify(executables, inputs):
                 ok_count += 1
             else:
                 err_count += 1
-            path.write_text(source, encoding="utf8")
             for exe in executables:
                 try:
                     done = subprocess.run([str(exe), str(path), "--borrow"], capture_output=True,
