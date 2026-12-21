@@ -71,6 +71,14 @@ static inline void *b_alloc(size_t count, size_t size){
         p->capacity=cap;
 #endif
         b_lock();p->prev=b_blocks;b_blocks=p;b_unlock();
+        /* Full-size allocations have no free tail. Keep the worker's
+           partially filled small block available for its next request. */
+        if(n==cap){
+#ifdef LF_ARENA_STATS
+            p->requested=count*size;
+#endif
+            return p->data;
+        }
         p->left=cap;b_heap=p;
     }
 #ifdef LF_ARENA_STATS

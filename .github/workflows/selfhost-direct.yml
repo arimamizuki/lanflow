@@ -112,6 +112,7 @@ jobs:
             --runtime build/selfhost/llvm_runtime.o --opt 0 3 --output build/proof/direct.json
           python -m bootstrap.check_rendezvous --build build/selfhost --runs 30 \
             --output build/proof/rendezvous.json
+          python -m bootstrap.check_stability --build build/selfhost --output build/proof/stability.json
       - name: Full test suite
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
