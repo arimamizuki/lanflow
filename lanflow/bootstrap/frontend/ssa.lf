@@ -1,0 +1,63 @@
+fn llHere(c: Checker) -> Int32 { return number(c, "ll.current") }
+fn llStart(g: LL, id: Int32) -> Unit {
+    mark(g.c, "ll.current", id)
+    llLine(g, "b" + int_to_text(id) + ":")
+    mark(g.c, llKey(id) + "slot", number(g.c, "ll.size"))
+    llLine(g, "")
+}
+fn llEdge(c: Checker, dest: Int32) -> Text {
+    let key = llKey(dest)
+    let n = number(c, key + "pred")
+    mark(c, key + "p" + int_to_text(n), llHere(c))
+    mark(c, key + "pred", n+1)
+    return "label %b" + int_to_text(dest)
+}
+fn llJump(g: LL, dest: Int32) -> Unit {
+    if llHere(g.c) == 0 { return }
+    llLine(g, "  br " + llEdge(g.c, dest))
+    mark(g.c, "ll.current", 0)
+}
+fn llBranch(g: LL, cond: Text, yes: Int32, no: Int32) -> Unit {
+    llLine(g, "  br i1 " + cond + ", " + llEdge(g.c, yes) + ", " + llEdge(g.c, no))
+    mark(g.c, "ll.current", 0)
+}
+fn llWrite(c: Checker, variable: Int32, value: Text) -> Unit {
+    save(c, llKey(llHere(c)) + "def" + int_to_text(variable), value)
+}
+fn llRead(c: Checker, block: Int32, variable: Int32) -> Text {
+    let constant = fact(c,llKey(variable)+"fixed")
+    if constant != "" { return constant }
+    let key = llKey(block) + "def" + int_to_text(variable)
+    if fact(c, key) != "" { return fact(c, key) }
+    if variable == 0 || number(c, llKey(block) + "pred") == 0 {
+        return reject(c, "direct LLVM: missing binding on incoming edge")
+    }
+    let reg = "%v" + int_to_text(llId(c))
+    save(c, key, reg)
+    let i = number(c, "ll.pending")
+    let task = "ll.phi" + int_to_text(i)
+    mark(c, task + "block", block)
+    mark(c, task + "var", variable)
+    save(c, task, reg)
+    mark(c, "ll.pending", i+1)
+    return reg
+}
+fn llResolve(g: LL) -> Unit {
+    let c = g.c
+    var lines = g.lines
+    var i = 0
+    while i < number(c, "ll.pending") && c.facts["!"] == "" {
+        let task = "ll.phi" + int_to_text(i)
+        let key = llKey(number(c, task + "block"))
+        let variable = number(c, task + "var")
+        var args = ""
+        for j in 0..number(c, key + "pred") {
+            let pred = number(c, key + "p" + int_to_text(j))
+            let val = llRead(c, pred, variable)
+            args = appendType(args, "[ " + val + ", %b" + int_to_text(pred) + " ]")
+        }
+        let slotId = number(c, key + "slot")
+        lines[slotId] = lines[slotId] + "  " + fact(c, task) + " = phi " + fact(c, llKey(variable)+"ty") + " " + args + "\n"
+        i = i+1
+    }
+}
