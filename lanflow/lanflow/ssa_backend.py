@@ -172,11 +172,23 @@ class _SSAC11Emitter:
                 return FLOAT
             except ValueError:
                 pass
+        if arg.isdigit():
+            val = int(arg)
+            if val > 4294967295:
+                return Type("UInt64")
+            if val > 2147483647:
+                return Type("UInt32")
         return INT
 
     def _fmt_arg(self, arg: str) -> str:
         if arg.startswith("%"):
             return self._reg_var(arg)
+        if arg.isdigit():
+            val = int(arg)
+            if val > 4294967295:
+                return f"{arg}ULL"
+            if val > 2147483647:
+                return f"{arg}u"
         return arg
 
     def _infer_fn_types(self, fn: IRFunction) -> dict[str, Type]:
@@ -664,6 +676,8 @@ class _SSAC11Emitter:
                 expr_s = f'printf("%c\\n", {ae})'
             elif at.name == "UInt64":
                 expr_s = f'printf("%llu\\n", (unsigned long long)({ae}))'
+            elif at.name in {"UInt8", "UInt16", "UInt32"}:
+                expr_s = f'printf("%u\\n", (unsigned)({ae}))'
             else:
                 expr_s = f'printf("%d\\n", (int)({ae}))'
         elif cname == "len":
@@ -1738,6 +1752,8 @@ class _SSAC11Emitter:
                         rhs = f"(strcmp({le}, {re}) {op} 0)"
                     else:
                         rhs = f"({le} {op} {re})"
+                elif op == "cast" and args[0] == "Int32":
+                    rhs = f"lf_sat_i32({self._fmt_arg(args[1])})"
                 elif op == "cast":
                     rhs = f"(({self.ce.ctype(self._resolve(_parse_type_str(args[0])))})({self._fmt_arg(args[1])}))"
                 elif op == "array.make":

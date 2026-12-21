@@ -1,0 +1,16 @@
+fn main() -> Int32 {
+    let big: UInt32 = 4000000000
+    let mask: UInt32 = 0x80000000
+    if !(big > 100) || !(mask < big) { return 1 }
+    if big / 2 != 2000000000 || (big + 1) % 2 != 1 { return 2 }
+    let shifted: UInt32 = mask >> 31
+    if shifted != 1 || (shifted << 4) != 16 { return 3 }
+    let half: Float64 = 1.5 + 0.1 + 0.4
+    let whole: Int32 = (half * 2.0) as Int32
+    let back: Float64 = (whole as Float64) + 0.25
+    if whole != 4 || back != 4.25 { return 4 }
+    print(big)
+    print(back)
+    print(comptime (20 + 22))
+    return 0
+}

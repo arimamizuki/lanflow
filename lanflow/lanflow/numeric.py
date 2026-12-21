@@ -14,3 +14,10 @@ def remainder(a, b):
     if isinstance(a, int) and isinstance(b, int):
         return a - b * divide(a, b)
     return a % b
+
+
+def saturating_i32(value: float | int) -> int:
+    """Truncate toward zero, matching LLVM fptosi.sat.i32.f64."""
+    if value != value:
+        return 0
+    return int(max(-2147483648, min(2147483647, value)))

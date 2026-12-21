@@ -61,9 +61,11 @@ build/direct/values
 
 ### 直接后端的范围
 
-Int32、Bool 使用原生寄存器。Text、Bytes、Array、Map、记录和读取文件所需的 Result 通过指针传递。记录字段更新产生副本，数组和 Map 共享底层容器。支持函数递归、短路、条件表达式、范围和数组循环、break、continue。整数除余扩展到 i64，零除触发 trap。
+Int32、UInt32、Bool 和 Float64 直接使用原生寄存器；纯标量与浮点程序（如 `direct.lf`、`direct_scalar_float.lf`）无需链接 `llvm_runtime.o`，仅调用标准 C 的 `printf`/`puts`。Text、Bytes、Array、Map、记录、CancelToken 和 Option/Result 通过 16 字节带标签指针传递，其中的装箱/拆箱、记录与数组构造/更新、字段与字节索引、`len`/`text_len`/`bytes_len`/`bytes_slice`/`is_ok`/`is_some` 及基本引用投影已直接由 `lanflow_front.lf` 生成内联 LLVM IR，减少对 `llvm_runtime.c` 的依赖；`llvm_runtime.c` 仅保留 arena 分配、哈希 Map、字符串切分/替换/拼接、线程/通道/select/取消令牌、锁同步、错误状态以及文件/时钟/环境变量/TCP 等系统原语。
 
-直接后端已覆盖 Float64 运算、Char、元组、枚举匹配、接口方法调用、Option 和 Result 的常用操作、问号传播、unwrap 与 try/catch。仍有未覆盖的功能，包括 UInt32、select、任意嵌套字段写入和完整异常处理。脚本用 UInt32 检查不支持的输入是否明确失败，并确认没有输出部分 IR。直接后端不会回退到 C。
+直接后端已覆盖 Int32/UInt32（含十六进制字面量、无符号除余与比较、逻辑/算术移位）、Float64 运算、Char、元组、枚举匹配与比较、Bytes 比较、接口方法调用、Option 和 Result 的常用操作、问号传播、unwrap、try/catch、defer、cast（Int32/Float64）、comptime、任意嵌套记录字段与容器下标写入（保留记录写时复制和拆字段借用语义）、阻塞与非阻塞 `select` 语句及 `select(...)` 轮询、`CancelToken`/`recv_cancel`、`lock`/`unlock`、`text_split`/`text_replace`/`text_join`、`now_ms`/`sleep_ms`/`env_get` 以及 TCP 环回读写。
+
+仍有未覆盖的功能，包括 UInt8/UInt16/UInt64、`extern "C"`、Python 互操作和 async 接口方法。脚本用 UInt64 检查不支持的输入是否明确失败，并确认没有输出部分 IR。直接后端不会回退到 C。
 
 取过地址的局部绑定使用稳定的存储单元，其他局部变量继续使用 SSA。字段引用通过父引用读写，数组和 Map 元素引用保存容器和索引，以便容器扩容后仍能找到元素。
 
@@ -71,8 +73,8 @@ Int32、Bool 使用原生寄存器。Text、Bytes、Array、Map、记录和读�
 
 直接后端复用类型检查器记录的实参类型，为直接调用的泛型函数生成具体实例。递归调用复用已登记的实例。闭包转换为独立函数和捕获环境，在创建时保存捕获值，通道和同步对象共享句柄。
 
-支持 spawn、async 块、具名 async 函数、await、channel/send/recv/close、atomic 的 load/store/add、mutex 的 get/set，以及整数范围 parallel for。并行循环在调用者处按顺序计算上下界，按连续区间分配工作，返回前等待各分区结束。默认 8 个工作线程，显式线程数为 1 到 32。
+支持 spawn、async 块、具名 async 函数、await、channel/send/recv/recv_cancel/select/close、CancelToken、atomic 的 load/store/add、mutex 的 lock/unlock/get/set，以及整数范围 parallel for。并行循环在调用者处按顺序计算上下界，按连续区间分配工作，返回前等待各分区结束。默认 8 个工作线程，显式线程数为 1 到 32。
 
-构建时 direct_tasks.lf 会在 O0 和 O3 下运行，预期打印 42。运行时使用原生线程，每个任务创建一个线程，线程句柄在主程序结束前统一回收。原子和互斥单元通过共享锁实现，适用于语义验证，尚未针对长时间运行的大量任务优化。
+构建时 `direct_tasks.lf`、`direct_language.lf`、`direct_scalar_float.lf` 和 `direct_features.lf` 会在 O0 和 O3 下运行，均验证预期输出。运行时使用原生线程，每个任务创建一个线程，线程句柄在主程序结束前统一回收。Windows TCP 支持在首次调用时动态加载 `ws2_32.dll`，因此链接 `llvm_runtime.o` 无需额外 `-lws2_32` 参数。
 
 直接后端为 pipeline 的每条边按目标阶段的容量创建通道。阶段参数按输入通道、输出通道、外部实参排列。所有阶段启动后再等待各阶段完成，阶段结束时关闭该阶段的输出边。direct_language.lf 用容量为 1 的通道传送两个整数，同时检查字段借用、接口调用、枚举匹配、浮点运算和异常捕获。O0 和 O3 均应打印 42。

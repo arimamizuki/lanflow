@@ -495,22 +495,43 @@ class TypeChecker:
         elif isinstance(statement, FieldAssignStmt):
             target_expr = statement.target.target
             target_type = self._expr(target_expr, env)
-            if isinstance(target_expr, DerefExpr):
-                reference_type = self._expr(target_expr.operand, env)
-                if reference_type.name == "Ref":
-                    raise LanFlowError("cannot assign through immutable reference", statement.span)
-                if reference_type.name != "MutRef":
-                    raise LanFlowError("field assignment target must be a mutable reference", statement.span)
-            elif target_type.name == "Ref":
+            if target_type.name == "Ref":
                 raise LanFlowError("cannot assign through immutable reference", statement.span)
-            elif target_type.name != "MutRef":
-                if not isinstance(target_expr, NameExpr):
-                    raise LanFlowError("field assignment target must be a record binding", statement.span)
-                symbol = self._symbol(target_expr.name, env, statement.span)
-                if not symbol.mutable:
-                    raise LanFlowError(f"cannot assign to field of immutable binding {target_expr.name}", statement.span)
+            cur = target_expr
+            via_mut_ref = target_type.name == "MutRef"
+            while not via_mut_ref and isinstance(cur, (FieldExpr, IndexExpr)):
+                cur_type = self._expr(cur, env)
+                if cur_type.name == "Ref":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                if cur_type.name == "MutRef":
+                    via_mut_ref = True
+                    break
+                cur = cur.target if isinstance(cur, FieldExpr) else cur.collection
+            if not via_mut_ref:
+                root_type = self._expr(cur, env)
+                if root_type.name == "Ref":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                if isinstance(cur, DerefExpr):
+                    reference_type = self._expr(cur.operand, env)
+                    if reference_type.name == "Ref":
+                        raise LanFlowError("cannot assign through immutable reference", statement.span)
+                    if reference_type.name != "MutRef":
+                        raise LanFlowError("field assignment target must be a mutable reference", statement.span)
+                elif root_type.name != "MutRef":
+                    if not isinstance(cur, NameExpr):
+                        raise LanFlowError("field assignment target must be a record binding", statement.span)
+                    symbol = self._symbol(cur.name, env, statement.span)
+                    if not symbol.mutable:
+                        raise LanFlowError(f"cannot assign to field of immutable binding {cur.name}", statement.span)
             field_type = self._expr(statement.target, env)
-            self._require_same(field_type, self._expr(statement.value, env), statement.span)
+            val_type = self._expr(statement.value, env)
+            if field_type in UINT_TYPES and val_type == INT:
+                if isinstance(statement.value, IntLiteral):
+                    limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[field_type.name]
+                    if not 0 <= statement.value.value < limit:
+                        raise LanFlowError(f"integer literal out of range for {field_type.name}", statement.span)
+                val_type = field_type
+            self._require_same(field_type, val_type, statement.span)
             self._refine_expr_type(statement.value, field_type)
         elif isinstance(statement, IndexAssignStmt):
             collection_type = self._expr(statement.target.collection, env)
@@ -526,18 +547,39 @@ class TypeChecker:
                 return
             if collection_type.name == "Ref":
                 raise LanFlowError("cannot assign through immutable reference", statement.span)
-            if isinstance(statement.target.collection, DerefExpr) and collection_type.name == "Array":
-                reference = statement.target.collection.operand.inferred_type
-                if reference.name != "MutRef":
+            cur = statement.target.collection
+            via_mut_ref = collection_type.name == "MutRef"
+            while not via_mut_ref and isinstance(cur, (FieldExpr, IndexExpr)):
+                cur_type = self._expr(cur, env)
+                if cur_type.name == "Ref":
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
-            elif collection_type.name != "MutRef":
-                if not isinstance(statement.target.collection, NameExpr):
-                    raise LanFlowError("index assignment target must be an array or map binding", statement.span)
-                symbol = self._symbol(statement.target.collection.name, env, statement.span)
-                if not symbol.mutable:
-                    raise LanFlowError(f"cannot assign through immutable binding {statement.target.collection.name}", statement.span)
+                if cur_type.name == "MutRef":
+                    via_mut_ref = True
+                    break
+                cur = cur.target if isinstance(cur, FieldExpr) else cur.collection
+            if not via_mut_ref:
+                root_type = self._expr(cur, env)
+                if root_type.name == "Ref":
+                    raise LanFlowError("cannot assign through immutable reference", statement.span)
+                if isinstance(cur, DerefExpr) and (root_type.name == "Array" or cur is not statement.target.collection):
+                    reference = cur.operand.inferred_type
+                    if reference.name != "MutRef":
+                        raise LanFlowError("cannot assign through immutable reference", statement.span)
+                elif root_type.name != "MutRef":
+                    if not isinstance(cur, NameExpr):
+                        raise LanFlowError("index assignment target must be an array or map binding", statement.span)
+                    symbol = self._symbol(cur.name, env, statement.span)
+                    if not symbol.mutable:
+                        raise LanFlowError(f"cannot assign through immutable binding {cur.name}", statement.span)
             element_type = self._expr(statement.target, env)
-            self._require_same(element_type, self._expr(statement.value, env), statement.span)
+            val_type = self._expr(statement.value, env)
+            if element_type in UINT_TYPES and val_type == INT:
+                if isinstance(statement.value, IntLiteral):
+                    limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[element_type.name]
+                    if not 0 <= statement.value.value < limit:
+                        raise LanFlowError(f"integer literal out of range for {element_type.name}", statement.span)
+                val_type = element_type
+            self._require_same(element_type, val_type, statement.span)
             self._refine_expr_type(statement.value, element_type)
         elif isinstance(statement, ExprStmt):
             self._expr(statement.expression, env)

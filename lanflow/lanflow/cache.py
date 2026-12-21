@@ -59,7 +59,7 @@ def _collect_source_fingerprint(entry_file: Path) -> str:
 class IncrementalCache:
     """Content-addressed disk cache for C11/LLVM/IR artifacts and native binaries."""
 
-    VERSION = "phase36-portable-v1-" + os.name
+    VERSION = "phase43-semantics-v2-" + os.name
 
     def __init__(self, cache_dir: str | Path | None = None):
         self.root = Path(cache_dir).resolve() if cache_dir is not None else (Path.cwd() / ".lanflow-cache")

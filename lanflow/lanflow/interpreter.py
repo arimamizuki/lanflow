@@ -18,7 +18,7 @@ from .ast import (
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError
-from .numeric import divide, remainder
+from .numeric import divide, remainder, saturating_i32
 from .typesys import INT
 from .fastvm import CompiledFunction, try_compile_function
 
@@ -188,7 +188,7 @@ class RecordValue:
 def _binding_value(value):
     """Record slots are values. Explicit references and container handles stay shared."""
     if isinstance(value, RecordValue):
-        return RecordValue(value.name, value.fields.copy())
+        return RecordValue(value.name, {k: _binding_value(v) for k, v in value.fields.items()})
     return value
 
 
@@ -737,6 +737,8 @@ class Interpreter:
                 right = pop()
                 left = pop()
                 bop = instr[1]
+                if instr[2] and bop in ("<<", ">>"):
+                    right &= 31
                 if bop == "+":
                     append(left + right)
                 elif bop == "-":
@@ -771,6 +773,8 @@ class Interpreter:
                     append(left >> right)
                 else:
                     append(bool(left and right) if bop == "&&" else bool(left or right))
+                if instr[2]:
+                    stack[-1] &= 0xffffffff
             elif op == "UNARY":
                 val = pop()
                 append(-val if instr[1] == "-" else not val)
@@ -928,7 +932,7 @@ class Interpreter:
             elif op == "CAST":
                 val = pop()
                 tname = instr[1]
-                append(float(val) if tname == "Float64" else (int(val) if tname == "Int32" else val))
+                append(float(val) if tname == "Float64" else (saturating_i32(val) if tname == "Int32" else val))
             elif op == "TRY_UNWRAP":
                 val = pop()
                 if not isinstance(val, ResultValue):
@@ -985,18 +989,20 @@ class Interpreter:
                 if not target.mutable:
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
                 record = self._ref_get(target, statement.span)
-            else:
-                if not isinstance(statement.target.target, NameExpr):
-                    raise LanFlowError("field assignment target must be a record binding", statement.span)
-                cell = env.find(statement.target.target.name)
+            elif isinstance(target_expr, NameExpr):
+                cell = env.find(target_expr.name)
                 if cell.moved:
-                    raise LanFlowError(f"use of moved binding {statement.target.target.name}", statement.span)
+                    raise LanFlowError(f"use of moved binding {target_expr.name}", statement.span)
                 record = cell.value
+            elif isinstance(target_expr, (FieldExpr, IndexExpr)):
+                record = target
+            else:
+                raise LanFlowError("field assignment target must be a record binding", statement.span)
             if not isinstance(record, RecordValue):
                 raise LanFlowError("field assignment target is not a record", statement.span)
             if statement.target.field_name not in record.fields:
                 raise LanFlowError(f"record {record.name} has no field {statement.target.field_name}", statement.span)
-            record.fields[statement.target.field_name] = self._expr(statement.value, env)
+            record.fields[statement.target.field_name] = _binding_value(self._expr(statement.value, env))
         elif isinstance(statement, IndexAssignStmt):
             collection = self._expr(statement.target.collection, env)
             cell = env.find(statement.target.collection.name) if isinstance(statement.target.collection, NameExpr) else None
@@ -1164,7 +1170,7 @@ class Interpreter:
             if expression.target_type.name == "Float64":
                 return float(value)
             if expression.target_type.name == "Int32":
-                return int(value)
+                return saturating_i32(value)
             return value
         if isinstance(expression, AsyncExpr):
             return FutureValue(expression.body, env, self)
@@ -1235,12 +1241,12 @@ class Interpreter:
                 raise LanFlowError("cannot dereference a non-reference value", expression.span)
             return self._ref_get(reference, expression.span)
         if isinstance(expression, ArrayLiteral):
-            return [self._expr(element, env) for element in expression.elements]
+            return [_binding_value(self._expr(element, env)) for element in expression.elements]
         if isinstance(expression, TupleLiteral):
-            return tuple(self._expr(element, env) for element in expression.elements)
+            return tuple(_binding_value(self._expr(element, env)) for element in expression.elements)
         if isinstance(expression, MapLiteral):
             return {
-                self._expr(key, env): self._expr(value, env)
+                _binding_value(self._expr(key, env)): _binding_value(self._expr(value, env))
                 for key, value in expression.entries
             }
         if isinstance(expression, RangeExpr):
@@ -1263,7 +1269,7 @@ class Interpreter:
                 raise LanFlowError(f"index out of bounds: {index}", expression.span) from exc
         if isinstance(expression, RecordLiteral):
             return RecordValue(expression.record_name, {
-                name: self._expr(value, env) for name, value in expression.fields
+                name: _binding_value(self._expr(value, env)) for name, value in expression.fields
             })
         if isinstance(expression, FieldExpr):
             if isinstance(expression.target, NameExpr) and expression.target.name in self.enums:
@@ -1284,7 +1290,9 @@ class Interpreter:
             value = self._expr(expression.operand, env)
             return -value if expression.operator == "-" else not value
         if isinstance(expression, BinaryExpr):
-            return self._binary(expression.operator, expression.left, expression.right, env)
+            unsigned = getattr(expression.inferred_type, "name", None) == "UInt32"
+            value = self._binary(expression.operator, expression.left, expression.right, env, unsigned)
+            return value & 0xffffffff if unsigned else value
         if isinstance(expression, CallExpr):
             args = []
             for index, argument in enumerate(expression.arguments):
@@ -1364,13 +1372,15 @@ class Interpreter:
             return signal.result
         return None
 
-    def _binary(self, operator: str, left, right, env: Environment):
+    def _binary(self, operator: str, left, right, env: Environment, unsigned=False):
         left_value = self._expr(left, env)
         if operator == "&&" and not left_value:
             return False
         if operator == "||" and left_value:
             return True
         right_value = self._expr(right, env)
+        if unsigned and operator in ("<<", ">>"):
+            right_value &= 31
         if operator == "+":
             return left_value + right_value
         if operator == "-":

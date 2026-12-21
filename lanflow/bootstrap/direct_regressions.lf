@@ -1,0 +1,26 @@
+enum Measure { Num(Int32), Label(Text) }
+fn failWithCleanup(out: &mut Array<Int32>) -> Int32 {
+    defer { out[0] = out[0] * 10 + 2 }
+    defer { out[0] = out[0] * 10 + 1 }
+    let empty: Option<Int32> = none()
+    return unwrap(empty)
+}
+fn main() -> Int32 {
+    if Measure.Num(1) == Measure.Num(2) { return 1 }
+    if Measure.Label("a") == Measure.Label("b") { return 2 }
+    if Measure.Num(1) != Measure.Num(1) { return 3 }
+    var out = [0]
+    try {
+        defer { out[0] = out[0] * 10 + 3 }
+        return failWithCleanup(&mut out)
+    } catch msg {
+        if out[0] != 123 || msg != "unwrap called on none" { return 4 }
+    }
+    let top: UInt32 = 4294967295
+    if top + 1 != 0 || top >> 32 != top || top << 33 != 4294967294 { return 5 }
+    if (2147483648.0 as Int32) != 2147483647 { return 6 }
+    if ((-2147483649.0) as Int32) != (-2147483647 - 1) { return 7 }
+    if ((-3.75) as Int32) != -3 { return 8 }
+    print(42)
+    return 0
+}

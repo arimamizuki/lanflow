@@ -382,7 +382,7 @@ class _Compiler:
             else:
                 self._expr(expr.left)
                 self._expr(expr.right)
-                self._emit("BINARY", expr.operator)
+                self._emit("BINARY", expr.operator, getattr(expr.inferred_type, "name", None) == "UInt32")
         elif isinstance(expr, CallExpr):
             if isinstance(expr.callee, FieldExpr):
                 if isinstance(expr.callee.target, NameExpr) and expr.callee.target.name in self.enums:

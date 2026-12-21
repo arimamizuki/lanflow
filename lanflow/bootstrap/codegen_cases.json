@@ -250,5 +250,23 @@
     "source": "fn main() -> Int32 { let n = 7 let plus = fn(x: Int32) -> Int32 { return n+x } return plus(1) + plus(3) }",
     "status": 18,
     "stdout": ""
+  },
+  {
+    "name": "uint32_unsigned_ops",
+    "source": "fn main() -> Int32 { let x: UInt32 = 4000000000 if x > 100 && x / 2 == 2000000000 && ((x >> 31) == 1) { print(x) return 0 } return 1 }",
+    "status": 0,
+    "stdout": "4000000000\n"
+  },
+  {
+    "name": "nested_record_and_container_writes",
+    "source": "record Inner { x: Int32, y: Int32 }\nrecord Outer { inner: Inner, arr: Array<Int32> }\nfn main() -> Int32 {\n    var o = Outer { inner: Inner { x: 1, y: 2 }, arr: [3, 4] }\n    let saved = o\n    o.inner.x = 10\n    o.arr[1] = 20\n    var list = [o]\n    list[0].inner.y = 30\n    print(saved.inner.x)\n    print(o.inner.x + o.arr[1] + list[0].inner.y)\n    return 0\n}\n",
+    "status": 0,
+    "stdout": "1\n60\n"
+  },
+  {
+    "name": "select_and_cancel_and_text_ops",
+    "source": "fn main() -> Int32 {\n    let q: Channel<Int32> = channel(1)\n    var out = 0\n    select { case v = recv(q) => { out = v } default => { out = 5 } }\n    send(q, 37)\n    select { case v = recv(q) => { out = out + v } }\n    let parts = text_split(\"a,b\", \",\")\n    print(text_join(parts, \"+\"))\n    print(out)\n    return 0\n}\n",
+    "status": 0,
+    "stdout": "a+b\n42\n"
   }
 ]

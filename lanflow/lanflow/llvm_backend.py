@@ -914,6 +914,8 @@ class _LLVMEmitter:
                         lines.append(f"  {ins.result} = select i1 true, {dst_ty} {src_v}, {dst_ty} {src_v}")
                     elif dst_ty == "double":
                         lines.append(f"  {ins.result} = sitofp {src_ty} {src_v} to double")
+                    elif src_ty == "double" and dst_ty == "i32":
+                        lines.append(f"  {ins.result} = call i32 @llvm.fptosi.sat.i32.f64(double {src_v})")
                     elif src_ty == "double":
                         lines.append(f"  {ins.result} = fptosi double {src_v} to {dst_ty}")
                     else:
@@ -1625,6 +1627,7 @@ class _LLVMEmitter:
             header.append("declare i32 @printf(ptr, ...)")
         if self.needs_malloc:
             header.append(f"declare ptr @malloc({self.size_ty})")
+        header.append("declare i32 @llvm.fptosi.sat.i32.f64(double)")
         if self.needs_index_check:
             header.extend([
                 "declare void @llvm.trap()",

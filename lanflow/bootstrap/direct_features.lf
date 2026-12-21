@@ -1,0 +1,132 @@
+record Leaf { a: Int32, b: Int32, u: UInt32 }
+record Mid { leaf: Leaf, nums: Array<Int32> }
+record Top { mid: Mid }
+enum Mode { Fast, Safe }
+
+fn bump(p: &mut Top) -> Unit {
+    p.mid.leaf.a = p.mid.leaf.a + 5
+    (*p).mid.leaf.b = (*p).mid.leaf.b + 3
+}
+
+fn defer_test(out: &mut Array<Int32>) -> Int32 {
+    defer { out[0] = out[0] * 10 + 1 }
+    defer { out[0] = out[0] * 10 + 2 }
+    return 7
+}
+
+fn keep<T>(v: T) -> T { return v }
+
+fn main() -> Int32 {
+    // 1. UInt32 arithmetic, hex, shifts, containers, generics, borrows
+    var u: UInt32 = 0xFFFFFFFF
+    let umax: UInt32 = 4294967295
+    let u16: UInt32 = 0x10
+    let u3: UInt32 = 3
+    let half: UInt32 = u / 2
+    if half != 2147483647 || !(u > half) { return 1 }
+    let uarr: Array<UInt32> = [u, half]
+    if uarr[0] != 4294967295 || (uarr[0] >> 24) != 255 { return 2 }
+    var umap: Map<UInt32, Text> = Map{u: "max"}
+    if !map_contains(umap, umax) || umap[u] != "max" { return 3 }
+    if keep(u) != 4294967295 { return 4 }
+    let uref = &mut u
+    *uref = u16
+    if u != 16 { return 5 }
+
+    // 2. Nested field & index modification + COW + split borrow
+    var top = Top { mid: Mid { leaf: Leaf { a: 1, b: 2, u: u3 }, nums: [10, 20] } }
+    let saved = top
+    top.mid.leaf.a = 10
+    top.mid.leaf.u = 99
+    if saved.mid.leaf.a != 1 || top.mid.leaf.a != 10 || top.mid.leaf.u != 99 { return 6 }
+    bump(&mut top)
+    if top.mid.leaf.a != 15 || top.mid.leaf.b != 5 { return 7 }
+    let rb = &mut top.mid.leaf.b
+    top.mid.leaf.a = 20
+    *rb = 22
+    if top.mid.leaf.a != 20 || top.mid.leaf.b != 22 { return 8 }
+    top.mid.nums[1] = 77
+    if top.mid.nums[1] != 77 { return 9 }
+    var tops = [top]
+    tops[0].mid.leaf.a = 33
+    if tops[0].mid.leaf.a != 33 || top.mid.leaf.a != 20 { return 10 }
+    var tmap = Map{"k": top}
+    tmap["k"].mid.leaf.b = 44
+    if tmap["k"].mid.leaf.b != 44 { return 11 }
+    var grid = [[1, 2], [3, 4]]
+    grid[1][0] = 99
+    if grid[1][0] != 99 { return 12 }
+
+    // 3. select statement (default + blocking heterogeneous) and select() builtin
+    let c1: Channel<Int32> = channel(2)
+    let c2: Channel<Text> = channel(2)
+    var selScore = 0
+    select {
+        case v = recv(c1) => { selScore = v }
+        default => { selScore = 10 }
+    }
+    if selScore != 10 { return 13 }
+    if is_some(select(c1)) { return 14 }
+    spawn {
+        sleep_ms(5)
+        send(c2, "ok")
+    }
+    select {
+        case v = recv(c1) => { selScore = v }
+        case s = recv(c2) => {
+            if s == "ok" { selScore = selScore + 20 }
+        }
+    }
+    if selScore != 30 { return 15 }
+    send(c1, 12)
+    let chs: Array<Channel<Int32>> = [c1]
+    let picked = select(chs)
+    if !is_some(picked) || unwrap(picked) != 12 { return 16 }
+
+    // 4. CancelToken, recv_cancel, Mutex lock/unlock
+    let tok = cancel_token()
+    if is_cancelled(tok) { return 17 }
+    spawn {
+        sleep_ms(5)
+        cancel(tok)
+    }
+    let cancelled = recv_cancel(c1, tok)
+    if is_some(cancelled) || !is_cancelled(tok) { return 18 }
+    let mu = mutex(0)
+    lock(mu)
+    mutex_set(mu, 42)
+    unlock(mu)
+    if mutex_get(mu) != 42 { return 19 }
+
+    // 5. Text stdlib, Bytes/Enum equality, env/clock, defer
+    let parts = text_split("a,b,c", ",")
+    if len(parts) != 3 || text_join(parts, "-") != "a-b-c" { return 20 }
+    if text_replace("foo-bar-foo", "foo", "baz") != "baz-bar-baz" { return 21 }
+    if bytes_from_text("xy") != bytes_from_text("xy") || Mode.Fast == Mode.Safe { return 22 }
+    if is_some(env_get("LANFLOW_NONEXISTENT_ENV_43")) { return 23 }
+    let t0 = now_ms()
+    sleep_ms(2)
+    if now_ms() < t0 { return 24 }
+    var dlog = [0]
+    if defer_test(&mut dlog) != 7 || dlog[0] != 21 { return 25 }
+
+    // 6. TCP loopback echo
+    let srv = unwrap(tcp_listen("127.0.0.1", 0))
+    let port = tcp_listener_port(srv)
+    if port <= 0 { return 26 }
+    spawn {
+        let conn = unwrap(tcp_accept(srv))
+        let msg = unwrap(tcp_read(conn, 64))
+        let _w = unwrap(tcp_write(conn, msg + "!"))
+        tcp_close(conn)
+    }
+    let cli = unwrap(tcp_connect("127.0.0.1", port))
+    let _cw = unwrap(tcp_write_bytes(cli, bytes_from_text("ping")))
+    let reply = unwrap(tcp_read_bytes(cli, 64))
+    tcp_close(cli)
+    tcp_close(srv)
+    if unwrap(text_from_utf8(reply)) != "ping!" { return 27 }
+
+    print(selScore + unwrap(picked))
+    return 0
+}

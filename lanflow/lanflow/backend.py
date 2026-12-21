@@ -615,6 +615,8 @@ class _CEmitter:
                 return f"lf_py_mod_{_sanitize_c_id(expression.name)}()"
             return expression.name
         if isinstance(expression, CastExpr):
+            if expression.target_type.name == "Int32" and expression.operand.inferred_type.name == "Float64":
+                return f"lf_sat_i32({self.expr(expression.operand, prelude)})"
             return f"(({self.ctype(expression.target_type)})({self.expr(expression.operand, prelude)}))"
         if isinstance(expression, AsyncExpr):
             if prelude is None:
@@ -1131,6 +1133,8 @@ class _CEmitter:
                     return f'printf("%c\\n", {arg_expr})'
                 if arg_t and arg_t.name == "UInt64":
                     return f'printf("%llu\\n", (unsigned long long)({arg_expr}))'
+                if arg_t and arg_t.name in {"UInt8", "UInt16", "UInt32"}:
+                    return f'printf("%u\\n", (unsigned)({arg_expr}))'
                 return f'printf("%d\\n", (int)({arg_expr}))'
             if cname == "len":
                 target = expression.arguments[0]
@@ -1264,7 +1268,28 @@ class _CEmitter:
                         raise LanFlowError(f"C11 index assignment only supports Array<T> or Map<K,V>, got {coll_type}", s.span)
                     self._emit_py_decref_tmps(out, ind)
                 elif isinstance(s, FieldAssignStmt):
-                    lhs = self.expr(s.target, prelude)
+                    def _lvalue(node):
+                        if isinstance(node, FieldExpr):
+                            base_t = self._expr_type(node.target, node.span)
+                            sep = "->" if base_t.name in {"Ref", "MutRef"} else "."
+                            base_s = _lvalue(node.target)
+                            if isinstance(node.target, (NameExpr, FieldExpr)):
+                                return f"{base_s}{sep}{node.field_name}"
+                            return f"({base_s}){sep}{node.field_name}"
+                        if isinstance(node, IndexExpr):
+                            coll_t = self._expr_type(node.collection, node.span)
+                            self.ctype(coll_t)
+                            coll_s = _lvalue(node.collection)
+                            idx_s = self.expr(node.index, prelude)
+                            if coll_t.name == "Map" and len(coll_t.args) == 2:
+                                kt = TEXT if coll_t.args[0] == ANY else coll_t.args[0]
+                                vt = INT if coll_t.args[1] == ANY else coll_t.args[1]
+                                return f"(*lf_map_at_{self._mangle(kt)}_{self._mangle(vt)}({coll_s}, {idx_s}))"
+                            if coll_t.name == "Array" and len(coll_t.args) == 1:
+                                elem = INT if coll_t.args[0] == ANY else coll_t.args[0]
+                                return f"(*lf_arr_at_{self._mangle(elem)}({coll_s}, {idx_s}))"
+                        return self.expr(node, prelude)
+                    lhs = _lvalue(s.target)
                     rhs = self.expr(s.value, prelude)
                     out.extend(f"{ind}{p}" for p in prelude)
                     out.append(f"{ind}{lhs} = {rhs};")
@@ -3536,6 +3561,14 @@ class _CEmitter:
         body_lines: list[str],
     ) -> str:
         header = ["#include <stdbool.h>", "#include <stdint.h>", "#include <stdio.h>", "#include <stdlib.h>", "#include <string.h>", ""]
+        header.extend([
+            "static inline int32_t lf_sat_i32(double x) {",
+            "    if (x != x) return 0;",
+            "    if (x >= 2147483647.0) return INT32_MAX;",
+            "    if (x <= -2147483648.0) return INT32_MIN;",
+            "    return (int32_t)x;",
+            "}", "",
+        ])
         if self.uses_stdlib_file:
             header = ["#include <errno.h>"] + header
         if self.uses_python:

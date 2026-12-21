@@ -2,12 +2,18 @@
    owned by the invocation. Values share maps/arrays and immutable record data. */
 #ifndef LF_BOOT_H
 #define LF_BOOT_H
+#ifndef _WIN32
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <limits.h>
+#include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,6 +26,10 @@ static inline void b_wait(void){SleepConditionVariableSRW(&b_cv,&b_mu,INFINITE,0
 static inline void b_wake(void){WakeAllConditionVariable(&b_cv);}
 #else
 #include <pthread.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 typedef pthread_t BThread;
 static pthread_mutex_t b_mu=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t b_cv=PTHREAD_COND_INITIALIZER;
@@ -52,9 +62,16 @@ static inline void *b_alloc(size_t count, size_t size){
 typedef struct BV BV;
 typedef struct BD BD;
 struct BV { int kind, len; union { int32_t i; double f; BV (*fn)(BV,BV); void *ptr; const char *s; BV *items; BD *dict; }; };
-enum { B_INT, B_BOOL, B_TEXT, B_BYTES, B_RECORD, B_ENUM, B_ARRAY, B_MAP, B_OK, B_ERR, B_REF, B_MUT, B_FLOAT, B_FN, B_TASK, B_CHANNEL };
+enum { B_INT, B_BOOL, B_TEXT, B_BYTES, B_RECORD, B_ENUM, B_ARRAY, B_MAP, B_OK, B_ERR, B_REF, B_MUT, B_FLOAT, B_FN, B_TASK, B_CHANNEL, B_UINT, B_CANCEL };
 static inline BV bi(int32_t i){return (BV){B_INT,0,.i=i};}
+static inline BV bu(uint32_t i){return (BV){B_UINT,0,.i=(int32_t)i};}
 static inline BV bf(double x){return (BV){B_FLOAT,0,.f=x};}
+static inline BV b_sat_i32(double x){
+    if(x!=x)return bi(0);
+    if(x>=2147483647.0)return bi(INT32_MAX);
+    if(x<=-2147483648.0)return bi(INT32_MIN);
+    return bi((int32_t)x);
+}
 static inline BV b_fdiv(BV x,BV y){
     if(y.f==0.0)b_fail("division by zero");
     return bf(x.f/y.f);
@@ -62,6 +79,7 @@ static inline BV b_fdiv(BV x,BV y){
 static inline BV bb(int i){return (BV){B_BOOL,0,.i=!!i};}
 static inline BV bt(const char *s){size_t n=strlen(s);if(n>INT_MAX)b_fail("long text");return (BV){B_TEXT,(int)n,.s=s};}
 static inline BV b_num(const char *s){return bi((int32_t)strtoul(s,NULL,s[0]=='0'&&(s[1]=='x'||s[1]=='X')?16:10));}
+static inline BV b_unum(const char *s){return bu((uint32_t)strtoul(s,NULL,s[0]=='0'&&(s[1]=='x'||s[1]=='X')?16:10));}
 static inline BV b_text_len(BV x){return bi(x.len);}
 static inline BV b_text_byte_at(BV x,BV i){return bi(i.i>=0&&i.i<x.len?(unsigned char)x.s[i.i]:-1);}
 static inline BV b_text_contains(BV x,BV y){return bb(strstr(x.s,y.s)!=NULL);}
@@ -86,11 +104,24 @@ static inline BV b_bytes_slice(BV x,BV lo,BV hi){
 }
 static inline int b_cmp(BV x,BV y){
     if(x.kind!=y.kind)return x.kind-y.kind;
+    if(x.kind==B_FLOAT)return x.f==y.f?0:(x.f<y.f?-1:1);
+    if(x.kind==B_RECORD||x.kind==B_ENUM||x.kind==B_ARRAY||x.kind==B_OK||x.kind==B_ERR){
+        if(x.len!=y.len)return (x.len>y.len)-(x.len<y.len);
+        for(int i=0;i<x.len;i++){
+            int diff=b_cmp(x.items[i],y.items[i]);
+            if(diff)return diff;
+        }
+        return 0;
+    }
     if(x.kind==B_TEXT||x.kind==B_BYTES){
         if(x.len<0||y.len<0)b_fail("invalid byte length");
         size_t n=(unsigned)(x.len<y.len?x.len:y.len);
         int r=memcmp(x.s,y.s,n);
         return r?r:(x.len>y.len)-(x.len<y.len);
+    }
+    if(x.kind==B_UINT){
+        uint32_t a=(uint32_t)x.i,b=(uint32_t)y.i;
+        return (a>b)-(a<b);
     }
     return (x.i>y.i)-(x.i<y.i);
 }
@@ -98,10 +129,16 @@ static inline BV b_div(BV x,BV y,int rem){
     if(!y.i)b_fail("division by zero");
     return bi((int32_t)(rem?(int64_t)x.i%y.i:(int64_t)x.i/y.i));
 }
+static inline BV b_udiv(BV x,BV y,int rem){
+    if(!y.i)b_fail("division by zero");
+    uint32_t a=(uint32_t)x.i,b=(uint32_t)y.i;
+    return bu(rem?a%b:a/b);
+}
 static inline BV b_print(BV x){
     if(x.kind==B_TEXT)puts(x.s);
     else if(x.kind==B_FLOAT)printf("%g\n",x.f);
     else if(x.kind==B_BOOL)puts(x.i?"true":"false");
+    else if(x.kind==B_UINT)printf("%u\n",(uint32_t)x.i);
     else printf("%d\n",x.i);
     return bi(0);
 }
@@ -216,6 +253,341 @@ static inline BV b_recv(BV handle){
 static inline BV b_close(BV handle){
     BChannel *q=handle.ptr;b_lock();q->closed=1;b_wake();b_unlock();return bi(0);
 }
+static uint32_t b_sel_rr;
+static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
+    if(n<=0)return -1;
+    b_lock();
+    if(blocking){
+        for(int i=0;i<n;i++)((BChannel*)chs[i].ptr)->waiting++;
+        b_wake();
+    }
+    int picked=-1;
+    for(;;){
+        uint32_t base=b_sel_rr++%(uint32_t)n;
+        int open=0;
+        for(int off=0;off<n;off++){
+            int idx=(int)((base+(uint32_t)off)%(uint32_t)n);
+            BChannel *q=chs[idx].ptr;
+            if(q->count>0){
+                *out=q->buf[q->read];
+                if(++q->read>=q->cap)q->read=0;
+                q->count--;
+                picked=idx;
+                break;
+            }
+            if(!q->closed)open=1;
+        }
+        if(picked>=0||!blocking||!open)break;
+        b_wait();
+    }
+    if(blocking){
+        for(int i=0;i<n;i++)((BChannel*)chs[i].ptr)->waiting--;
+    }
+    if(picked>=0)b_wake();
+    b_unlock();
+    return picked;
+}
+static inline BV b_select(BV arg){
+    BV out=bi(0);
+    int picked=arg.kind==B_ARRAY?b_select_case(arg.items,arg.len,0,&out):b_select_case(&arg,1,0,&out);
+    return picked>=0?b_some(out):b_none();
+}
+typedef struct { int cancelled; } BCancel;
+static inline BV b_cancel_token(void){return (BV){B_CANCEL,0,.ptr=b_alloc(1,sizeof(BCancel))};}
+static inline BV b_cancel(BV tok){BCancel *c=tok.ptr;b_lock();c->cancelled=1;b_wake();b_unlock();return bi(0);}
+static inline BV b_is_cancelled(BV tok){BCancel *c=tok.ptr;b_lock();int r=c->cancelled;b_unlock();return bb(r);}
+static inline BV b_recv_cancel(BV handle,BV tok){
+    BChannel *q=handle.ptr;BCancel *c=tok.ptr;b_lock();q->waiting++;b_wake();
+    while(!q->count&&!q->closed&&!c->cancelled)b_wait();
+    q->waiting--;
+    if(q->count){
+        BV value=q->buf[q->read];
+        if(++q->read>=q->cap)q->read=0;
+        q->count--;b_wake();b_unlock();return b_some(value);
+    }
+    b_unlock();return b_none();
+}
+static inline BV b_atomic(BV v){BV r=b_group(B_MUT,1);r.items[0]=v;return r;}
+static inline BV b_atomic_load(BV v){b_lock();BV x=v.items[0];b_unlock();return x;}
+static inline BV b_atomic_store(BV v,BV x){b_lock();v.items[0]=x;b_unlock();return bi(0);}
+static inline BV b_atomic_add(BV v,BV delta){
+    b_lock();BV old=v.items[0];
+    v.items[0]=bi((int32_t)((uint32_t)old.i+(uint32_t)delta.i));
+    b_unlock();return old;
+}
+static inline BV b_mutex(BV v){BV r=b_group(B_MUT,2);r.items[0]=v;r.items[1]=bi(0);return r;}
+static inline BV b_mutex_lock(BV v){b_lock();while(v.items[1].i)b_wait();v.items[1].i=1;b_unlock();return bi(0);}
+static inline BV b_mutex_unlock(BV v){b_lock();v.items[1].i=0;b_wake();b_unlock();return bi(0);}
+static inline BV b_mutex_get(BV v){return b_atomic_load(v);}
+static inline BV b_mutex_set(BV v,BV x){return b_atomic_store(v,x);}
+static inline BV b_text_split(BV src,BV sep){
+    if(sep.len==0){
+        BV arr=b_group(B_ARRAY,src.len);
+        for(int i=0;i<src.len;i++){
+            char *ch=b_alloc(2,1);ch[0]=src.s[i];arr.items[i]=(BV){B_TEXT,1,.s=ch};
+        }
+        return arr;
+    }
+    int cnt=1;
+    const char *p=src.s,*hit;
+    while((hit=strstr(p,sep.s))!=NULL){cnt++;p=hit+sep.len;}
+    BV arr=b_group(B_ARRAY,cnt);
+    int idx=0;p=src.s;
+    while((hit=strstr(p,sep.s))!=NULL){
+        int seg=(int)(hit-p);
+        char *copy=b_alloc((size_t)seg+1,1);
+        if(seg)memcpy(copy,p,(size_t)seg);
+        arr.items[idx++]=(BV){B_TEXT,seg,.s=copy};
+        p=hit+sep.len;
+    }
+    int tail=(int)strlen(p);
+    char *tcopy=b_alloc((size_t)tail+1,1);
+    if(tail)memcpy(tcopy,p,(size_t)tail);
+    arr.items[idx]=(BV){B_TEXT,tail,.s=tcopy};
+    return arr;
+}
+static inline BV b_text_replace(BV src,BV old_s,BV new_s){
+    if(old_s.len==0)return b_text_slice(src,bi(0),bi(src.len));
+    size_t cnt=0;const char *p=src.s,*hit;
+    while((hit=strstr(p,old_s.s))!=NULL){cnt++;p=hit+old_s.len;}
+    size_t out_len=(size_t)src.len+cnt*(size_t)new_s.len-cnt*(size_t)old_s.len;
+    if(out_len>(size_t)INT_MAX)b_fail("long text");
+    char *dst=b_alloc(out_len+1,1),*w=dst;
+    p=src.s;
+    while((hit=strstr(p,old_s.s))!=NULL){
+        size_t chunk=(size_t)(hit-p);
+        if(chunk){memcpy(w,p,chunk);w+=chunk;}
+        if(new_s.len){memcpy(w,new_s.s,(size_t)new_s.len);w+=new_s.len;}
+        p=hit+old_s.len;
+    }
+    size_t tail=strlen(p);
+    if(tail)memcpy(w,p,tail);
+    return (BV){B_TEXT,(int)out_len,.s=dst};
+}
+static inline BV b_text_join(BV parts,BV sep){
+    size_t total=0;
+    for(int i=0;i<parts.len;i++){
+        if(i>0)total+=(size_t)sep.len;
+        total+=(size_t)parts.items[i].len;
+    }
+    if(total>(size_t)INT_MAX)b_fail("long text");
+    char *dst=b_alloc(total+1,1),*w=dst;
+    for(int i=0;i<parts.len;i++){
+        if(i>0&&sep.len){memcpy(w,sep.s,(size_t)sep.len);w+=sep.len;}
+        int n=parts.items[i].len;
+        if(n){memcpy(w,parts.items[i].s,(size_t)n);w+=n;}
+    }
+    return (BV){B_TEXT,(int)total,.s=dst};
+}
+static uint64_t b_t0;
+static int b_t0_init;
+static inline uint64_t b_mono_ms(void){
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    return (uint64_t)ts.tv_sec*1000u+(uint64_t)(ts.tv_nsec/1000000L);
+#endif
+}
+static inline BV b_now_ms(void){
+    b_lock();
+    uint64_t now=b_mono_ms();
+    if(!b_t0_init){b_t0=now;b_t0_init=1;}
+    uint64_t diff=now-b_t0;
+    b_unlock();
+    return bi((int32_t)(uint32_t)diff);
+}
+static inline BV b_sleep_ms(BV ms){
+    if(ms.i>0){
+#ifdef _WIN32
+        Sleep((DWORD)ms.i);
+#else
+        struct timespec ts;ts.tv_sec=ms.i/1000;ts.tv_nsec=(long)(ms.i%1000)*1000000L;
+        nanosleep(&ts,NULL);
+#endif
+    }
+    return bi(0);
+}
+static inline BV b_env_get(BV name){
+    const char *v=getenv(name.s);
+    if(!v)return b_none();
+    size_t n=strlen(v);
+    if(n>(size_t)INT_MAX)b_fail("long text");
+    char *copy=b_alloc(n+1,1);
+    memcpy(copy,v,n);
+    return b_some((BV){B_TEXT,(int)n,.s=copy});
+}
+#ifdef _WIN32
+typedef struct { uint16_t sin_family, sin_port; uint32_t sin_addr; char sin_zero[8]; } BAddrIn;
+typedef struct {
+    int ready;
+    int (__stdcall *wsa_startup)(uint16_t, void *);
+    uintptr_t (__stdcall *fn_socket)(int, int, int);
+    int (__stdcall *fn_setsockopt)(uintptr_t, int, int, const char *, int);
+    int (__stdcall *fn_bind)(uintptr_t, const void *, int);
+    int (__stdcall *fn_listen)(uintptr_t, int);
+    int (__stdcall *fn_getsockname)(uintptr_t, void *, int *);
+    uintptr_t (__stdcall *fn_accept)(uintptr_t, void *, int *);
+    int (__stdcall *fn_connect)(uintptr_t, const void *, int);
+    int (__stdcall *fn_recv)(uintptr_t, char *, int, int);
+    int (__stdcall *fn_send)(uintptr_t, const char *, int, int);
+    int (__stdcall *fn_close)(uintptr_t);
+    uint16_t (__stdcall *fn_htons)(uint16_t);
+    uint16_t (__stdcall *fn_ntohs)(uint16_t);
+    uint32_t (__stdcall *fn_inet_addr)(const char *);
+} BNetApi;
+static BNetApi b_net;
+static uintptr_t b_socks[1024];
+static unsigned char b_sock_used[1024];
+static inline int b_net_load(void){
+    b_lock();
+    if(!b_net.ready){
+        HMODULE m=LoadLibraryA("ws2_32.dll");
+        if(m){
+            union { FARPROC p; void *v; } u;
+            #define B_LOAD(field,sym) do{ u.p=GetProcAddress(m,sym); memcpy(&b_net.field,&u.v,sizeof(void*)); }while(0)
+            B_LOAD(wsa_startup,"WSAStartup");B_LOAD(fn_socket,"socket");
+            B_LOAD(fn_setsockopt,"setsockopt");B_LOAD(fn_bind,"bind");
+            B_LOAD(fn_listen,"listen");B_LOAD(fn_getsockname,"getsockname");
+            B_LOAD(fn_accept,"accept");B_LOAD(fn_connect,"connect");
+            B_LOAD(fn_recv,"recv");B_LOAD(fn_send,"send");
+            B_LOAD(fn_close,"closesocket");B_LOAD(fn_htons,"htons");
+            B_LOAD(fn_ntohs,"ntohs");B_LOAD(fn_inet_addr,"inet_addr");
+            #undef B_LOAD
+            char wsa[512];
+            if(b_net.wsa_startup&&b_net.fn_socket&&b_net.wsa_startup(0x0202,wsa)==0)b_net.ready=1;
+        }
+    }
+    int ok=b_net.ready;
+    b_unlock();
+    return ok;
+}
+static inline int b_sock_reg(uintptr_t s){
+    b_lock();
+    for(int i=1;i<1024;i++){if(!b_sock_used[i]){b_sock_used[i]=1;b_socks[i]=s;b_unlock();return i;}}
+    b_unlock();return -1;
+}
+static inline int b_sock_get(int h,uintptr_t *out){
+    if(h<=0||h>=1024)return 0;
+    b_lock();int ok=b_sock_used[h];if(ok)*out=b_socks[h];b_unlock();return ok;
+}
+static inline uint32_t b_parse_ipv4(const char *host){
+    if(!host||!host[0]||strcmp(host,"0.0.0.0")==0)return 0u;
+    if(strcmp(host,"localhost")==0)host="127.0.0.1";
+    return b_net.fn_inet_addr(host);
+}
+static inline BV b_tcp_listen(BV host,BV port){
+    if(!b_net_load())return b_err(bt("tcp_listen failed"));
+    uintptr_t s=b_net.fn_socket(2,1,0);
+    if(s==~(uintptr_t)0)return b_err(bt("tcp_listen failed"));
+    int opt=1;b_net.fn_setsockopt(s,0xffff,4,(const char*)&opt,(int)sizeof(opt));
+    BAddrIn addr;memset(&addr,0,sizeof(addr));
+    addr.sin_family=2;addr.sin_port=b_net.fn_htons((uint16_t)port.i);addr.sin_addr=b_parse_ipv4(host.s);
+    if(addr.sin_addr==0xffffffffu&&strcmp(host.s,"255.255.255.255")!=0){b_net.fn_close(s);return b_err(bt("tcp_listen failed"));}
+    if(b_net.fn_bind(s,&addr,(int)sizeof(addr))!=0||b_net.fn_listen(s,16)!=0){b_net.fn_close(s);return b_err(bt("tcp_listen failed"));}
+    int h=b_sock_reg(s);
+    if(h<0){b_net.fn_close(s);return b_err(bt("tcp_listen failed"));}
+    return b_ok(bi(h));
+}
+static inline BV b_tcp_listener_port(BV fd){
+    uintptr_t s;if(!b_net_load()||!b_sock_get(fd.i,&s))return bi(0);
+    BAddrIn addr;int len=(int)sizeof(addr);memset(&addr,0,sizeof(addr));
+    if(b_net.fn_getsockname(s,&addr,&len)!=0)return bi(0);
+    return bi((int32_t)b_net.fn_ntohs(addr.sin_port));
+}
+static inline BV b_tcp_accept(BV fd){
+    uintptr_t s;if(!b_net_load()||!b_sock_get(fd.i,&s))return b_err(bt("tcp_accept failed"));
+    uintptr_t c=b_net.fn_accept(s,NULL,NULL);
+    if(c==~(uintptr_t)0)return b_err(bt("tcp_accept failed"));
+    int h=b_sock_reg(c);
+    if(h<0){b_net.fn_close(c);return b_err(bt("tcp_accept failed"));}
+    return b_ok(bi(h));
+}
+static inline BV b_tcp_connect(BV host,BV port){
+    if(!b_net_load())return b_err(bt("tcp_connect failed"));
+    uintptr_t s=b_net.fn_socket(2,1,0);
+    if(s==~(uintptr_t)0)return b_err(bt("tcp_connect failed"));
+    BAddrIn addr;memset(&addr,0,sizeof(addr));
+    addr.sin_family=2;addr.sin_port=b_net.fn_htons((uint16_t)port.i);addr.sin_addr=b_parse_ipv4(host.s);
+    if(addr.sin_addr==0xffffffffu||b_net.fn_connect(s,&addr,(int)sizeof(addr))!=0){b_net.fn_close(s);return b_err(bt("tcp_connect failed"));}
+    int h=b_sock_reg(s);
+    if(h<0){b_net.fn_close(s);return b_err(bt("tcp_connect failed"));}
+    return b_ok(bi(h));
+}
+static inline BV b_tcp_read_bytes(BV fd,BV maxb){
+    uintptr_t s;if(maxb.i<=0||!b_net_load()||!b_sock_get(fd.i,&s))return b_err(bt("tcp_read_bytes failed"));
+    char *buf=b_alloc((size_t)maxb.i+1,1);
+    int n=b_net.fn_recv(s,buf,maxb.i,0);
+    if(n<0)return b_err(bt("tcp_read_bytes failed"));
+    return b_ok((BV){B_BYTES,n,.s=buf});
+}
+static inline BV b_tcp_write_bytes(BV fd,BV data){
+    uintptr_t s;if(!b_net_load()||!b_sock_get(fd.i,&s))return b_err(bt("tcp_write_bytes failed"));
+    int n=b_net.fn_send(s,data.s,data.len,0);
+    if(n<0)return b_err(bt("tcp_write_bytes failed"));
+    return b_ok(bi(n));
+}
+static inline BV b_tcp_close(BV fd){
+    if(fd.i>0&&fd.i<1024&&b_net_load()){
+        b_lock();int ok=b_sock_used[fd.i];uintptr_t s=b_socks[fd.i];b_sock_used[fd.i]=0;b_unlock();
+        if(ok)b_net.fn_close(s);
+    }
+    return bi(0);
+}
+#else
+static inline int b_parse_ipv4(const char *host,struct in_addr *out){
+    if(!host||!host[0]||strcmp(host,"0.0.0.0")==0){out->s_addr=htonl(INADDR_ANY);return 1;}
+    if(strcmp(host,"localhost")==0)host="127.0.0.1";
+    return inet_pton(AF_INET,host,out)==1;
+}
+static inline BV b_tcp_listen(BV host,BV port){
+    int s=socket(AF_INET,SOCK_STREAM,0);
+    if(s<0)return b_err(bt("tcp_listen failed"));
+    int opt=1;setsockopt(s,SOL_SOCKET,SO_REUSEADDR,&opt,sizeof(opt));
+    struct sockaddr_in addr;memset(&addr,0,sizeof(addr));
+    addr.sin_family=AF_INET;addr.sin_port=htons((uint16_t)port.i);
+    if(!b_parse_ipv4(host.s,&addr.sin_addr)||bind(s,(struct sockaddr*)&addr,sizeof(addr))!=0||listen(s,16)!=0){
+        close(s);return b_err(bt("tcp_listen failed"));
+    }
+    return b_ok(bi(s));
+}
+static inline BV b_tcp_listener_port(BV fd){
+    struct sockaddr_in addr;socklen_t len=sizeof(addr);memset(&addr,0,sizeof(addr));
+    if(fd.i<0||getsockname(fd.i,(struct sockaddr*)&addr,&len)!=0)return bi(0);
+    return bi((int32_t)ntohs(addr.sin_port));
+}
+static inline BV b_tcp_accept(BV fd){
+    if(fd.i<0)return b_err(bt("tcp_accept failed"));
+    int c=accept(fd.i,NULL,NULL);
+    return c<0?b_err(bt("tcp_accept failed")):b_ok(bi(c));
+}
+static inline BV b_tcp_connect(BV host,BV port){
+    int s=socket(AF_INET,SOCK_STREAM,0);
+    if(s<0)return b_err(bt("tcp_connect failed"));
+    struct sockaddr_in addr;memset(&addr,0,sizeof(addr));
+    addr.sin_family=AF_INET;addr.sin_port=htons((uint16_t)port.i);
+    if(!b_parse_ipv4(host.s,&addr.sin_addr)||connect(s,(struct sockaddr*)&addr,sizeof(addr))!=0){
+        close(s);return b_err(bt("tcp_connect failed"));
+    }
+    return b_ok(bi(s));
+}
+static inline BV b_tcp_read_bytes(BV fd,BV maxb){
+    if(fd.i<0||maxb.i<=0)return b_err(bt("tcp_read_bytes failed"));
+    char *buf=b_alloc((size_t)maxb.i+1,1);
+    ssize_t n=recv(fd.i,buf,(size_t)maxb.i,0);
+    if(n<0)return b_err(bt("tcp_read_bytes failed"));
+    return b_ok((BV){B_BYTES,(int)n,.s=buf});
+}
+static inline BV b_tcp_write_bytes(BV fd,BV data){
+    if(fd.i<0)return b_err(bt("tcp_write_bytes failed"));
+    ssize_t n=send(fd.i,data.s,(size_t)data.len,0);
+    if(n<0)return b_err(bt("tcp_write_bytes failed"));
+    return b_ok(bi((int32_t)n));
+}
+static inline BV b_tcp_close(BV fd){if(fd.i>=0)close(fd.i);return bi(0);}
+#endif
+static inline BV b_tcp_write(BV fd,BV text){return b_tcp_write_bytes(fd,text);}
 static inline BV b_text_from_utf8(BV x){
     for(int i=0;i<x.len;){
         unsigned c=(unsigned char)x.s[i++];
@@ -227,6 +599,12 @@ static inline BV b_text_from_utf8(BV x){
         while(n--)if(((unsigned char)x.s[i++]&192)!=128)return b_err(bt("invalid UTF-8"));
     }
     return b_ok(b_text_slice(x,bi(0),bi(x.len)));
+}
+static inline BV b_tcp_read(BV fd,BV maxb){
+    BV r=b_tcp_read_bytes(fd,maxb);
+    if(r.kind!=B_OK)return b_err(bt("tcp_read failed"));
+    BV dec=b_text_from_utf8(r.items[0]);
+    return dec.kind==B_OK?dec:b_err(bt("tcp_read failed"));
 }
 typedef struct {uint32_t hash;BV key,val;} BSlot;
 struct BD {uint32_t cap,count; BSlot *entries;};

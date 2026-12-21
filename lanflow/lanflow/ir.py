@@ -386,6 +386,10 @@ class Lowerer:
                     target_expr = statement.target.target
                     if isinstance(target_expr, DerefExpr):
                         target, current = self._emit_expr(target_expr.operand, current)
+                    elif isinstance(target_expr, (FieldExpr, IndexExpr)):
+                        self._cur_block = current
+                        target = self._emit_borrow_place(target_expr, "mut")
+                        current = self._cur_block
                     else:
                         target, current = self._emit_expr(target_expr, current)
                     rhs, current = self._emit_expr(statement.value, current)
@@ -886,12 +890,16 @@ class Lowerer:
         elif isinstance(operand, FieldExpr):
             if isinstance(operand.target, (FieldExpr, IndexExpr)):
                 target = self._emit_borrow_place(operand.target, mode)
+            elif isinstance(operand.target, DerefExpr):
+                target = self._expr(operand.target.operand, self._cur_block)
             else:
                 target = self._expr(operand.target, self._cur_block)
             op, args = "borrow.field", (target, operand.field_name, mode)
         elif isinstance(operand, IndexExpr):
             if isinstance(operand.collection, (FieldExpr, IndexExpr)):
                 coll = self._emit_borrow_place(operand.collection, mode)
+            elif isinstance(operand.collection, DerefExpr):
+                coll = self._expr(operand.collection.operand, self._cur_block)
             else:
                 coll = self._expr(operand.collection, self._cur_block)
             idx = self._expr(operand.index, self._cur_block)
@@ -900,6 +908,10 @@ class Lowerer:
             op, args = "borrow.val", (self._expr(operand, self._cur_block), mode)
         result = self._tmp()
         self._cur_block.instructions.append(IRInstruction(op, result, args))
+        inf = getattr(operand, "inferred_type", None)
+        if inf is not None:
+            ref_name = "MutRef" if mode == "mut" else "Ref"
+            self.value_types[result] = f"{ref_name}<{inf}>"
         return result
 
     def _expr(self, expression, block: IRBlock) -> str:

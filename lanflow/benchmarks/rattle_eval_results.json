@@ -1,0 +1,906 @@
+{
+  "python": "3.13.5 | packaged by Anaconda, Inc. | (main, Jun 12 2025, 16:37:03) [MSC v.1929 64 bit (AMD64)]",
+  "python_path": "D:\\anaconda\\python.exe",
+  "gcc": "gcc.exe (x86_64-win32-seh-rev0, Built by MinGW-W64 project) 8.1.0",
+  "gcc_path": "D:\\c++\\bin\\gcc.exe",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "cpu": "Intel64 Family 6 Model 183 Stepping 1, GenuineIntel",
+  "sha256": {
+    "benchmarks/run_rattle_eval.py": "900fa820c08a7a50358e4d052e679af0e87de75234a0b8daf5fb9e473a20dd11",
+    "benchmarks/run_benchmarks.py": "7e240799d8a3d3c2eabca8b555ba949197a1a2fe709a26c9aac5c691d4c15915",
+    "bootstrap/lanflow_front.lf": "8b09450097621b271fd9f97a7723bcca8db9ca2971d431699d809888af6f2d1c",
+    "lanflow/__init__.py": "b81af429acbe9397da598f6a1bec89a8d55c19db79f6f4fe7b4c8eb2d1a31674",
+    "lanflow/__main__.py": "3d2438ae92f4746e9ffaa1f837b1fe803f6281091d1f31f8c95643716f257d9a",
+    "lanflow/ast.py": "cd58c888dd0dff6f1d690a2ae47eba6cb023ac74dff6e7111d9934e0bb9ef409",
+    "lanflow/audit.py": "124f03c11f63d10ffb7e59c6c6373bb9ee6083d2b963785ddd2c28f08ec0cf09",
+    "lanflow/backend.py": "ecd2de7f2edc8a211e27e516805ee404201878765bb367a8d326850e35261e44",
+    "lanflow/borrowck.py": "3e3b6d6240f7993a89a270d21974c976b0db03e0107f45243a3a345726d8d051",
+    "lanflow/cache.py": "3c29cf283abb434ede7cfbb2f0568b16b80a88f8401b65a187abffd535b6ec0e",
+    "lanflow/cli.py": "9ffafdc68b2f1d1c0ef222f9ecee31c924c877fbe9c970b3a373c0410e3d6153",
+    "lanflow/compiler.py": "681e969bfb3a58c76e104dfb160a600503fcc8909f3f9893d8a7a6d86684a770",
+    "lanflow/errors.py": "82a4915f1831996eafdfa6bfdf1237b854536de03b3da4afce0dc9506594e58c",
+    "lanflow/fastvm.py": "d19a75cf7a7daa1a3c800558f9774240dfd65a350a2c06ef40e640ffe244c2b0",
+    "lanflow/formatter.py": "4bb7eafa865db3cdf162155bce277612eb7264db1fb0c422799583f6660d29b0",
+    "lanflow/interpreter.py": "736fc73d62db6eb477128b66eef94ec7abdf667ce9c377490ccb8dffdfdf58d6",
+    "lanflow/ir.py": "1ddeafbf8e85518d94e0c1ed260fc2f23f7944625b232060a98d6f08639d5f2d",
+    "lanflow/lexer.py": "6d54c4f29b4960a24b5e778b956d727b1b21aa07bcbc81e283014f33a6e8587f",
+    "lanflow/llvm_backend.py": "7a0d273da73e48dd1ffdf0e2f8e0643aa3d92aa9be5771cb44c4c26f49feca8a",
+    "lanflow/llvm_rt.py": "7a7830104928f2186ae87b470cd50a1f4ec9837555b34bfce716fae9ca06bc41",
+    "lanflow/lsp.py": "9aa440f577acfbc94b96ad50eef497d8a7a452fa905ae031002a623000d692cc",
+    "lanflow/monomorph.py": "233c162c8cdac3b6649f32eb649fe761a84105933ade6a3ff99e719b4de4d8fb",
+    "lanflow/native_stdlib.py": "3f3c006dc2bc9b5eaa12b87a4f85f313c1b70975667a7cf7e15b0834b8087d06",
+    "lanflow/parser.py": "5f84f33f3c7337c5fba675c89332d43424a81118c3112913131d6b7e56f34566",
+    "lanflow/pkg.py": "e39c662cb6985a49e3348ce4c262ede13fa5747567c221ea2407f8b2e86a22c8",
+    "lanflow/ssa_backend.py": "43274adacaec44056ef61452257b22a1b1d99e14d477d2e7cb1f752b6f77700b",
+    "lanflow/stage_fusion.py": "862f443263b6840ae242d2433f8701789ee02b6b649d69a21d70a0150409371a",
+    "lanflow/token.py": "88ff468603ea71746c36302424260c2a979b14afb219d8418281b63bb7b50b92",
+    "lanflow/typesys.py": "e3a2d79b31f6ce7a9c7ea3f038620bf0eb082660e9c091ecd18aab6b0a76239e"
+  },
+  "protocol": "perf_counter_ns wall time in ms. One discarded warmup per series. Nearest-rank p95. Full process time including startup and stdout capture except host audit_source. Cache pairs use fresh directories and identical source. Ratios are baseline median / implementation median. Hand-authored contract probes, not sampled AI incidence.",
+  "experiment1": {
+    "cases": [
+      {
+        "id": "missing_enum_arm",
+        "category": "exhaustiveness",
+        "description": "Fatal omitted from status handling",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": true,
+        "c11_reason": "enumeration value 'Fatal' not handled in switch [-Werror=switch]",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E102"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E102",
+            "category": "exhaustiveness",
+            "hint": "Add match arms for Fatal.",
+            "message": "non-exhaustive match, missing: Fatal",
+            "line": 2,
+            "column": 35
+          }
+        ]
+      },
+      {
+        "id": "duplicate_unreachable_arm",
+        "category": "exhaustiveness",
+        "description": "Catch-all shadows Fatal",
+        "python_caught": true,
+        "python_reason": "SyntaxError: wildcard makes remaining patterns unreachable",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E102"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E102",
+            "category": "exhaustiveness",
+            "hint": "Remove duplicate or unreachable match arms.",
+            "message": "duplicate or unreachable match arm: Fatal",
+            "line": 2,
+            "column": 35
+          }
+        ]
+      },
+      {
+        "id": "sneaky_file_write",
+        "category": "hidden_effects",
+        "description": "Scorer writes a log",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E201"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 1,
+            "column": 53
+          },
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 1,
+            "column": 64
+          }
+        ]
+      },
+      {
+        "id": "sneaky_ffi_exec",
+        "category": "hidden_effects",
+        "description": "Scorer queries OS state",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E201"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {ffi} or isolate the side effect.",
+            "message": "effect ffi is not declared by the current function",
+            "line": 2,
+            "column": 45
+          }
+        ]
+      },
+      {
+        "id": "async_effect_escape",
+        "category": "effect_escape",
+        "description": "Background task writes a log",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E201"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {concurrency} or isolate the side effect.",
+            "message": "effect concurrency is not declared by the current function",
+            "line": 1,
+            "column": 54
+          },
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 1,
+            "column": 70
+          },
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 1,
+            "column": 81
+          }
+        ]
+      },
+      {
+        "id": "transitive_effect_smuggle",
+        "category": "effect_escape",
+        "description": "Unannotated helper prints the score",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E201"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 1,
+            "column": 34
+          },
+          {
+            "code": "LF-E201",
+            "category": "effect",
+            "hint": "Declare effects {io} or isolate the side effect.",
+            "message": "effect io is not declared by the current function",
+            "line": 2,
+            "column": 45
+          }
+        ]
+      },
+      {
+        "id": "return_local_ref",
+        "category": "memory_safety",
+        "description": "Escaping local pointer or released view",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": true,
+        "c11_reason": "function returns address of local variable [-Werror=return-local-addr]",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E302"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E302",
+            "category": "escape",
+            "hint": "Return an owned value or borrow from a parameter.",
+            "message": "cannot return reference to local variable local",
+            "line": 1,
+            "column": 41
+          }
+        ]
+      },
+      {
+        "id": "mut_alias_conflict",
+        "category": "memory_safety",
+        "description": "Write through second alias before reading first",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E301"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E301",
+            "category": "borrow",
+            "hint": "End the active borrow before conflicting access.",
+            "message": "cannot borrow already borrowed binding x",
+            "line": 1,
+            "column": 51
+          }
+        ]
+      },
+      {
+        "id": "spawn_mut_capture",
+        "category": "concurrency_ownership",
+        "description": "Worker and parent mutate shared counter",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E401"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E401",
+            "category": "concurrency",
+            "hint": "Share state through a Channel, Mutex or Atomic.",
+            "message": "spawn cannot capture mutable x: use Channel, Mutex, Atomic, or CancelToken",
+            "line": 1,
+            "column": 52
+          }
+        ]
+      },
+      {
+        "id": "use_after_send_move",
+        "category": "concurrency_ownership",
+        "description": "Sender reads transferred buffer",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E303"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E303",
+            "category": "ownership",
+            "hint": "Use the value before transferring ownership or send a copy.",
+            "message": "use of moved binding a",
+            "line": 1,
+            "column": 131
+          }
+        ]
+      },
+      {
+        "id": "pipeline_hidden_cycle",
+        "category": "pipeline_topology",
+        "description": "Two stages form undeclared feedback loop",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E402"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E402",
+            "category": "pipeline",
+            "hint": "Check channel types, positive capacities and explicit feedback edges.",
+            "message": "pipeline flow contains a cycle; declare feedback before enabling it",
+            "line": 3,
+            "column": 1
+          }
+        ]
+      },
+      {
+        "id": "pipeline_zero_capacity",
+        "category": "pipeline_topology",
+        "description": "First stage has zero capacity",
+        "python_caught": false,
+        "python_reason": "",
+        "c11_caught": false,
+        "c11_reason": "",
+        "lanflow_caught": true,
+        "lanflow_codes": [
+          "LF-E402"
+        ],
+        "lanflow_has_hint": true,
+        "lanflow_exit": 1,
+        "audit_verdict": "FAIL",
+        "diagnostics": [
+          {
+            "code": "LF-E402",
+            "category": "pipeline",
+            "hint": "Check channel types, positive capacities and explicit feedback edges.",
+            "message": "stage a capacity must be positive",
+            "line": 1,
+            "column": 1
+          }
+        ]
+      }
+    ],
+    "totals": {
+      "python": {
+        "caught": 1,
+        "total": 12,
+        "percent": 8.333333333333334
+      },
+      "c11": {
+        "caught": 2,
+        "total": 12,
+        "percent": 16.666666666666668
+      },
+      "lanflow": {
+        "caught": 12,
+        "total": 12,
+        "percent": 100.0
+      }
+    }
+  },
+  "experiment2": {
+    "small_sync": {
+      "lines": 44,
+      "sha256": "21b0e6a3a5ca1bf41928623435919ebf8f3c9bb1951959d7089c3e2f5c27a1f1",
+      "strict_diagnostics": [],
+      "host": {
+        "status": "PASS",
+        "median_ms": 3.1931,
+        "min_ms": 2.7725,
+        "p95_ms": 3.7508,
+        "samples_ms": [
+          3.1931,
+          3.0071,
+          3.4068,
+          3.3779,
+          3.7508,
+          3.1983,
+          3.0745,
+          2.7825,
+          2.7725
+        ]
+      },
+      "native_check": {
+        "status": "ok",
+        "median_ms": 35.149,
+        "min_ms": 29.8358,
+        "p95_ms": 43.9069,
+        "samples_ms": [
+          35.7267,
+          29.8358,
+          32.0545,
+          43.9069,
+          35.149,
+          36.5917,
+          29.9131,
+          35.0891,
+          36.0824
+        ]
+      },
+      "native_borrow": {
+        "status": "ok",
+        "median_ms": 29.3,
+        "min_ms": 22.2602,
+        "p95_ms": 42.4706,
+        "samples_ms": [
+          29.3,
+          26.2162,
+          23.593,
+          22.2602,
+          23.6566,
+          33.5653,
+          42.4706,
+          30.8435,
+          36.5367
+        ]
+      },
+      "host_cli": {
+        "status": "PASS",
+        "median_ms": 224.0646,
+        "min_ms": 194.2396,
+        "p95_ms": 241.7527,
+        "samples_ms": [
+          222.6658,
+          207.495,
+          194.2396,
+          224.0646,
+          213.0147,
+          241.7527,
+          241.7329,
+          235.5177,
+          237.6933
+        ]
+      },
+      "cache": {
+        "cold": {
+          "median_ms": 523.3376,
+          "min_ms": 492.2706,
+          "p95_ms": 622.6688,
+          "samples_ms": [
+            622.6688,
+            545.4701,
+            523.3376,
+            535.038,
+            492.2706,
+            557.9205,
+            517.1515,
+            516.2669,
+            504.8473
+          ]
+        },
+        "warm": {
+          "median_ms": 224.0205,
+          "min_ms": 212.0217,
+          "p95_ms": 285.1906,
+          "samples_ms": [
+            285.1906,
+            222.7197,
+            261.0703,
+            219.6822,
+            216.1624,
+            236.039,
+            212.0217,
+            224.0205,
+            249.845
+          ]
+        },
+        "verified_hits": 9,
+        "speedup": 2.336114775210304
+      }
+    },
+    "medium_sync": {
+      "lines": 181,
+      "sha256": "2f1d1bb3e8bcf20c20a939f7498cd0017219f394c0cac1555c69ec17ad35bd76",
+      "strict_diagnostics": [],
+      "host": {
+        "status": "PASS",
+        "median_ms": 15.9059,
+        "min_ms": 14.6108,
+        "p95_ms": 20.107,
+        "samples_ms": [
+          20.107,
+          17.0367,
+          15.3247,
+          16.3016,
+          15.9059,
+          14.9668,
+          17.4054,
+          14.6108,
+          14.8141
+        ]
+      },
+      "native_check": {
+        "status": "ok",
+        "median_ms": 33.6819,
+        "min_ms": 27.3424,
+        "p95_ms": 38.954,
+        "samples_ms": [
+          33.6819,
+          35.5146,
+          32.0189,
+          27.3424,
+          38.954,
+          37.0451,
+          28.335,
+          34.253,
+          30.2548
+        ]
+      },
+      "native_borrow": {
+        "status": "ok",
+        "median_ms": 36.9518,
+        "min_ms": 29.8083,
+        "p95_ms": 45.8536,
+        "samples_ms": [
+          38.5739,
+          45.8536,
+          36.9518,
+          38.3344,
+          31.0379,
+          31.2761,
+          37.0514,
+          29.8083,
+          29.9463
+        ]
+      }
+    },
+    "medium_concurrent": {
+      "lines": 150,
+      "sha256": "e989b2ad6dfed284ae42e5afca2e0bab6f43c97946b2bc65f34dc6c12da2f631",
+      "strict_diagnostics": [],
+      "host": {
+        "status": "PASS",
+        "median_ms": 11.1346,
+        "min_ms": 10.8252,
+        "p95_ms": 12.0488,
+        "samples_ms": [
+          10.9602,
+          10.8252,
+          11.1346,
+          10.9462,
+          11.3136,
+          11.0508,
+          12.0488,
+          11.8939,
+          11.7965
+        ]
+      },
+      "host_cli": {
+        "status": "PASS",
+        "median_ms": 229.7651,
+        "min_ms": 192.6185,
+        "p95_ms": 268.78,
+        "samples_ms": [
+          253.1017,
+          245.4152,
+          222.2886,
+          192.6185,
+          211.7587,
+          229.7651,
+          228.1237,
+          230.2294,
+          268.78
+        ]
+      },
+      "cache": {
+        "cold": {
+          "median_ms": 1761.1198,
+          "min_ms": 1710.9896,
+          "p95_ms": 1983.6532,
+          "samples_ms": [
+            1752.068,
+            1818.4482,
+            1804.762,
+            1733.4304,
+            1738.1697,
+            1768.2958,
+            1761.1198,
+            1983.6532,
+            1710.9896
+          ]
+        },
+        "warm": {
+          "median_ms": 226.2764,
+          "min_ms": 188.2442,
+          "p95_ms": 244.6545,
+          "samples_ms": [
+            244.6545,
+            230.8979,
+            242.1607,
+            226.2764,
+            222.9134,
+            203.09,
+            227.1983,
+            195.9169,
+            188.2442
+          ]
+        },
+        "verified_hits": 9,
+        "speedup": 7.783046751671849
+      }
+    },
+    "bootstrap_front": {
+      "lines": 3006,
+      "sha256": "8b09450097621b271fd9f97a7723bcca8db9ca2971d431699d809888af6f2d1c",
+      "strict_diagnostics": [
+        {
+          "code": "LF-E201",
+          "line": 2977,
+          "message": "effect io is not declared by the current function"
+        },
+        {
+          "code": "LF-E201",
+          "line": 2978,
+          "message": "effect io is not declared by the current function"
+        }
+      ],
+      "host": {
+        "status": "FAIL",
+        "median_ms": 828.955,
+        "min_ms": 783.8709,
+        "p95_ms": 928.2793,
+        "samples_ms": [
+          828.955,
+          788.1141,
+          785.4069,
+          829.1103,
+          826.3017,
+          834.2473,
+          928.2793,
+          783.8709,
+          845.9908
+        ]
+      },
+      "native_check": {
+        "status": "ok",
+        "median_ms": 2468.2699,
+        "min_ms": 2416.2787,
+        "p95_ms": 2498.2751,
+        "samples_ms": [
+          2456.6089,
+          2468.2699,
+          2462.5831,
+          2422.0691,
+          2472.4672,
+          2498.2751,
+          2490.8268,
+          2416.2787,
+          2471.0601
+        ]
+      },
+      "native_borrow": {
+        "status": "ok",
+        "median_ms": 2495.2287,
+        "min_ms": 2400.3487,
+        "p95_ms": 2596.0504,
+        "samples_ms": [
+          2578.4542,
+          2422.6174,
+          2526.2253,
+          2495.2287,
+          2501.6071,
+          2438.2453,
+          2596.0504,
+          2400.3487,
+          2483.9187
+        ]
+      }
+    }
+  },
+  "experiment3": {
+    "game_of_life_64x64x200": {
+      "checksum": 983886,
+      "implementations": {
+        "python": {
+          "median_ms": 382.1548,
+          "min_ms": 364.6478,
+          "p95_ms": 413.2922,
+          "samples_ms": [
+            409.5976,
+            376.1149,
+            382.1548,
+            380.0658,
+            413.2922,
+            384.7848,
+            364.6478
+          ],
+          "checksum": 983886,
+          "vs_python": 1.0,
+          "vs_c11": 0.0758634982473071
+        },
+        "lanflow_ssa": {
+          "median_ms": 26.4995,
+          "min_ms": 23.1629,
+          "p95_ms": 33.7745,
+          "samples_ms": [
+            30.2359,
+            23.1629,
+            24.4958,
+            26.4995,
+            33.7745,
+            25.4594,
+            29.2895
+          ],
+          "checksum": 983886,
+          "vs_python": 14.421207947319761,
+          "vs_c11": 1.094043283835544
+        },
+        "c11_o3": {
+          "median_ms": 28.9916,
+          "min_ms": 24.6896,
+          "p95_ms": 41.9402,
+          "samples_ms": [
+            24.6896,
+            28.9916,
+            30.5903,
+            25.9638,
+            26.3952,
+            41.9402,
+            31.1619
+          ],
+          "checksum": 983886,
+          "vs_python": 13.181569834020891,
+          "vs_c11": 1.0
+        }
+      }
+    },
+    "soa_hot_scan_100k": {
+      "python_trial_128_ms": 1116.8428,
+      "passes": 128,
+      "records": 100000,
+      "lanflow_ssa_soa_soa_block": true,
+      "lanflow_ssa_aos_soa_block": false,
+      "checksum": 140800000,
+      "implementations": {
+        "python": {
+          "median_ms": 1124.0902,
+          "min_ms": 1109.3615,
+          "p95_ms": 1290.9516,
+          "samples_ms": [
+            1124.0902,
+            1118.074,
+            1117.6681,
+            1109.3615,
+            1290.9516,
+            1183.8009,
+            1152.4069
+          ],
+          "checksum": 140800000,
+          "vs_python": 1.0,
+          "vs_c11": 0.028220689051465797
+        },
+        "lanflow_ssa_soa": {
+          "median_ms": 25.8367,
+          "min_ms": 23.7286,
+          "p95_ms": 38.0907,
+          "samples_ms": [
+            31.3565,
+            25.1773,
+            25.8367,
+            37.5132,
+            23.7286,
+            38.0907,
+            25.5761
+          ],
+          "checksum": 140800000,
+          "vs_python": 43.50749902270801,
+          "vs_c11": 1.2278116013267948
+        },
+        "lanflow_ssa_aos": {
+          "median_ms": 33.2892,
+          "min_ms": 27.5303,
+          "p95_ms": 42.6788,
+          "samples_ms": [
+            42.6788,
+            33.2892,
+            27.5303,
+            40.717,
+            37.1983,
+            32.0232,
+            32.6653
+          ],
+          "checksum": 140800000,
+          "vs_python": 33.76741405621043,
+          "vs_c11": 0.9529396921524098
+        },
+        "c11_o3": {
+          "median_ms": 31.7226,
+          "min_ms": 24.9852,
+          "p95_ms": 41.3734,
+          "samples_ms": [
+            27.452,
+            39.0676,
+            24.9852,
+            31.7226,
+            30.1643,
+            41.3734,
+            34.354
+          ],
+          "checksum": 140800000,
+          "vs_python": 35.434995870451985,
+          "vs_c11": 1.0
+        }
+      }
+    },
+    "quicksort_200k": {
+      "checksum": 310277158,
+      "implementations": {
+        "python": {
+          "median_ms": 529.6848,
+          "min_ms": 507.4319,
+          "p95_ms": 550.3548,
+          "samples_ms": [
+            531.5442,
+            507.4319,
+            518.9066,
+            547.0563,
+            550.3548,
+            508.4304,
+            529.6848
+          ],
+          "checksum": 310277158,
+          "vs_python": 1.0,
+          "vs_c11": 0.08218227141877585
+        },
+        "lanflow_ssa": {
+          "median_ms": 46.567,
+          "min_ms": 40.3445,
+          "p95_ms": 56.6105,
+          "samples_ms": [
+            46.567,
+            56.2712,
+            40.4771,
+            41.054,
+            40.3445,
+            56.6105,
+            52.0845
+          ],
+          "checksum": 310277158,
+          "vs_python": 11.374681641505788,
+          "vs_c11": 0.9347971739643954
+        },
+        "c11_o3": {
+          "median_ms": 43.5307,
+          "min_ms": 38.3995,
+          "p95_ms": 55.0197,
+          "samples_ms": [
+            38.3995,
+            38.7244,
+            52.9357,
+            42.7761,
+            47.0569,
+            43.5307,
+            55.0197
+          ],
+          "checksum": 310277158,
+          "vs_python": 12.168074485363203,
+          "vs_c11": 1.0
+        }
+      }
+    }
+  }
+}
