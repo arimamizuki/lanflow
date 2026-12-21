@@ -43,3 +43,73 @@ BV *lf_bytes_from_text(BV *x) { return box(b_bytes_from_text(*x)); }
 BV *lf_bytes_at(BV *x,BV *i) { return box(b_bytes_at(*x,*i)); }
 BV *lf_bytes_len(BV *x) { return box(b_bytes_len(*x)); }
 void lf_print(BV *x) { b_print(*x); }
+
+// Lifted functions use a pointer-only ABI, including across worker threads.
+typedef BV *(*LFBody)(BV *,BV *);
+typedef struct { LFBody body; BV captures; } LFClosure;
+static BV lf_dispatch(BV f,BV args) {
+    LFClosure *code=f.items[1].ptr;
+    BV *result=code->body(&code->captures,&args);
+    return result ? *result : bi(0);
+}
+BV *lf_closure(LFBody body,BV *captures) {
+    BV f=b_closure(lf_dispatch,1);
+    LFClosure *code=b_alloc(1,sizeof *code);
+    code->body=body;
+    code->captures=captures ? *captures : bi(0);
+    f.items[1].ptr=code;
+    return box(f);
+}
+BV *lf_invoke(BV *f,BV *args) { return box(b_invoke(*f,*args)); }
+static BV lf_task(BV env,BV unused) {
+    (void)unused;
+    return b_invoke(env.items[1],env.items[2]);
+}
+BV *lf_launch(BV *fn,BV *args) {
+    BV task=b_closure(lf_task,2);
+    task.items[1]=*fn;
+    task.items[2]=args ? *args : bi(0);
+    return box(b_launch(task));
+}
+BV *lf_await(BV *f) { return box(b_await(*f)); }
+void lf_finish(void) { (void)b_status(bi(0)); }
+BV *lf_channel(BV *n) { return box(b_channel(*n)); }
+BV *lf_send(BV *q,BV *x) { b_send(*q,*x);return NULL; }
+BV *lf_recv(BV *q) { return box(b_recv(*q)); }
+BV *lf_close(BV *q) { b_close(*q);return NULL; }
+
+// Share one locked cell across all copies of a handle.
+BV *lf_atomic(BV *v) { return box(b_cell(*v)); }
+BV *lf_atomic_load(BV *v) {
+    b_lock(); BV x=v->items[0]; b_unlock(); return box(x);
+}
+BV *lf_atomic_store(BV *v,BV *x) {
+    b_lock(); v->items[0]=*x; b_unlock(); return NULL;
+}
+BV *lf_atomic_add(BV *v,BV *delta) {
+    b_lock();
+    BV old=v->items[0];
+    v->items[0]=bi((int32_t)((uint32_t)old.i+(uint32_t)delta->i));
+    b_unlock();
+    return box(old);
+}
+BV *lf_mutex(BV *v) { return lf_atomic(v); }
+BV *lf_mutex_get(BV *v) { return lf_atomic_load(v); }
+BV *lf_mutex_set(BV *v,BV *x) { return lf_atomic_store(v,x); }
+
+// Each worker receives a disjoint half-open subrange. Widen before subtracting
+// so ranges crossing zero are safe even near the Int32 limits.
+void lf_parallel(BV *fn,int32_t lo,int32_t hi,int32_t workers) {
+    if(workers<1 || workers>32)b_fail("invalid parallel worker count");
+    int64_t length=(int64_t)hi-lo;
+    if(length<=0)return;
+    if(length<workers)workers=(int32_t)length;
+    BV *jobs[32];
+    for(int i=0;i<workers;i++){
+        BV args=b_group(B_ARRAY,2);
+        args.items[0]=bi((int32_t)(lo+length*i/workers));
+        args.items[1]=bi((int32_t)(lo+length*(i+1)/workers));
+        jobs[i]=lf_launch(fn,&args);
+    }
+    for(int i=0;i<workers;i++)(void)b_await(*jobs[i]);
+}

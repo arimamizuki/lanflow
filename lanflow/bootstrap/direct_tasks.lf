@@ -1,0 +1,38 @@
+fn keep<T>(x: T) -> T { return x }
+fn makeAdder(x: Int32) -> Fn<Int32,Int32> {
+    return fn(y: Int32) -> Int32 { return x+y }
+}
+fn capture<T>(v: T) -> Fn<T> {
+    return fn() -> T { return keep(v) }
+}
+async fn forward<T>(v: T) -> T { return keep(v) }
+fn main() -> Int32 {
+    let plus = makeAdder(10)
+    let counter = atomic(0)
+    let q: Channel<Int32> = channel(1)
+    for i in 0..4 {
+        spawn {
+            atomic_add(counter,1)
+            send(q,plus(i))
+        }
+    }
+    var sum = 0
+    for j in 0..4 { sum = sum + recv(q) }
+    close(q)
+    let f = forward(sum)
+    let x = await f
+    let y = await f
+    if x != y || keep("ok") != "ok" { return 1 }
+    let result = async { return x - atomic_load(counter) }
+    let text = capture("saved")
+    if text() != "saved" { return 2 }
+    let total = atomic(0)
+    let bounds = atomic(0)
+    parallel(3) for k in atomic_add(bounds,1)..11 { atomic_add(total,k) }
+    parallel for k in 3..3 { atomic_add(total,100) }
+    if atomic_load(bounds) != 1 || atomic_load(total) != 55 { return 3 }
+    let guard = mutex(0)
+    mutex_set(guard,await result)
+    print(mutex_get(guard))
+    return 0
+}

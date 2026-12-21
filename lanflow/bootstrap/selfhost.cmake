@@ -149,6 +149,27 @@ if(DIRECT_LLVM)
   if(NOT rc STREQUAL "0" OR NOT actual STREQUAL "澜!42")
     message(FATAL_ERROR "Record, array, map or UTF-8 check failed: ${rc} / ${actual}")
   endif()
+  execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_tasks.lf" --emit-llvm
+    OUTPUT_FILE "${OUT}/tasks.ll" RESULT_VARIABLE rc TIMEOUT 30)
+  if(NOT rc STREQUAL "0")
+    message(FATAL_ERROR "Generic/task LLVM emission failed, see tasks.ll")
+  endif()
+  file(READ "${OUT}/tasks.ll" task_ir)
+  foreach(pattern IN ITEMS "define i32 @g_[0-9]+_keep" "define ptr @g_[0-9]+_keep"
+                           "define ptr @lift" "call ptr @lf_launch" "call void @lf_parallel")
+    if(NOT task_ir MATCHES "${pattern}")
+      message(FATAL_ERROR "Missing task IR: ${pattern}")
+    endif()
+  endforeach()
+  foreach(level IN ITEMS 0 3)
+    run("${LL_CLANG}" "-O${level}" ${threads} "${OUT}/tasks.ll" "${OUT}/llvm_runtime.o"
+        -o "${OUT}/tasks${level}${ext}")
+    execute_process(COMMAND "${OUT}/tasks${level}${ext}" RESULT_VARIABLE rc OUTPUT_VARIABLE actual
+      OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 10)
+    if(NOT rc STREQUAL "0" OR NOT actual STREQUAL "42")
+      message(FATAL_ERROR "Generic/task check failed at O${level}: ${rc} / ${actual}")
+    endif()
+  endforeach()
   file(WRITE "${OUT}/tests/reject.lf" "fn main() -> Int32 { print(1.25) return 0 }\n")
   execute_process(COMMAND "${OUT}/stage3${ext}" "${OUT}/tests/reject.lf" --emit-llvm
     OUTPUT_VARIABLE error RESULT_VARIABLE rc TIMEOUT 10)
