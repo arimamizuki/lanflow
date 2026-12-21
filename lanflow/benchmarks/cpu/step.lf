@@ -1,0 +1,96 @@
+// Tiny IA-32 instruction probe. Bytes are data. No guest instruction is
+// executed by the host. Ports 16 and 17 belong only to this test device.
+record Snapshot {
+    reason: Int32,
+    pc: Int32,
+    eax: UInt32,
+    zero: Bool,
+    ticks: Int32,
+    last: Int32,
+    writes: Int32,
+}
+
+fn immediate(code: Array<UInt8>, at: Int32) -> UInt32 {
+    let a = code[at] as UInt32
+    let b = code[at + 1] as UInt32
+    let c = code[at + 2] as UInt32
+    let d = code[at + 3] as UInt32
+    return a | (b << 8) | (c << 16) | (d << 24)
+}
+
+fn execute(code: Array<UInt8>, budget: Int32) -> Snapshot {
+    var pc = 0
+    var eax: UInt32 = 0
+    var zero = false
+    var ticks = 0
+    var last = -1
+    var writes = 0
+    var reason = 1
+    while ticks < budget {
+        if pc < 0 || pc >= len(code) {
+            reason = 2
+            break
+        }
+        let op = code[pc] as Int32
+        if op == 244 {
+            pc = pc + 1
+            ticks = ticks + 1
+            reason = 0
+            break
+        }
+        if op == 184 || op == 5 || op == 61 {
+            if len(code) - pc < 5 {
+                reason = 3
+                break
+            }
+            let arg = immediate(code, pc + 1)
+            if op == 184 {
+                eax = arg
+            } elif op == 5 {
+                eax = eax + arg
+                zero = eax == 0
+            } else {
+                zero = eax == arg
+            }
+            pc = pc + 5
+        } elif op == 117 || op == 235 || op == 228 || op == 230 {
+            if len(code) - pc < 2 {
+                reason = 3
+                break
+            }
+            let arg = code[pc + 1] as Int32
+            var next = pc + 2
+            if op == 117 || op == 235 {
+                if op == 235 || !zero {
+                    var offset = arg
+                    if arg >= 128 { offset = arg - 256 }
+                    next = next + offset
+                }
+            } elif op == 228 && arg == 16 {
+                eax = (eax & 0xFFFFFF00) | ((ticks & 255) as UInt32)
+            } elif op == 230 && arg == 17 {
+                last = (eax & 255) as Int32
+                writes = writes + 1
+            } else {
+                reason = 4
+                break
+            }
+            pc = next
+        } else {
+            reason = 5
+            break
+        }
+        ticks = ticks + 1
+    }
+    return Snapshot { reason: reason, pc: pc, eax: eax, zero: zero, ticks: ticks, last: last, writes: writes }
+}
+
+fn show(s: Snapshot) -> Unit {
+    print(s.reason)
+    print(s.pc)
+    print(s.eax)
+    if s.zero { print(1) } else { print(0) }
+    print(s.ticks)
+    print(s.last)
+    print(s.writes)
+}
