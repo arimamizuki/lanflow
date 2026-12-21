@@ -1156,6 +1156,12 @@ fn specialize(c: Checker, decl: Int32, ty: Text) -> Map<Text, Text> {
 fn unsignedType(t: Text) -> Bool {
     return t == "UInt8" || t == "UInt16" || t == "UInt32" || t == "UInt64"
 }
+fn integerWidth(t: Text) -> Int32 {
+    if t == "UInt8" { return 8 }
+    if t == "UInt16" { return 16 }
+    if t == "UInt64" { return 64 }
+    return 32
+}
 fn fitsUnsigned(value: Text, t: Text) -> Bool {
     var limit = "18446744073709551615"
     var digits = 16
@@ -1192,8 +1198,8 @@ fn binaryType(c: Checker, n: Int32) -> Text {
     let op = atom(c, n, 2)
     var l = inferNode(c, lhs, "")
     var r = inferNode(c, rhs, "")
-    if unsignedType(l) && tag(c, rhs) == "IntLiteral" { r = l }
-    if unsignedType(r) && tag(c, lhs) == "IntLiteral" { l = r }
+    if unsignedType(l) && tag(c, rhs) == "IntLiteral" { r = inferNode(c,rhs,l) }
+    if unsignedType(r) && tag(c, lhs) == "IntLiteral" { l = inferNode(c,lhs,r) }
     if op == "&&" || op == "||" {
         requireType(c, "Bool", l)
         requireType(c, "Bool", r)
@@ -1213,7 +1219,9 @@ fn indexType(c: Checker, n: Int32) -> Text {
     let collection = targetType(raw)
     let base = baseType(collection)
     let key = child(c, n, 2)
-    let idx = inferNode(c, key, "")
+    var hint = ""
+    if base == "Map" { hint = typeArg(collection,0) }
+    let idx = inferNode(c, key, hint)
     if base == "PyValue" {
         requireEffect(c, "ffi")
         if idx != "Int32" && idx != "Text" && idx != "PyValue" { return reject(c, "PyValue index must be Int32, Text, or PyValue") }
@@ -1351,7 +1359,13 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
     let a = child(c, n, 1)
     let b = child(c, n, 2)
     let word = c.words[a]
-    if kind == "IntLiteral" { return "Int32" }
+    if kind == "IntLiteral" {
+        if unsignedType(expected) {
+            if !fitsUnsigned(word,expected) { return reject(c,"integer literal out of range for "+expected) }
+            return expected
+        }
+        return "Int32"
+    }
     if kind == "FloatLiteral" { return "Float64" }
     if kind == "CharLiteral" { return "Char" }
     if kind == "StringLiteral" { return "Text" }
@@ -1390,16 +1404,21 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
         var elements = ""
         var keyType = ""
         var itemType = ""
+        if kind == "ArrayLiteral" && baseType(expected) == "Array" { itemType = typeArg(expected,0) }
+        if kind == "MapLiteral" && baseType(expected) == "Map" {
+            keyType = typeArg(expected,0)
+            itemType = typeArg(expected,1)
+        }
         var k = child(c, a, 0)
         while k != 0 && c.facts["!"] == "" {
             var value = k
             if kind == "MapLiteral" {
-                let key = inferNode(c, child(c, k, 0), "")
+                let key = inferNode(c, child(c, k, 0), keyType)
                 requireType(c, keyType, key)
                 if keyType == "" { keyType = key }
                 value = child(c, k, 1)
             }
-            let item = inferNode(c, value, "")
+            let item = inferNode(c, value, itemType)
             if kind == "TupleLiteral" { elements = appendType(elements, item) }
             else {
                 requireType(c, itemType, item)
@@ -1442,6 +1461,7 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
     }
     if kind == "CastExpr" {
         let to = typeAt(c, n, 2)
+        if (ty == "Int32" || unsignedType(ty)) && (to == "Int32" || unsignedType(to)) { return to }
         if ty != to && ((ty != "Int32" && ty != "Float64") || (to != "Int32" && to != "Float64")) {
             return reject(c, "unsupported cast from " + ty + " to " + to)
         }
@@ -1950,18 +1970,18 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
         let key = lookup(c, name)
         if key == "" { reject(c, "unknown binding " + name) }
         if number(c, "var" + key) == 0 { reject(c, "cannot assign to immutable binding " + name) }
-        requireType(c, fact(c, key), inferNode(c, b, ""))
+        requireType(c, fact(c, key), inferNode(c, b, fact(c,key)))
         mark(c, "moved" + key, 0)
     } else if kind == "DerefAssignStmt" {
         let raw = inferNode(c, a, "")
         if baseType(raw) == "Ref" { reject(c, "cannot assign through immutable reference") }
         if baseType(raw) != "MutRef" || typeCount(raw) != 1 { reject(c, "assignment target must be a mutable reference") }
-        requireType(c, typeArg(raw, 0), inferNode(c, b, ""))
+        requireType(c, typeArg(raw, 0), inferNode(c, b, typeArg(raw,0)))
     } else if kind == "IndexAssignStmt" || kind == "FieldAssignStmt" {
         assignPart(c, a, b, kind == "FieldAssignStmt")
     } else if kind == "ExprStmt" { inferNode(c, a, "") }
     else if kind == "ReturnStmt" {
-        let actual = inferNode(c, a, "")
+        let actual = inferNode(c, a, c.result)
         if c.result == "" {
             let key = "return" + int_to_text(c.infer)
             let previous = fact(c, key)
@@ -2772,7 +2792,7 @@ fn emitBinary(e: Emitter, n: Int32) -> Text {
     let right = emitValue(e, b)
     let la = concrete(e, a)
     let lb = concrete(e, b)
-    let isUint = la == "UInt32" || lb == "UInt32"
+    let isUint = unsignedType(la)
     if la == "Float64" {
         let formula = left + ".f" + op + right + ".f"
         if power(op) <= 4 { return tempValue(e, "bb(" + formula + ")") }
@@ -2781,6 +2801,9 @@ fn emitBinary(e: Emitter, n: Int32) -> Text {
         return tempValue(e, "bf(" + formula + ")")
     }
     if power(op) <= 4 {
+        if number(c,"enum:"+baseType(la)) != 0 && (op == "==" || op == "!=") {
+            return tempValue(e,"bb(b_cmp("+left+","+right+")"+op+"0)")
+        }
         if isUint { return tempValue(e, "bb(b_cmp(bu((uint32_t)" + left + ".i),bu((uint32_t)" + right + ".i))" + op + "0)") }
         if la != "Text" && la != "Char" && la != "Bytes" && la != "Int32" && la != "Bool" { return unsupported(e, "comparison of " + la) }
         return tempValue(e, "bb(b_cmp(" + left + "," + right + ")" + op + "0)")
@@ -2792,15 +2815,18 @@ fn emitBinary(e: Emitter, n: Int32) -> Text {
         if isUint { return tempValue(e, "b_udiv(" + left + "," + right + "," + rem + ")") }
         return tempValue(e, "b_div(" + left + "," + right + "," + rem + ")")
     }
+    if isUint {
+        let width = integerWidth(la)
+        var operand = "(uint32_t)" + right + ".i"
+        if op == "<<" || op == ">>" { operand = "(" + operand + "&" + int_to_text(width-1) + "u)" }
+        return tempValue(e, "bu((uint"+int_to_text(width)+"_t)((uint32_t)"+left+".i"+op+operand+"))")
+    }
     if op == "<<" {
-        if isUint { return tempValue(e, "bu((uint32_t)" + left + ".i<<((uint32_t)" + right + ".i&31u))") }
         return tempValue(e, "bi((int32_t)((uint32_t)" + left + ".i<<((uint32_t)" + right + ".i&31u)))")
     }
     if op == ">>" {
-        if isUint { return tempValue(e, "bu((uint32_t)" + left + ".i>>((uint32_t)" + right + ".i&31u))") }
         return tempValue(e, "bi(" + left + ".i>>((uint32_t)" + right + ".i&31u))")
     }
-    if isUint { return tempValue(e, "bu((uint32_t)" + left + ".i" + op + "(uint32_t)" + right + ".i)") }
     return tempValue(e, "bi((int32_t)((uint32_t)" + left + ".i" + op + "(uint32_t)" + right + ".i))")
 }
 fn emitGroup(e: Emitter, items: Int32, kind: Text, fields: Int32, variant: Int32) -> Text {
@@ -2918,7 +2944,7 @@ fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
     while k != 0 {
         if name == "print" {
             let ty = concrete(e, k)
-            if ty != "Int32" && ty != "UInt32" && ty != "Bool" && ty != "Text" && ty != "Char" && ty != "Float64" { return unsupported(e, "print of " + ty) }
+            if ty != "Int32" && !unsignedType(ty) && ty != "Bool" && ty != "Text" && ty != "Char" && ty != "Float64" { return unsupported(e, "print of " + ty) }
         }
         values = appendType(values, emitValue(e, k))
         k = sibling(c, k)
@@ -3014,13 +3040,15 @@ fn emitValue(e: Emitter, n: Int32) -> Text {
     let b = child(c, n, 2)
     let word = c.words[a]
     let ty = baseType(concrete(e, n))
-    if ty == "UInt8" || ty == "UInt16" || ty == "UInt64" { return unsupported(e, ty) }
+    if ty == "UInt64" { return unsupported(e, ty) }
     if kind == "CastExpr" {
         let src = concrete(e, a)
         let operand = emitValue(e, a)
         if src == ty { return operand }
         if src == "Int32" && ty == "Float64" { return tempValue(e, "bf((double)" + operand + ".i)") }
         if src == "Float64" && ty == "Int32" { return tempValue(e, "b_sat_i32(" + operand + ".f)") }
+        if unsignedType(ty) { return tempValue(e,"bu((uint"+int_to_text(integerWidth(ty))+"_t)"+operand+".i)") }
+        if unsignedType(src) && ty == "Int32" { return tempValue(e,"bi("+operand+".i)") }
         return unsupported(e, "cast")
     }
     if kind == "ComptimeExpr" { return emitValue(e, a) }
@@ -3030,7 +3058,7 @@ fn emitValue(e: Emitter, n: Int32) -> Text {
     }
     if kind == "FloatLiteral" { return tempValue(e, "bf(" + word + ")") }
     if kind == "IntLiteral" {
-        if ty == "UInt32" { return tempValue(e, "b_unum(\"" + word + "\")") }
+        if unsignedType(ty) { return tempValue(e, "b_unum(\"" + word + "\")") }
         return tempValue(e, "b_num(\"" + word + "\")")
     }
     if kind == "StringLiteral" {
@@ -3080,7 +3108,7 @@ fn emitValue(e: Emitter, n: Int32) -> Text {
     }
     if kind == "MapLiteral" {
         let keyType = typeArg(concrete(e, n), 0)
-        if keyType != "Text" && keyType != "Int32" && keyType != "UInt32" && keyType != "Bool" && keyType != "Any" { return unsupported(e, "map key " + keyType) }
+        if keyType != "Text" && keyType != "Int32" && !unsignedType(keyType) && keyType != "Bool" && keyType != "Any" { return unsupported(e, "map key " + keyType) }
         let obj = tempValue(e, "b_map()")
         var k = child(c, a, 0)
         while k != 0 {
@@ -3243,7 +3271,7 @@ fn emitStatement(e: Emitter, n: Int32) -> Unit {
     let name = c.words[a]
     if kind == "LetStmt" {
         let ty = typeAt(c, n, 2)
-        if ty == "UInt8" || ty == "UInt16" || ty == "UInt64" { unsupported(e, ty) return }
+        if ty == "UInt64" { unsupported(e, ty) return }
         var val = emitValue(e, d)
         if ty == "UInt32" && concrete(e, d) == "Int32" { val = tempValue(e, "bu((uint32_t)" + val + ".i)") }
         slot(e, name, val)
@@ -3493,6 +3521,10 @@ fn llReg(g: LL, op: Text) -> Text {
 // aggregates, options, results, and byte/length queries are emitted as LLVM IR.
 fn llBox(g: LL, ty: Text, value: Text) -> Text {
     if ty == "ptr" { return value }
+    if ty == "i8" || ty == "i16" {
+        let wide = llReg(g,"zext "+ty+" "+value+" to i32")
+        return llReg(g,"call ptr @lf_uint(i32 "+wide+")")
+    }
     if ty == "double" { return llReg(g,"call ptr @lf_float(double "+value+")") }
     if ty == "i32" { return llReg(g,"call ptr @lf_int(i32 "+value+")") }
     if ty == "i1" {
@@ -3511,6 +3543,7 @@ fn llUnbox(g: LL, ty: Text, value: Text) -> Text {
     if ty == "double" { return llReg(g,"call double @lf_double(ptr "+value+")") }
     let raw = llReg(g,"call i32 @lf_scalar(ptr "+value+")")
     if ty == "i1" { return llReg(g,"icmp ne i32 "+raw+", 0") }
+    if ty == "i8" || ty == "i16" { return llReg(g,"trunc i32 "+raw+" to "+ty) }
     return raw
 }
 fn llArgument(g: LL, n: Int32) -> Text {
@@ -3986,6 +4019,8 @@ fn llDeclarations(g: LL) -> Unit {
 }
 
 fn llType(c: Checker, ty: Text) -> Text {
+    if ty == "UInt8" { return "i8" }
+    if ty == "UInt16" { return "i16" }
     if ty == "Int32" || ty == "UInt32" { return "i32" }
     if ty == "Bool" { return "i1" }
     if ty == "Unit" { return "void" }
@@ -4084,7 +4119,7 @@ fn llBinary(g: LL, n: Int32) -> Text {
     let right = llExpr(g,b)
     let lfA = concrete(g.work,a)
     let lfB = concrete(g.work,b)
-    let isUint = lfA == "UInt32" || lfB == "UInt32"
+    let isUint = unsignedType(lfA)
     let ty = llType(c,lfA)
     if ty == "double" {
         let floats = Map{"+":"fadd","-":"fsub","*":"fmul","/":"fdiv","==":"fcmp oeq","!=":"fcmp une","<":"fcmp olt","<=":"fcmp ole",">":"fcmp ogt",">=":"fcmp oge"}
@@ -4117,7 +4152,7 @@ fn llBinary(g: LL, n: Int32) -> Text {
     if op == "/" || op == "%" {
         let bad = llId(c)
         let good = llId(c)
-        llBranch(g,llReg(g,"icmp eq i32 "+right+", 0"),bad,good)
+        llBranch(g,llReg(g,"icmp eq "+ty+" "+right+", 0"),bad,good)
         llStart(g,bad)
         llLine(g,"  call void @llvm.trap()")
         llLine(g,"  unreachable")
@@ -4125,7 +4160,7 @@ fn llBinary(g: LL, n: Int32) -> Text {
         if isUint {
             var uinstr = "udiv"
             if op == "%" { uinstr = "urem" }
-            return llReg(g,uinstr+" i32 "+left+", "+right)
+            return llReg(g,uinstr+" "+ty+" "+left+", "+right)
         }
         let x = llReg(g,"sext i32 "+left+" to i64")
         let y = llReg(g,"sext i32 "+right+" to i64")
@@ -4135,14 +4170,14 @@ fn llBinary(g: LL, n: Int32) -> Text {
         return llReg(g,"trunc i64 "+result+" to i32")
     }
     if op == "<<" || op == ">>" {
-        let mask = llReg(g,"and i32 "+right+", 31")
-        if op == "<<" { return llReg(g,"shl i32 "+left+", "+mask) }
-        if isUint { return llReg(g,"lshr i32 "+left+", "+mask) }
+        let mask = llReg(g,"and "+ty+" "+right+", "+int_to_text(integerWidth(lfA)-1))
+        if op == "<<" { return llReg(g,"shl "+ty+" "+left+", "+mask) }
+        if isUint { return llReg(g,"lshr "+ty+" "+left+", "+mask) }
         return llReg(g,"ashr i32 "+left+", "+mask)
     }
     if isUint && (op == "<" || op == "<=" || op == ">" || op == ">=") {
         let uops = Map{"<":"icmp ult","<=":"icmp ule",">":"icmp ugt",">=":"icmp uge"}
-        return llReg(g,uops[op]+" i32 "+left+", "+right)
+        return llReg(g,uops[op]+" "+ty+" "+left+", "+right)
     }
     let ops = Map{"+":"add","-":"sub","*":"mul","==":"icmp eq","!=":"icmp ne","<":"icmp slt","<=":"icmp sle",">":"icmp sgt",">=":"icmp sge","&":"and","|":"or","^":"xor"}
     if !map_contains(ops,op) { return reject(c,"direct LLVM: operator "+op) }
@@ -4442,6 +4477,15 @@ fn llValue(g: LL, n: Int32) -> Text {
         if src == dst { return val }
         if src == "Int32" && dst == "Float64" { return llReg(g,"sitofp i32 "+val+" to double") }
         if src == "Float64" && dst == "Int32" { return llReg(g,"call i32 @llvm.fptosi.sat.i32.f64(double "+val+")") }
+        if (src == "Int32" || unsignedType(src)) && (dst == "Int32" || unsignedType(dst)) {
+            if integerWidth(src) == integerWidth(dst) { return val }
+            var op = "trunc"
+            if integerWidth(src) < integerWidth(dst) {
+                op = "zext"
+                if src == "Int32" { op = "sext" }
+            }
+            return llReg(g,op+" "+llType(c,src)+" "+val+" to "+llType(c,dst))
+        }
         return reject(c,"direct LLVM: unsupported cast "+src+" to "+dst)
     }
     if kind == "TryExpr" { return llResultValue(g,n,child(c,n,1)) }
@@ -4532,6 +4576,9 @@ fn llValue(g: LL, n: Int32) -> Text {
                 if ty == "i1" {
                     let str = llReg(g,"select i1 "+value+", ptr @yes, ptr @no")
                     llLine(g,"  call i32 @puts(ptr "+str+")")
+                } else if ty == "i8" || ty == "i16" {
+                    let extended = llReg(g,"zext "+ty+" "+value+" to i32")
+                    llLine(g,"  call i32 (ptr, ...) @printf(ptr @ufmt, i32 "+extended+")")
                 } else if lfTy == "UInt32" {
                     llLine(g,"  call i32 (ptr, ...) @printf(ptr @ufmt, i32 "+value+")")
                 } else if ty == "i32" {

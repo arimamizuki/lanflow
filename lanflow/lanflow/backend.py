@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .numeric import UINT_BITS
+
 from dataclasses import fields, is_dataclass
 
 from .ast import (
@@ -632,13 +634,19 @@ class _CEmitter:
         return base
 
     @staticmethod
-    def uint32_binary(op: str, left: str, right: str) -> str:
+    def unsigned_binary(op: str, left: str, right: str, bits: int) -> str:
         # Large unsuffixed C literals can otherwise promote both operands
         # to a signed long, and a shift by the word width is undefined in C.
-        right = f"(uint32_t)({right})"
+        # Promote small operands to unsigned int, avoiding signed overflow
+        # after the implicit C integer promotion of uint16_t multiplication.
+        wide = "uint64_t" if bits == 64 else "uint32_t"
+        right = f"({wide})({right})"
         if op in {"<<", ">>"}:
-            right = f"({right} & 31u)"
-        return f"((uint32_t)({left}) {op} {right})"
+            right = f"({right} & {bits - 1}u)"
+        expr = f"(({wide})({left}) {op} {right})"
+        if bits < 32 and op not in {"==", "!=", "<", ">", "<=", ">="}:
+            return f"((uint{bits}_t){expr})"
+        return expr
 
     def _expr_type(self, expression, span=None) -> Type:
         inferred = getattr(expression, "inferred_type", None)
@@ -655,6 +663,8 @@ class _CEmitter:
 
     def expr(self, expression, prelude: list[str] | None = None) -> str:
         if isinstance(expression, IntLiteral):
+            if getattr(expression.inferred_type, "name", None) == "UInt64":
+                return f"{expression.value}ULL"
             return str(expression.value)
         if isinstance(expression, FloatLiteral):
             return repr(expression.value)
@@ -901,9 +911,9 @@ class _CEmitter:
                 return self.aggregate_comparison(expression.operator, left_type,
                                                  self.expr(expression.left, prelude),
                                                  self.expr(expression.right, prelude))
-            if any(t is not None and t.name == "UInt32" for t in (left_type, right_type)):
-                return self.uint32_binary(expression.operator, self.expr(expression.left, prelude),
-                                          self.expr(expression.right, prelude))
+            if left_type is not None and left_type.name in UINT_BITS:
+                return self.unsigned_binary(expression.operator, self.expr(expression.left, prelude),
+                                            self.expr(expression.right, prelude), UINT_BITS[left_type.name])
             if expression.operator == "+" and (left_type == TEXT or right_type == TEXT):
                 self.uses_text_concat = True
                 arena = self._arena_arg()

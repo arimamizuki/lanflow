@@ -18,7 +18,7 @@ from .ast import (
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError
-from .numeric import divide, remainder, saturating_i32
+from .numeric import UINT_BITS, divide, remainder, scalar_cast
 from .typesys import INT
 from .fastvm import CompiledFunction, try_compile_function
 
@@ -758,7 +758,7 @@ class Interpreter:
                 left = pop()
                 bop = instr[1]
                 if instr[2] and bop in ("<<", ">>"):
-                    right &= 31
+                    right &= instr[2] - 1
                 if bop == "+":
                     append(left + right)
                 elif bop == "-":
@@ -794,7 +794,7 @@ class Interpreter:
                 else:
                     append(bool(left and right) if bop == "&&" else bool(left or right))
                 if instr[2]:
-                    stack[-1] &= 0xffffffff
+                    stack[-1] &= (1 << instr[2]) - 1
             elif op == "UNARY":
                 val = pop()
                 append(-val if instr[1] == "-" else not val)
@@ -952,7 +952,7 @@ class Interpreter:
             elif op == "CAST":
                 val = pop()
                 tname = instr[1]
-                append(float(val) if tname == "Float64" else (saturating_i32(val) if tname == "Int32" else val))
+                append(scalar_cast(val, tname))
             elif op == "TRY_UNWRAP":
                 val = pop()
                 if not isinstance(val, ResultValue):
@@ -1187,11 +1187,7 @@ class Interpreter:
             return self._expr(expression.operand, env)
         if isinstance(expression, CastExpr):
             value = self._expr(expression.operand, env)
-            if expression.target_type.name == "Float64":
-                return float(value)
-            if expression.target_type.name == "Int32":
-                return saturating_i32(value)
-            return value
+            return scalar_cast(value, expression.target_type.name)
         if isinstance(expression, AsyncExpr):
             return FutureValue(expression.body, env, self)
         if isinstance(expression, AwaitExpr):
@@ -1310,9 +1306,9 @@ class Interpreter:
             value = self._expr(expression.operand, env)
             return -value if expression.operator == "-" else not value
         if isinstance(expression, BinaryExpr):
-            unsigned = getattr(expression.inferred_type, "name", None) == "UInt32"
-            value = self._binary(expression.operator, expression.left, expression.right, env, unsigned)
-            return value & 0xffffffff if unsigned else value
+            bits = UINT_BITS.get(getattr(expression.inferred_type, "name", None))
+            value = self._binary(expression.operator, expression.left, expression.right, env, bits)
+            return value & ((1 << bits) - 1) if bits else value
         if isinstance(expression, CallExpr):
             args = []
             for index, argument in enumerate(expression.arguments):
@@ -1392,15 +1388,15 @@ class Interpreter:
             return signal.result
         return None
 
-    def _binary(self, operator: str, left, right, env: Environment, unsigned=False):
+    def _binary(self, operator: str, left, right, env: Environment, bits=None):
         left_value = self._expr(left, env)
         if operator == "&&" and not left_value:
             return False
         if operator == "||" and left_value:
             return True
         right_value = self._expr(right, env)
-        if unsigned and operator in ("<<", ">>"):
-            right_value &= 31
+        if bits and operator in ("<<", ">>"):
+            right_value &= bits - 1
         if operator == "+":
             return left_value + right_value
         if operator == "-":

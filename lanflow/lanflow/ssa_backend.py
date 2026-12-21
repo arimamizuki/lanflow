@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .numeric import UINT_BITS
+
 import ast
 from collections import Counter, deque
 
@@ -1740,8 +1742,8 @@ class _SSAC11Emitter:
                     comparison = self.ce.aggregate_comparison(op, lt, le, re)
                     if comparison is not None:
                         rhs = comparison
-                    elif lt.name == "UInt32" or rt.name == "UInt32":
-                        rhs = self.ce.uint32_binary(op, le, re)
+                    elif lt.name in UINT_BITS or rt.name in UINT_BITS:
+                        rhs = self.ce.unsigned_binary(op, le, re, UINT_BITS[(lt if lt.name in UINT_BITS else rt).name])
                     elif op == "+" and (lt == TEXT or rt == TEXT):
                         self.ce.uses_text_concat = True
                         arena = self.ce._arena_arg()
@@ -1757,7 +1759,7 @@ class _SSAC11Emitter:
                         rhs = f"(strcmp({le}, {re}) {op} 0)"
                     else:
                         rhs = f"({le} {op} {re})"
-                elif op == "cast" and args[0] == "Int32":
+                elif op == "cast" and args[0] == "Int32" and self._arg_type(args[1], reg_types) == FLOAT:
                     rhs = f"lf_sat_i32({self._fmt_arg(args[1])})"
                 elif op == "cast":
                     rhs = f"(({self.ce.ctype(self._resolve(_parse_type_str(args[0])))})({self._fmt_arg(args[1])}))"

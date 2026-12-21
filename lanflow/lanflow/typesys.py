@@ -10,6 +10,7 @@ from .ast import (
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError, enrich_error
+from .numeric import UINT_BITS
 from .token import Span
 
 
@@ -54,7 +55,7 @@ class Type:
 
 
 INT = Type("Int32")
-UINT_TYPES = {Type("UInt8"), Type("UInt16"), Type("UInt32"), Type("UInt64")}
+UINT_TYPES = {Type(name) for name in UINT_BITS}
 FLOAT = Type("Float64")
 BOOL = Type("Bool")
 TEXT = Type("Text")
@@ -465,7 +466,7 @@ class TypeChecker:
             if declared is not None and isinstance(statement.initializer, LambdaExpr):
                 value_type = self._check_lambda(statement.initializer, env, declared)
             else:
-                value_type = self._expr(statement.initializer, env)
+                value_type = self._expr(statement.initializer, env, declared)
             declared = declared or value_type
             if declared in UINT_TYPES and value_type == INT:
                 value = statement.initializer.value if isinstance(statement.initializer, IntLiteral) else None
@@ -482,7 +483,7 @@ class TypeChecker:
             symbol = self._symbol(statement.name, env, statement.span)
             if not symbol.mutable:
                 raise LanFlowError(f"cannot assign to immutable binding {statement.name}", statement.span)
-            self._require_same(symbol.type, self._expr(statement.value, env), statement.span)
+            self._require_same(symbol.type, self._expr(statement.value, env, symbol.type), statement.span)
             self._refine_expr_type(statement.value, symbol.type)
             symbol.moved = False
         elif isinstance(statement, DerefAssignStmt):
@@ -524,7 +525,7 @@ class TypeChecker:
                     if not symbol.mutable:
                         raise LanFlowError(f"cannot assign to field of immutable binding {cur.name}", statement.span)
             field_type = self._expr(statement.target, env)
-            val_type = self._expr(statement.value, env)
+            val_type = self._expr(statement.value, env, field_type)
             if field_type in UINT_TYPES and val_type == INT:
                 if isinstance(statement.value, IntLiteral):
                     limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[field_type.name]
@@ -572,7 +573,7 @@ class TypeChecker:
                     if not symbol.mutable:
                         raise LanFlowError(f"cannot assign through immutable binding {cur.name}", statement.span)
             element_type = self._expr(statement.target, env)
-            val_type = self._expr(statement.value, env)
+            val_type = self._expr(statement.value, env, element_type)
             if element_type in UINT_TYPES and val_type == INT:
                 if isinstance(statement.value, IntLiteral):
                     limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[element_type.name]
@@ -584,7 +585,7 @@ class TypeChecker:
         elif isinstance(statement, ExprStmt):
             self._expr(statement.expression, env)
         elif isinstance(statement, ReturnStmt):
-            actual = UNIT if statement.value is None else self._expr(statement.value, env)
+            actual = UNIT if statement.value is None else self._expr(statement.value, env, self.current_return)
             if self.current_return.name == "__AsyncInfer__":
                 self.current_return = actual
             else:
@@ -701,8 +702,25 @@ class TypeChecker:
                 keyword = "break" if isinstance(statement, BreakStmt) else "continue"
                 raise LanFlowError(f"{keyword} is only valid inside a loop", statement.span)
 
-    def _expr(self, expression: Expr, env: dict[str, Symbol]) -> Type:
-        result = self._expr_inner(expression, env)
+    def _expr(self, expression: Expr, env: dict[str, Symbol], expected: Type | None = None) -> Type:
+        if isinstance(expression, IntLiteral) and expected in UINT_TYPES:
+            if not 0 <= expression.value < 1 << UINT_BITS[expected.name]:
+                raise LanFlowError(f"integer literal out of range for {expected.name}", expression.span)
+            result = expected
+        elif (isinstance(expression, ArrayLiteral) and expected and expected.name == "Array"
+              and len(expected.args) == 1 and expected.args[0] in UINT_TYPES):
+            elem = expected.args[0]
+            for item in expression.elements:
+                self._require_same(elem, self._expr(item, env, elem), item.span)
+            result = expected
+        elif (isinstance(expression, MapLiteral) and expected and expected.name == "Map"
+              and len(expected.args) == 2 and any(t in UINT_TYPES for t in expected.args)):
+            for entry in expression.entries:
+                for item, ty in zip(entry, expected.args):
+                    self._require_same(ty, self._expr(item, env, ty), item.span)
+            result = expected
+        else:
+            result = self._expr_inner(expression, env)
         expression.inferred_type = result
         return result
 
@@ -734,7 +752,7 @@ class TypeChecker:
         if isinstance(expression, CastExpr):
             source = self._expr(expression.operand, env)
             target = self._convert_type(expression.target_type)
-            if source != target and {source, target} - {INT, FLOAT}:
+            if source != target and {source, target} - {INT, FLOAT} and {source, target} - (UINT_TYPES | {INT}):
                 raise LanFlowError(f"unsupported cast from {source} to {target}", expression.span)
             return target
         if isinstance(expression, AsyncExpr):
@@ -880,7 +898,8 @@ class TypeChecker:
                     raise LanFlowError(f"tuple index out of bounds: {index}", expression.span)
                 return collection.args[index]
             if collection.name == "Map" and len(collection.args) == 2:
-                self._require_same(collection.args[0], self._expr(expression.index, env), expression.index.span)
+                key_type = collection.args[0]
+                self._require_same(key_type, self._expr(expression.index, env, key_type), expression.index.span)
                 return collection.args[1]
             raise LanFlowError("indexing expects Array<T>, Tuple<...>, or Map<K,V>", expression.collection.span)
         if isinstance(expression, RecordLiteral):
@@ -901,7 +920,7 @@ class TypeChecker:
                 detail = f"missing {missing}" if missing else f"unknown {extra}"
                 raise LanFlowError(f"invalid fields for {expression.record_name}: {detail}", expression.span)
             for name, value in expression.fields:
-                actual = self._expr(value, env)
+                actual = self._expr(value, env, expected[name])
                 self._match_generic(self._convert_type(record.fields[[f.name for f in record.fields].index(name)].type_name), actual, substitutions, record.type_params, value.span)
                 expected[name] = self._substitute(self._convert_type(record.fields[[f.name for f in record.fields].index(name)].type_name), substitutions)
                 self._require_same(expected[name], actual, value.span)
@@ -947,9 +966,9 @@ class TypeChecker:
             left = self._expr(expression.left, env)
             right = self._expr(expression.right, env)
             if left in UINT_TYPES and right == INT and isinstance(expression.right, IntLiteral) and expression.right.value >= 0:
-                right = left
+                right = self._expr(expression.right, env, left)
             if right in UINT_TYPES and left == INT and isinstance(expression.left, IntLiteral) and expression.left.value >= 0:
-                left = right
+                left = self._expr(expression.left, env, right)
             if expression.operator in {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"}:
                 if expression.operator == "+" and (
                     (left == TEXT and right in {TEXT, CHAR})
@@ -1050,7 +1069,7 @@ class TypeChecker:
             if len(expression.arguments) != len(params):
                 raise LanFlowError(f"function expects {len(params)} arguments", expression.span)
             for expected, argument in zip(params, expression.arguments):
-                self._require_same(expected, self._expr(argument, env), argument.span)
+                self._require_same(expected, self._expr(argument, env, expected), argument.span)
             return result
         name = expression.callee.name
         if name in self.pipelines:
@@ -1290,7 +1309,7 @@ class TypeChecker:
                     actual = self._check_lambda(argument, env, expected)
                     argument.inferred_type = actual
                 else:
-                    actual = self._expr(argument, env)
+                    actual = self._expr(argument, env, expected)
                 self._require_same(expected, actual, argument.span)
             return result
         if fn is None:
@@ -1302,7 +1321,8 @@ class TypeChecker:
         substitutions: dict[str, Type] = {}
         for idx, (param, argument) in enumerate(zip(fn.params, expression.arguments)):
             if not isinstance(argument, LambdaExpr):
-                actual = self._expr(argument, env)
+                hint = self._substitute(self._convert_type(param.type_name), substitutions)
+                actual = self._expr(argument, env, hint)
                 actuals[idx] = actual
                 self._match_generic(self._convert_type(param.type_name), actual, substitutions, fn.type_params, expression.span)
         for idx, (param, argument) in enumerate(zip(fn.params, expression.arguments)):

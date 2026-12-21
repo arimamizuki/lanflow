@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .ast import Program
 from .monomorph import monomorphize_program
 from .errors import LanFlowError
+from .numeric import UINT_BITS
 from .ir import IRInstruction, IRFunction, IRModule, lower_to_ssa, optimize_ssa
 
 _LLVM_TYPES = {
@@ -665,6 +666,8 @@ class _LLVMEmitter:
                     elif ins.op == "unary.!":
                         val_types[ins.result] = "i1"
                     elif ins.op == "move" and ins.args:
+                        if raw_types.get(ins.result) in UINT_BITS and ins.args[0].isdigit():
+                            continue
                         val_types[ins.result] = self._op_arg(ins.args[0], val_types)[0]
                         if ins.args[0] in raw_types:
                             raw_types[ins.result] = raw_types[ins.args[0]]
@@ -976,6 +979,8 @@ class _LLVMEmitter:
                     initialize_result(ins.result, deferred_phi_stores)
                 elif op == "move" and ins.result:
                     ty, vv = load_val(ins.args[0], val_types)
+                    if ins.args[0].isdigit() and raw_types.get(ins.result) in UINT_BITS:
+                        ty = val_types[ins.result]
                     if ty == "ptr":
                         lines.append(f"  {ins.result} = getelementptr i8, ptr {vv}, i32 0")
                     else:
@@ -1003,7 +1008,10 @@ class _LLVMEmitter:
                     elif src_ty == "double":
                         lines.append(f"  {ins.result} = fptosi double {src_v} to {dst_ty}")
                     else:
-                        lines.append(f"  {ins.result} = zext {src_ty} {src_v} to {dst_ty}" if src_ty in {"i1", "i8", "i16"} and dst_ty in {"i32", "i64"} else f"  {ins.result} = trunc {src_ty} {src_v} to {dst_ty}")
+                        operation = "trunc"
+                        if int(src_ty[1:]) < int(dst_ty[1:]):
+                            operation = "sext" if src_ty == "i32" and raw_types.get(ins.args[1]) != "UInt32" else "zext"
+                        lines.append(f"  {ins.result} = {operation} {src_ty} {src_v} to {dst_ty}")
                 elif op == "array.make" and ins.result:
                     elem_ty = _llvm_ty(ins.args[0], self.record_names, self.payload_enums)
                     elems = ins.args[1:]
@@ -1038,7 +1046,11 @@ class _LLVMEmitter:
                     key_raw, val_raw = ins.args[:2]
                     vty = _llvm_ty(val_raw, self.record_names, self.payload_enums)
                     size = self._size_of("i8" if vty == "void" else vty, lines)
-                    lines.append(f"  {ins.result} = call ptr @lf_llvm_map_new(i32 {int(key_raw == 'Text')}, i32 {size})")
+                    kind = {"Text": 1, "Bool": -1, "Char": -1, "UInt8": -1, "UInt16": -2,
+                            "UInt64": -8, "UInt32": 0, "Int32": 0}.get(key_raw)
+                    if kind is None:
+                        raise LanFlowError(f"LLVM map key not implemented for {key_raw}")
+                    lines.append(f"  {ins.result} = call ptr @lf_llvm_map_new(i32 {kind}, i32 {size})")
                     for idx in range(2, len(ins.args), 2):
                         key = value_slot(ins.args[idx])
                         val = value_slot(ins.args[idx + 1])
@@ -1284,11 +1296,12 @@ class _LLVMEmitter:
                     ty, lv = load_val(ins.args[0], val_types)
                     _, rv = load_val(ins.args[1], val_types)
                     llvm_op = _FLOAT_ARITH[op] if ty == "double" and op in _FLOAT_ARITH else _INT_ARITH[op]
-                    if raw_types.get(ins.result) == "UInt32":
+                    bits = UINT_BITS.get(raw_types.get(ins.result))
+                    if bits:
                         llvm_op = {"/": "udiv", "%": "urem", ">>": "lshr"}.get(op, llvm_op)
                         if op in {"<<", ">>"}:
                             amount = self._next_tmp()
-                            lines.append(f"  {amount} = and i32 {rv}, 31")
+                            lines.append(f"  {amount} = and {ty} {rv}, {bits - 1}")
                             rv = amount
                     lines.append(f"  {ins.result} = {llvm_op} {ty} {lv}, {rv}")
                 elif op in _INT_CMP and ins.result:
@@ -1316,7 +1329,7 @@ class _LLVMEmitter:
                         lines.append(f"  {ins.result} = fcmp {_FLOAT_CMP[op]} double {lv}, {rv}")
                     else:
                         pred = _INT_CMP[op]
-                        if pred.startswith("s") and any(raw_types.get(a) == "UInt32" for a in ins.args):
+                        if pred.startswith("s") and any(raw_types.get(a) in UINT_BITS for a in ins.args):
                             pred = "u" + pred[1:]
                         lines.append(f"  {ins.result} = icmp {pred} {ty} {lv}, {rv}")
                 elif op == "try.unwrap":
@@ -1400,8 +1413,8 @@ class _LLVMEmitter:
                         fmt_str = "%s\n" if ty == "ptr" else ("%g\n" if ty == "double" else "%d\n")
                         if raw_types.get(ins.args[0]) == "Char":
                             fmt_str = "%c\n"
-                        elif raw_types.get(ins.args[0]) == "UInt32":
-                            fmt_str = "%u\n"
+                        elif raw_types.get(ins.args[0]) in UINT_BITS:
+                            fmt_str = "%llu\n" if ty == "i64" else "%u\n"
                         if ty in {"i1", "i8", "i16"}:
                             wide = self._next_tmp()
                             lines.append(f"  {wide} = zext {ty} {av} to i32")

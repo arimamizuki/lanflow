@@ -177,11 +177,11 @@ char *lf_llvm_text_join(int32_t count, const char *const *parts, const char *sep
 // stay in insertion order, independent of the probing layout.
 typedef struct {
     uint64_t hash;
-    union { char *text; int32_t number; };
+    union { char *text; unsigned char number[8]; };
     uint32_t slot;
     unsigned char *borrowed;
 } LFMapEntry;
-typedef struct { int32_t text_key, width, size, cap; LFMapEntry *entries; unsigned char *values; } LFMap;
+typedef struct { int32_t key_bytes, width, size, cap; LFMapEntry *entries; unsigned char *values; } LFMap;
 static void lf_map_storage(LFMap *m, int32_t cap) {
     size_t stride = sizeof(LFMapEntry) + (size_t)m->width;
     if ((size_t)cap > SIZE_MAX / stride) abort();
@@ -193,14 +193,14 @@ static unsigned char *lf_map_value(LFMap *m, LFMapEntry *e) {
     if (e->borrowed) return e->borrowed;
     return m->values + (size_t)(e->slot - 1) * (size_t)m->width;
 }
-static uint64_t lf_hash(const void *key, int text) {
+static uint64_t lf_hash(const void *key, int key_bytes) {
     uint64_t h = UINT64_C(1469598103934665603);
-    if (text) {
+    if (!key_bytes) {
         const unsigned char *s = (const unsigned char *)*(const char *const *)key;
         while (*s) { h = (h ^ *s++) * UINT64_C(1099511628211); }
     } else {
         const unsigned char *s = (const unsigned char *)key;
-        for (size_t i = 0; i < sizeof(int32_t); ++i) h = (h ^ s[i]) * UINT64_C(1099511628211);
+        for (int i = 0; i < key_bytes; ++i) h = (h ^ s[i]) * UINT64_C(1099511628211);
     }
     return h;
 }
@@ -208,9 +208,9 @@ static LFMapEntry *lf_map_find(LFMap *m, const void *key, uint64_t h) {
     size_t i = (size_t)(h & (uint64_t)(m->cap - 1));
     for (;;) {
         LFMapEntry *e = &m->entries[i];
-        if (!e->slot || (e->hash == h && (m->text_key
+        if (!e->slot || (e->hash == h && (!m->key_bytes
             ? strcmp(e->text, *(const char *const *)key) == 0
-            : e->number == *(const int32_t *)key))) return e;
+            : memcmp(e->number, key, (size_t)m->key_bytes) == 0))) return e;
         i = (i + 1) & (size_t)(m->cap - 1);
     }
 }
@@ -222,19 +222,23 @@ static void lf_map_grow(LFMap *m) {
     lf_map_storage(m, oldcap * 2);
     memcpy(m->values, values, (size_t)m->size * (size_t)m->width);
     for (int32_t i = 0; i < oldcap; ++i) if (old[i].slot) {
-        LFMapEntry *e = lf_map_find(m, m->text_key ? (const void *)&old[i].text : (const void *)&old[i].number, old[i].hash);
+        LFMapEntry *e = lf_map_find(m, !m->key_bytes ? (const void *)&old[i].text : (const void *)old[i].number, old[i].hash);
         *e = old[i];
     }
     free(old);
 }
-void *lf_llvm_map_new(int32_t key_is_text, int32_t val_bytes) {
+// Keep the original tags 0 (Int32) and 1 (Text). Negative tags specify
+// numeric key widths in bytes, including sub-word and 64-bit keys.
+void *lf_llvm_map_new(int32_t key_kind, int32_t val_bytes) {
+    if (key_kind < -8 || key_kind > 1) abort();
     LFMap *m = (LFMap *)lf_alloc(sizeof(*m));
-    m->text_key = key_is_text; m->width = val_bytes > 0 ? val_bytes : 1; lf_map_storage(m, 16);
+    m->key_bytes = key_kind == 1 ? 0 : (key_kind == 0 ? 4 : -key_kind);
+    m->width = val_bytes > 0 ? val_bytes : 1; lf_map_storage(m, 16);
     return m;
 }
 void lf_llvm_map_set(void *map, const void *key, const void *value) {
     LFMap *m = (LFMap *)map;
-    uint64_t h = lf_hash(key, m->text_key);
+    uint64_t h = lf_hash(key, m->key_bytes);
     LFMapEntry *e = lf_map_find(m, key, h);
     if (!e->slot) {
         if ((m->size + 1LL) * 10 >= (int64_t)m->cap * 7) {
@@ -242,17 +246,17 @@ void lf_llvm_map_set(void *map, const void *key, const void *value) {
             e = lf_map_find(m, key, h);
         }
         e->slot = (uint32_t)++m->size; e->hash = h;
-        if (m->text_key) {
+        if (!m->key_bytes) {
             const char *s = *(const char *const *)key;
             e->text = (char *)lf_alloc(strlen(s) + 1);
             strcpy(e->text, s);
-        } else e->number = *(const int32_t *)key;
+        } else memcpy(e->number, key, (size_t)m->key_bytes);
     }
     memcpy(lf_map_value(m, e), value, (size_t)m->width);
 }
 bool lf_llvm_map_get(void *map, const void *key, void *out) {
     LFMap *m = (LFMap *)map;
-    LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->text_key));
+    LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->key_bytes));
     if (e->slot) memcpy(out, lf_map_value(m, e), (size_t)m->width);
     else memset(out, 0, (size_t)m->width);
     return e->slot != 0;
@@ -261,7 +265,7 @@ bool lf_llvm_map_get(void *map, const void *key, void *out) {
 // on rehash, but all reads, writes and aliases keep using the same cell.
 void *lf_llvm_map_borrow(void *map, const void *key) {
     LFMap *m = (LFMap *)map;
-    LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->text_key));
+    LFMapEntry *e = lf_map_find(m, key, lf_hash(key, m->key_bytes));
     if (!e->slot) abort();
     if (!e->borrowed) {
         unsigned char *cell = lf_alloc((size_t)m->width);
@@ -274,7 +278,7 @@ void lf_llvm_map_free(void *map) {
     LFMap *m = (LFMap *)map;
     // Text keys are copied on insertion. Values are shallow byte copies.
     for (int32_t i = 0; i < m->cap; ++i) {
-        if (m->text_key && m->entries[i].slot) free(m->entries[i].text);
+        if (!m->key_bytes && m->entries[i].slot) free(m->entries[i].text);
         free(m->entries[i].borrowed);
     }
     free(m->entries);

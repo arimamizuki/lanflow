@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .numeric import UINT_BITS
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -382,7 +384,7 @@ class _Compiler:
             else:
                 self._expr(expr.left)
                 self._expr(expr.right)
-                self._emit("BINARY", expr.operator, getattr(expr.inferred_type, "name", None) == "UInt32")
+                self._emit("BINARY", expr.operator, UINT_BITS.get(getattr(expr.inferred_type, "name", None)))
         elif isinstance(expr, CallExpr):
             if isinstance(expr.callee, FieldExpr):
                 if isinstance(expr.callee.target, NameExpr) and expr.callee.target.name in self.enums:

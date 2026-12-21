@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from .ast import (ArrayLiteral, AssignStmt, AsyncExpr, AwaitExpr, BinaryExpr, BoolLiteral, BorrowExpr, BreakStmt, CallExpr, CastExpr, CharLiteral, ComptimeExpr, ContinueStmt, DerefAssignStmt, DerefExpr, DoWhileStmt, ExprStmt, FieldAssignStmt, FieldExpr, FloatLiteral, ForStmt, FunctionDecl, IfExpr, IfStmt, IndexAssignStmt, IndexExpr, IntLiteral, LambdaExpr, LetStmt, MapLiteral, MatchExpr, MatchStmt, NameExpr, Program, RangeExpr, RecordLiteral, ReturnStmt, SelectStmt, SpawnStmt, StringLiteral, TupleLiteral, TryExpr, UnaryExpr, WhileStmt)
 from .errors import LanFlowError
-from .numeric import divide, remainder
+from .numeric import UINT_BITS, divide, remainder
 from .typesys import TypeChecker, convert_type
 
 
@@ -921,6 +921,10 @@ class Lowerer:
 
     def _expr_raw(self, expression) -> str:
         if isinstance(expression, IntLiteral):
+            if getattr(expression.inferred_type, "name", None) in UINT_BITS:
+                result = self._tmp()
+                self._cur_block.instructions.append(IRInstruction("move", result, (str(expression.value),)))
+                return result
             return str(expression.value)
         if isinstance(expression, FloatLiteral):
             return repr(expression.value)
@@ -1857,9 +1861,9 @@ def optimize_ssa(module: IRModule, level: int = 1) -> IRModule:
                     args = tuple(replace_arg(arg) for arg in instruction.args)
                     instruction.args = args
                     # Bare integer operands carry no signedness. Keep a typed
-                    # definition until a fold can preserve the UInt32 width.
-                    if (function.value_types.get(instruction.result) == "UInt32"
-                            and instruction.op in _PURE_OPS | {"move", "unary.-", "unary.+"}):
+                    # definition until a fold can preserve its unsigned width.
+                    if (function.value_types.get(instruction.result) in UINT_BITS and
+                            (instruction.op in _PURE_OPS or instruction.op in {"move", "unary.-", "unary.+"})):
                         new_instructions.append(instruction)
                         continue
                     # A copy of address-taken storage snapshots its current value.
