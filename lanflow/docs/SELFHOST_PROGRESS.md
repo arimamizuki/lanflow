@@ -198,9 +198,11 @@ Linux 首次并发运行构建和全量 pytest 时，临时检出占用了内存
 
 `23f9b5c` 双端完成仓库种子冷启动、从 Phase 43 直接 LLVM 编译器升级和独立候选种子重建，均通过外部工程及错误摘要负例。原始产物及复跑入口见[引导链文档](BOOTSTRAP_REPRODUCTION.md)。双平台各核对 119 份构建产物，10 份[关键文件摘要](matrix/bootstrap-23f9b5c.csv)在 LF 换行下相同。独立评审尚未完成，不更换仓库种子。
 
-## Phase 55　自举验收进行中
+## Phase 55　驱动连续重建与关闭回归
 
 首轮 `305eeb1` 扩充到两次连续的驱动重建。后续并发关闭压力测试在 Windows 上复现阻塞，见 `48a1702`。原始超时记录在 `build/phase56/windows-x86_64/dev/close-before.json` 及两个带步骤的调试记录中。修复 `98718f4` 后 Windows 读取、监听各 32 次通过，直接程序 O0、O3 各输出 42。复验包括三条引导路径、两代原生驱动及完整回归。
+
+首轮的[摘要](matrix/bootstrap-305eeb1.csv)、[矩阵](matrix/phase55-305eeb1.csv)与[运行时清单](matrix/runtime-305eeb1.csv)保留作对照。修复后两端各 575 通过、4 跳过，专项各 208 通过。两代驱动、五份 IR、外部项目、错误诊断和缺失工具负例均通过，见[引导复验](BOOTSTRAP_REPRODUCTION.md)。对照[修复后矩阵](matrix/phase55-98718f4.csv)，解释器及直接 LLVM 两档各通过 138 行。FastVM 拒绝 66 行，宿主 C、SSA→C、LLVM 各拒绝 23 行，自举 C 拒绝 20 行，故整表仍返回 1。[70 项运行时清单](matrix/runtime-98718f4.csv)在两端逐字节相同。
 
 ## 阶段边界
 
