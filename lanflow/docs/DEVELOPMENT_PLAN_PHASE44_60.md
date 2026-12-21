@@ -4,7 +4,7 @@
 
 ## 要交付什么
 
-逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)、[Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)及 [Phase 51 模块与验证器](matrix/phase51-1b66e2c.csv)。M3 的 [Phase 52 运行时](RUNTIME_PHASE52.md)已完成三批双平台复验。Phase 53 正在验证。各阶段缺口保留到对应验收项实测通过。
+逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)、[Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)及 [Phase 51 模块与验证器](matrix/phase51-1b66e2c.csv)。M3 的 [Phase 52 运行时](RUNTIME_PHASE52.md)已完成三批双平台复验。[Phase 53 驱动](NATIVE_DRIVER.md)与 [Phase 54 引导链](BOOTSTRAP_REPRODUCTION.md)已完成首轮复验。Phase 55 正在验证。各阶段缺口保留到对应验收项实测通过。
 
 让使用者在干净的 Windows 和 Linux 环境中，从有来源记录的种子构建 LanFlow 编译器，再用它检查、编译、链接、运行和测试自己的项目。日常路径统一为 **LanFlow 源码 → 类型与借用检查 → SSA → LLVM IR → 原生程序**。LLVM 和系统链接器继续承担机器码与链接工作。Python 宿主保留为参考实现和测试工具。
 
@@ -112,11 +112,15 @@ python -m pytest -q
 
 ### Phase 53 · 自举驱动与工程构建
 
+双平台工程版 `e21ec4b`，见[驱动、包和缓存](NATIVE_DRIVER.md)。
+
 - 用 LanFlow 补齐日常检查、生成 IR、构建、运行、测试的命令入口。复用已有工具的参数语义。处理路径空格、中文路径、多文件、增量依赖、失败清理和子进程退出码。
 - 对照 [pkg.py](../lanflow/pkg.py) 与 [cache.py](../lanflow/cache.py) 实现项目清单、依赖锁定和离线构建。缓存键覆盖源码、传递依赖、目标、工具链、优化开关和 ABI 版本。
 - **验收**：不安装 Python 也能从源码构建编译器与一个仓库外多模块应用。修改公共接口后缓存失效，未改文件可复用，冷构建与增量构建结果相同。
 
 ### Phase 54 · 引导链、可复现构建和种子更新
+
+复验点 `23f9b5c`。三条构建路径通过，见[清单与回退](BOOTSTRAP_REPRODUCTION.md)。保留现有种子，独立复核待完成。
 
 - 分别演练从现有源码种子冷启动、从上一版可信编译器升级。保存每代源码版本、构建参数、生成 IR、依赖清单及摘要。不要把机器码文件的时间戳差异混同于 IR 不一致。
 - 通过两条路径构建新编译器，分别重建编译器自身、标准库和驱动。清除对原开发目录、预编译对象及环境中 Python 的隐式依赖。

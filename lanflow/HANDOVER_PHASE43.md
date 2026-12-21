@@ -1,6 +1,6 @@
 # LanFlow 自举交接 · Phase 43
 
-**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。Phase 52 双平台复验点为 `06d4c37`，见[运行时迁移记录](docs/RUNTIME_PHASE52.md)和[138 行实测矩阵](docs/matrix/phase52-06d4c37.csv)。Phase 53 在本地继续开发。下文保留 Phase 43 原始基线。
+**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)和[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)。Phase 55 自举验收在本地进行。下文保留 Phase 43 原始基线。
 
 [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
 

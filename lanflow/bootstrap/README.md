@@ -1,5 +1,7 @@
 # LanFlow 自举构建
 
+后续直接后端入口见[原生驱动](../docs/NATIVE_DRIVER.md)、[运行时边界](../docs/RUNTIME_PHASE52.md)和[多路径重建与回退](../docs/BOOTSTRAP_REPRODUCTION.md)。各阶段实际测试和开放项见[当前交接](../docs/SELFHOST_PROGRESS.md)。
+
 在 `lanflow/` 目录执行下列命令。需要 CMake 3.20 或更新版本，以及支持 C11 的 GCC 或 Clang。Windows 推荐 LLVM-MinGW。没有 Python 的机器也能构建。
 
 ```sh
