@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,16 +13,21 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lanflow.compiler import parse_source
+from lanflow.compiler import load_file, parse_source
 from lanflow.errors import LanFlowError
 from lanflow.typesys import TypeChecker
 
 
-def host(source: str) -> str:
+def host(source: str, *, path: Path | None = None) -> str:
     """Return the host checker's success marker or its raw LanFlow message."""
     try:
-        TypeChecker(parse_source(source)).check_types()
+        program = parse_source(source) if path is None else load_file(path)
+        TypeChecker(program).check_types()
     except LanFlowError as error:
+        # The bootstrap diagnostic has the full missing path, without the
+        # platform-specific strerror that load_file appends.
+        if isinstance(error.__cause__, FileNotFoundError):
+            return f"cannot read module {error.__cause__.filename}"
         return error.message
     return "ok"
 
@@ -45,16 +51,23 @@ def verify(executables, cases):
     valid = invalid = 0
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "source.lf"
+        work = Path(tmp).resolve()
+        examples = work / "examples"
+        shutil.copytree(ROOT / "examples", examples)
         for label, source in cases:
-            expected = host(source)
+            # Only real examples get sibling files. Extracted snippets with
+            # unresolved imports must report the missing module on both sides.
+            example = examples / label
+            path = (example if Path(label).name == label and label.endswith(".lf")
+                    and example.is_file() else work / "source.lf")
+            path.write_text(source, encoding="utf8")
+            expected = host(source, path=path)
             expected_stdout = "ok" if expected == "ok" else "err " + expected
             expected_status = 0 if expected == "ok" else 1
             if expected == "ok":
                 valid += 1
             else:
                 invalid += 1
-            path.write_text(source, encoding="utf8")
             for exe in executables:
                 try:
                     done = subprocess.run(
