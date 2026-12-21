@@ -1,0 +1,77 @@
+{
+  "source": "f9bdd6a4451fc584d9956265b16e351bac58574041c29b24889def82a5db56ca",
+  "observations": {
+    "before-plain": {
+      "folded": false,
+      "removed_dead": false,
+      "invariant_before_phi": false,
+      "vector_i32": false,
+      "static_proof": false,
+      "guard_location": "runtime",
+      "dynamic_guard": true,
+      "boxed_index": true,
+      "before_bytes": 11675,
+      "optimized_bytes": 14557
+    },
+    "before-scalar": {
+      "folded": true,
+      "removed_dead": true,
+      "invariant_before_phi": true,
+      "vector_i32": false,
+      "static_proof": false,
+      "guard_location": "runtime",
+      "dynamic_guard": true,
+      "boxed_index": true,
+      "before_bytes": 11675,
+      "optimized_bytes": 12539
+    },
+    "before-optimized": {
+      "folded": true,
+      "removed_dead": true,
+      "invariant_before_phi": true,
+      "vector_i32": true,
+      "static_proof": false,
+      "guard_location": "runtime",
+      "dynamic_guard": true,
+      "boxed_index": true,
+      "before_bytes": 11675,
+      "optimized_bytes": 13389
+    },
+    "after-plain": {
+      "folded": false,
+      "removed_dead": false,
+      "invariant_before_phi": false,
+      "vector_i32": false,
+      "static_proof": true,
+      "guard_location": "direct_ir",
+      "dynamic_guard": true,
+      "boxed_index": false,
+      "before_bytes": 12298,
+      "optimized_bytes": 15338
+    },
+    "after-scalar": {
+      "folded": true,
+      "removed_dead": true,
+      "invariant_before_phi": true,
+      "vector_i32": false,
+      "static_proof": true,
+      "guard_location": "direct_ir",
+      "dynamic_guard": true,
+      "boxed_index": false,
+      "before_bytes": 12298,
+      "optimized_bytes": 13705
+    },
+    "after-optimized": {
+      "folded": true,
+      "removed_dead": true,
+      "invariant_before_phi": true,
+      "vector_i32": true,
+      "static_proof": true,
+      "guard_location": "direct_ir",
+      "dynamic_guard": true,
+      "boxed_index": false,
+      "before_bytes": 12298,
+      "optimized_bytes": 14555
+    }
+  }
+}

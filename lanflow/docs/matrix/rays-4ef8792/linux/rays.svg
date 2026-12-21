@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="715" viewBox="0 0 1080 715">
+<rect width="1080" height="715" fill="#f5f8fb"/>
+<g fill="#15334a" font-family="Segoe UI,Arial,sans-serif">
+<text x="34" y="46" font-size="28" text-anchor="start" font-weight="700">BVH depth rendering</text>
+<text x="1046" y="45" font-size="18" text-anchor="end" font-weight="400">Linux · 3 logical CPUs</text>
+<text x="34" y="78" font-size="16" text-anchor="start" font-weight="400">64,000 rays   /   15 nodes   /   exact PGM match   /   median and full range</text>
+<rect x="26" y="110" width="1028" height="275" fill="#ffffff" rx="12"/>
+<text x="44" y="141" font-size="18" text-anchor="start" font-weight="600">Sequential render time</text>
+<text x="1035" y="141" font-size="14" text-anchor="end" font-weight="400">ms · logarithmic scale · lower is faster</text>
+<path d="M210.0 156 v198" stroke="#dce5ed"/>
+<text x="210.0" y="374" font-size="12" text-anchor="middle" font-weight="400">1</text>
+<path d="M443.0 156 v198" stroke="#dce5ed"/>
+<text x="443.0" y="374" font-size="12" text-anchor="middle" font-weight="400">10</text>
+<path d="M676.0 156 v198" stroke="#dce5ed"/>
+<text x="676.0" y="374" font-size="12" text-anchor="middle" font-weight="400">100</text>
+<path d="M909.0 156 v198" stroke="#dce5ed"/>
+<text x="909.0" y="374" font-size="12" text-anchor="middle" font-weight="400">1000</text>
+<text x="47" y="174" font-size="13" text-anchor="start" font-weight="400">LanFlow baseline</text>
+<path d="M508.59144093446895 170 H527.4948632686742" stroke="#82a1ac" stroke-width="3"/>
+<circle cx="512.3710619648871" cy="170" r="5" fill="#82a1ac"><title>19.12 – 23.05 ms</title></circle>
+<text x="1032" y="174" font-size="14" text-anchor="end" font-weight="600">19.849</text>
+<text x="47" y="196" font-size="13" text-anchor="start" font-weight="400">LanFlow O3</text>
+<path d="M292.41319593231447 192 H316.8942909277246" stroke="#00866e" stroke-width="3"/>
+<circle cx="301.8582665822904" cy="192" r="5" fill="#00866e"><title>2.258 – 2.876 ms</title></circle>
+<text x="1032" y="196" font-size="14" text-anchor="end" font-weight="600">2.479</text>
+<text x="47" y="218" font-size="13" text-anchor="start" font-weight="400">LanFlow ThinLTO</text>
+<path d="M289.295751503352 214 H315.60179267357836" stroke="#1673b5" stroke-width="3"/>
+<circle cx="299.71291880137846" cy="214" r="5" fill="#1673b5"><title>2.189 – 2.839 ms</title></circle>
+<text x="1032" y="218" font-size="14" text-anchor="end" font-weight="600">2.427</text>
+<text x="47" y="240" font-size="13" text-anchor="start" font-weight="400">LanFlow scalar</text>
+<path d="M292.6325576259306 236 H310.7136764165839" stroke="#457b97" stroke-width="3"/>
+<circle cx="299.9461537745676" cy="236" r="5" fill="#457b97"><title>2.263 – 2.705 ms</title></circle>
+<text x="1032" y="240" font-size="14" text-anchor="end" font-weight="600">2.432</text>
+<text x="47" y="262" font-size="13" text-anchor="start" font-weight="400">LanFlow O0</text>
+<path d="M502.4194486075814 258 H523.2612553604101" stroke="#456480" stroke-width="3"/>
+<circle cx="509.4078918891568" cy="258" r="5" fill="#456480"><title>17.99 – 22.1 ms</title></circle>
+<text x="1032" y="262" font-size="14" text-anchor="end" font-weight="600">19.276</text>
+<text x="47" y="284" font-size="13" text-anchor="start" font-weight="400">C11</text>
+<path d="M314.530565488404 280 H339.0434383624572" stroke="#b45f24" stroke-width="3"/>
+<circle cx="321.8047534864117" cy="280" r="5" fill="#b45f24"><title>2.809 – 3.58 ms</title></circle>
+<text x="1032" y="284" font-size="14" text-anchor="end" font-weight="600">3.019</text>
+<text x="47" y="306" font-size="13" text-anchor="start" font-weight="400">C++17</text>
+<path d="M312.6878106348386 302 H337.6343729043999" stroke="#db8f2a" stroke-width="3"/>
+<circle cx="322.94797411432734" cy="302" r="5" fill="#db8f2a"><title>2.759 – 3.53 ms</title></circle>
+<text x="1032" y="306" font-size="14" text-anchor="end" font-weight="600">3.053</text>
+<text x="47" y="328" font-size="13" text-anchor="start" font-weight="400">Rust</text>
+<path d="M313.25839466049507 324 H347.89692479977975" stroke="#6244aa" stroke-width="3"/>
+<circle cx="323.8487426591568" cy="324" r="5" fill="#6244aa"><title>2.774 – 3.907 ms</title></circle>
+<text x="1032" y="328" font-size="14" text-anchor="end" font-weight="600">3.080</text>
+<text x="47" y="350" font-size="13" text-anchor="start" font-weight="400">Python</text>
+<path d="M875.1618560401618 346 H897.8864787732155" stroke="#6b7482" stroke-width="3"/>
+<circle cx="887.6952220702052" cy="346" r="5" fill="#6b7482"><title>715.8 – 896 ms</title></circle>
+<text x="1032" y="350" font-size="14" text-anchor="end" font-weight="600">810.146</text>
+<rect x="26" y="403" width="1028" height="275" fill="#fff" rx="12"/>
+<text x="44" y="434" font-size="18" text-anchor="start" font-weight="600">Speedup relative to one worker</text>
+<text x="1034" y="434" font-size="14" text-anchor="end" font-weight="400">higher is faster</text>
+<path d="M88 635.0 h674" stroke="#e1e9ee"/>
+<text x="74" y="639.0" font-size="12" text-anchor="end" font-weight="400">0</text>
+<path d="M88 576.0 h674" stroke="#e1e9ee"/>
+<text x="74" y="580.0" font-size="12" text-anchor="end" font-weight="400">1</text>
+<path d="M88 517.0 h674" stroke="#e1e9ee"/>
+<text x="74" y="521.0" font-size="12" text-anchor="end" font-weight="400">2</text>
+<path d="M88 458.0 h674" stroke="#e1e9ee"/>
+<text x="74" y="462.0" font-size="12" text-anchor="end" font-weight="400">3</text>
+<text x="88.0" y="657" font-size="13" text-anchor="middle" font-weight="400">1</text>
+<text x="184.28571428571428" y="657" font-size="13" text-anchor="middle" font-weight="400">2</text>
+<text x="376.85714285714283" y="657" font-size="13" text-anchor="middle" font-weight="400">4</text>
+<text x="762.0" y="657" font-size="13" text-anchor="middle" font-weight="400">8</text>
+<text x="546" y="658" font-size="12" text-anchor="start" font-weight="400">workers</text>
+<polyline points="88.00,576.00 184.29,546.12 376.86,537.78 762.00,533.78" fill="none" stroke="#82a1ac" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#82a1ac"/>
+<circle cx="184.29" cy="546.12" r="3.7" fill="#82a1ac"/>
+<circle cx="376.86" cy="537.78" r="3.7" fill="#82a1ac"/>
+<circle cx="762.00" cy="533.78" r="3.7" fill="#82a1ac"/>
+<path d="M805 472 h23" stroke="#82a1ac" stroke-width="4"/>
+<text x="837" y="477" font-size="13" text-anchor="start" font-weight="400">LanFlow baseline</text>
+<polyline points="88.00,576.00 184.29,531.12 376.86,527.70 762.00,536.88" fill="none" stroke="#00866e" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#00866e"/>
+<circle cx="184.29" cy="531.12" r="3.7" fill="#00866e"/>
+<circle cx="376.86" cy="527.70" r="3.7" fill="#00866e"/>
+<circle cx="762.00" cy="536.88" r="3.7" fill="#00866e"/>
+<path d="M805 497 h23" stroke="#00866e" stroke-width="4"/>
+<text x="837" y="502" font-size="13" text-anchor="start" font-weight="400">LanFlow O3</text>
+<polyline points="88.00,576.00 184.29,537.87 376.86,540.04 762.00,529.90" fill="none" stroke="#b45f24" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#b45f24"/>
+<circle cx="184.29" cy="537.87" r="3.7" fill="#b45f24"/>
+<circle cx="376.86" cy="540.04" r="3.7" fill="#b45f24"/>
+<circle cx="762.00" cy="529.90" r="3.7" fill="#b45f24"/>
+<path d="M805 522 h23" stroke="#b45f24" stroke-width="4"/>
+<text x="837" y="527" font-size="13" text-anchor="start" font-weight="400">C11</text>
+<polyline points="88.00,576.00 184.29,525.37 376.86,502.65 762.00,534.07" fill="none" stroke="#db8f2a" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#db8f2a"/>
+<circle cx="184.29" cy="525.37" r="3.7" fill="#db8f2a"/>
+<circle cx="376.86" cy="502.65" r="3.7" fill="#db8f2a"/>
+<circle cx="762.00" cy="534.07" r="3.7" fill="#db8f2a"/>
+<path d="M805 547 h23" stroke="#db8f2a" stroke-width="4"/>
+<text x="837" y="552" font-size="13" text-anchor="start" font-weight="400">C++17</text>
+<polyline points="88.00,576.00 184.29,513.97 376.86,539.48 762.00,520.03" fill="none" stroke="#6244aa" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#6244aa"/>
+<circle cx="184.29" cy="513.97" r="3.7" fill="#6244aa"/>
+<circle cx="376.86" cy="539.48" r="3.7" fill="#6244aa"/>
+<circle cx="762.00" cy="520.03" r="3.7" fill="#6244aa"/>
+<path d="M805 572 h23" stroke="#6244aa" stroke-width="4"/>
+<text x="837" y="577" font-size="13" text-anchor="start" font-weight="400">Rust</text>
+<polyline points="88.00,576.00 184.29,576.70 376.86,578.96 762.00,578.49" fill="none" stroke="#55627e" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#55627e"/>
+<circle cx="184.29" cy="576.70" r="3.7" fill="#55627e"/>
+<circle cx="376.86" cy="578.96" r="3.7" fill="#55627e"/>
+<circle cx="762.00" cy="578.49" r="3.7" fill="#55627e"/>
+<path d="M805 597 h23" stroke="#55627e" stroke-width="4"/>
+<text x="837" y="602" font-size="13" text-anchor="start" font-weight="400">Python threads</text>
+<polyline points="88.00,576.00 184.29,529.47 376.86,513.83 762.00,496.49" fill="none" stroke="#263352" stroke-width="2.2"/>
+<circle cx="88.00" cy="576.00" r="3.7" fill="#263352"/>
+<circle cx="184.29" cy="529.47" r="3.7" fill="#263352"/>
+<circle cx="376.86" cy="513.83" r="3.7" fill="#263352"/>
+<circle cx="762.00" cy="496.49" r="3.7" fill="#263352"/>
+<path d="M805 622 h23" stroke="#263352" stroke-width="4"/>
+<text x="837" y="627" font-size="13" text-anchor="start" font-weight="400">Python processes</text>
+<text x="34" y="701" font-size="13" text-anchor="start" font-weight="400">Render includes thread or pool setup and joins. Process startup, BVH assembly and file I/O are separate.</text>
+</g></svg>

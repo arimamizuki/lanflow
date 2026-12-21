@@ -1,0 +1,205 @@
+{
+  "revision": "4ef87921a743676f3cd020211624b97c59ed6980",
+  "platform": "Windows-10-10.0.19045-SP0",
+  "processor": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+  "cpus": 12,
+  "python": "3.10.6 (tags/v3.10.6:9c7b4bd, Aug  1 2022, 21:53:49) [MSC v.1932 64 bit (AMD64)]",
+  "seed": 58271,
+  "runs": 7,
+  "reference": "a267e3d7fc1a6aa208e232fa30c27477f9d964dfe61e5d845b7318c33032600b",
+  "executables": {
+    "lf-before": {
+      "sha256": "831de6fd9736c08c86ab4242f7952a211964ba21cb2e1a4552d41df973088045",
+      "size": 118784
+    },
+    "lf": {
+      "sha256": "45392d51288577e315c52f223fd2b3b7d8b810077ddc2b826c360d81145b5755",
+      "size": 118784
+    },
+    "lf-o0": {
+      "sha256": "d3f8c4d50f2e077214b9b95ed8eadefaad833bd80fcdf7f6850d9b172a14d798",
+      "size": 122880
+    },
+    "lf-no-vector": {
+      "sha256": "47c96a2bb5017360e1708581a2314f9cf747680dcb91315985bbd54445606c82",
+      "size": 118784
+    },
+    "lf-lto": {
+      "sha256": "e67fade1daec98693fae30e810f120989d2df2211734e7806aa2abb841f02219",
+      "size": 81408
+    },
+    "c": {
+      "sha256": "60d104edfa6cbfb35e9b2efd0eb9a80a064f683504b6839f38f37ceb809be5ff",
+      "size": 62464
+    },
+    "cpp": {
+      "sha256": "97390ecbcecf78f3a167159d88ab6eff4e137e45f5d66e8cc372764c045919b9",
+      "size": 66048
+    },
+    "rust": {
+      "sha256": "417ac25560dbc2c3cb8b048aa4b27f4083565e4edff6a24c0d0b7afe3590233a",
+      "size": 5050880
+    }
+  },
+  "tools": [
+    "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "rustc 1.100.1 (20ddd0171 2026-11-25)"
+  ],
+  "inputs": [
+    {
+      "name": "scene.lf",
+      "sha256": "4b04a648e9b3b2080ed3936f0e35d13d73383c7df568205c7ca2773a391376f1"
+    },
+    {
+      "name": "scene.c",
+      "sha256": "2028bb54cda50433b8505ecb22241d74867b743fe88fee134d213094dd40bf2b"
+    },
+    {
+      "name": "scene.rs",
+      "sha256": "bfc2c002bf8cd5cec3439a4fc6945949bbb6d5afb386584217aef6acaf2a29db"
+    },
+    {
+      "name": "support.c",
+      "sha256": "999eb0a72eef5a0771a5e0ea071fab613f7dc95e81c769601df68aaac80fdd5e"
+    },
+    {
+      "name": "reference.py",
+      "sha256": "76aabfae568e95a70eee8ed11c75566d34617fc03c0f14622a7292a265deae06"
+    },
+    {
+      "name": "run.py",
+      "sha256": "c76736878def4754618fb5166e81079ec54bc3d4aec99187e229c3d1f9c92514"
+    },
+    {
+      "name": "clang.EXE",
+      "sha256": "40c541726fcbe8ebb78f54f13c0a5303b82ce20d0b192ab18a6034444ef852ed"
+    },
+    {
+      "name": "clang++.EXE",
+      "sha256": "40c541726fcbe8ebb78f54f13c0a5303b82ce20d0b192ab18a6034444ef852ed"
+    },
+    {
+      "name": "python.exe",
+      "sha256": "2ccb825f0184f0e6e76e48ae1824e768d0cb40919dd94beccf174e272f4605cc"
+    },
+    {
+      "name": "rustc.EXE",
+      "sha256": "367c3e35a480e00fb9110b175995a2aa4a23693ae71d268bf740debb5eefbab8"
+    },
+    {
+      "name": "lanflow-native.exe",
+      "sha256": "0ba0553616af0f416caacdb3c3d3a6780501d0f19b3d591c877ed241544e3efb"
+    },
+    {
+      "name": "lanflow-front.exe",
+      "sha256": "184bfe3789c65cfc31857ca4f135324c56d4c96f8227b00fe8f89f7e059b05cc"
+    },
+    {
+      "name": "verify-ssa.exe",
+      "sha256": "1ca202558f07b84af490b25eb19d35dc86b4ee635ef122cd47dd8b1fb4a9fe44"
+    },
+    {
+      "name": "stage3.ll",
+      "sha256": "dc4ccfbe04c3a23ddeafd9912f71439e31d05bb8e5cae6f3019f7104235da558"
+    },
+    {
+      "name": "llvm_runtime.o",
+      "sha256": "cbd4c3277a048a789b5a2e336e39e41626caa82af5f8c29e30b54118b42c36ee"
+    },
+    {
+      "name": "lanflow-native.exe",
+      "sha256": "5a0488381b328af226e845a510552f624b1e1f929f85da0a471c8efa06722fc3"
+    },
+    {
+      "name": "lanflow-front.exe",
+      "sha256": "754a2307976db16bd2263a9f8ad12e5ae8e0f61a739c5edc1613eeb2cfff8a0c"
+    },
+    {
+      "name": "verify-ssa.exe",
+      "sha256": "7a9f9a15ca35f2feb89853972791734783479d2aea2605b27cc9eae5885e1d91"
+    },
+    {
+      "name": "stage3.ll",
+      "sha256": "ecec41368c974e5d9544d72ee058fa8256fbb4cbcc28288d1a3889c7e3bf2739"
+    },
+    {
+      "name": "llvm_runtime.o",
+      "sha256": "cbd4c3277a048a789b5a2e336e39e41626caa82af5f8c29e30b54118b42c36ee"
+    },
+    {
+      "name": "llvm_runtime.c",
+      "sha256": "9ed0cd5dcd67014e4f9922130781afc8743493f5e6429f05406f5149f1e2ed71"
+    },
+    {
+      "name": "stdlib.bc",
+      "sha256": "1ce59d0a8a218acc8b328a93b66ce292e8c800289d53f4ce49b18822f1c5c527"
+    },
+    {
+      "name": "errors.bc",
+      "sha256": "1379c964a1877946ce554ef439a856be05ea0f31065b2cbeb4d289b42a3bd360"
+    }
+  ],
+  "compilation": [
+    {
+      "tag": "support",
+      "elapsed_ns": 981967800,
+      "status": 0
+    },
+    {
+      "tag": "lf-before-emit",
+      "elapsed_ns": 95306500,
+      "status": 0
+    },
+    {
+      "tag": "lf-before-link",
+      "elapsed_ns": 324224200,
+      "status": 0
+    },
+    {
+      "tag": "lf-emit",
+      "elapsed_ns": 65474900,
+      "status": 0
+    },
+    {
+      "tag": "lf-link",
+      "elapsed_ns": 233592800,
+      "status": 0
+    },
+    {
+      "tag": "lf-o0-link",
+      "elapsed_ns": 168322000,
+      "status": 0
+    },
+    {
+      "tag": "lf-no-vector-link",
+      "elapsed_ns": 217180400,
+      "status": 0
+    },
+    {
+      "tag": "lto-runtime",
+      "elapsed_ns": 717487300,
+      "status": 0
+    },
+    {
+      "tag": "lf-lto-link",
+      "elapsed_ns": 448176800,
+      "status": 0
+    },
+    {
+      "tag": "c",
+      "elapsed_ns": 618462300,
+      "status": 0
+    },
+    {
+      "tag": "cpp",
+      "elapsed_ns": 630286200,
+      "status": 0
+    },
+    {
+      "tag": "rust",
+      "elapsed_ns": 2038264400,
+      "status": 0
+    }
+  ]
+}
