@@ -28,6 +28,8 @@ POLICY = {"lf_" + name: group for group, members in GROUPS.items() for name in m
 CORE = sorted("lfcore_" + name for name in (
     "contains", "utf8_error", "key_text", "key_wide", "key_word", "map_capacity",
     "partition", "receive", "next_slot", "select_index"))
+MESSAGES = ["lfcore_result_message"]
+STDLIB = sorted(CORE + MESSAGES)
 DIRECT = ("stage3", "verify-ssa", "direct", "values", "tasks", "language", "scalar_float",
           "features", "regressions", "rendezvous")
 PROTOTYPE = re.compile(r"^declare (\w+) @(lf_\w+)\(([^)]*)\)", re.M)
@@ -59,15 +61,16 @@ def analyze(ir):
 
 def c_helpers(src):
     entries = {}
-    for match in re.finditer(r"^(?:static )?(?:void|BV|int32_t) \*?(lf_\w+|checked_text)\([^)]*\) \{", src, re.M):
+    for match in re.finditer(r"^(?:static )?(?:void|BV|int32_t) \*?(lf_\w+|checked_text|runtime_result)\([^)]*\) \{", src, re.M):
         start = match.end()
         end = src.index("}", start)
         if src[start:start+1] == "\n":
             end = src.index("\n}", start)
         body = src[start:end]
-        names = set(re.findall(r"\b(?:b_\w+|b[ibt]|box|lf(?:core)?_\w+|checked_text)\b", body))
-        if "checked_text" in names:
-            names.update(entries["checked_text"])
+        names = set(re.findall(r"\b(?:b_\w+|b[ibt]|box|lf(?:core)?_\w+|checked_text|runtime_result)\b", body))
+        for helper in ("checked_text", "runtime_result"):
+            if helper in names:
+                names.update(entries[helper])
         entries[match[1]] = sorted(names)
     return entries
 
@@ -95,7 +98,7 @@ def core_calls(ir, symbol_names):
             if item not in visited:
                 visited.add(item)
                 todo.extend(edges.get(item, ()))
-        result[symbol] = sorted(visited.intersection(CORE))
+        result[symbol] = sorted(visited.intersection(STDLIB))
     return result
 
 
@@ -104,9 +107,11 @@ def inspect(build, clang, nm):
     source = HERE / "llvm_runtime.c"
     definitions = symbols(nm, obj, "--defined-only")
     core = [s for s in definitions if s.startswith("lfcore_")]
-    if core and core != CORE:
+    if core and core not in (CORE, STDLIB):
         raise ValueError(f"unexpected stdlib exports: {core}")
     flags = [clang, "-std=c11", *(["-DLF_STDLIB"] if core else [])]
+    if core == STDLIB:
+        flags.append("-DLF_STDLIB_MESSAGES")
     lowered = capture([*flags, "-O0", "-S", "-emit-llvm", source, "-o", "-"])
     c_abi = abi_definitions(lowered)
     dependencies = core_calls(lowered, POLICY)
@@ -114,6 +119,8 @@ def inspect(build, clang, nm):
         raise ValueError("stdlib exports and reachable calls differ")
     helpers = c_helpers(capture([*flags, "-E", "-P", source]))
     modules = {name: (build / f"{name}.ll").read_text(encoding="utf-8") for name in DIRECT}
+    if core == STDLIB:
+        modules["errors"] = (build / "errors.ll").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="lf-symbols-") as tmp:
         for name in ("ffi_text", "ffi_scalars", "direct_runtime_values"):
             modules[name] = capture([build / ("stage3" + EXE), HERE / f"{name}.lf", "--emit-llvm"], cwd=tmp)

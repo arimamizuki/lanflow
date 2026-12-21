@@ -80,8 +80,29 @@ void lf_store(BV *v, BV *x) { b_store(*v, *x); }
 
 BV *lf_unwrap(BV *x) { return box(b_must(*x)); }
 BV *lf_try_unwrap(BV *v) { return box(b_unwrap(*v)); }
+#ifdef LF_STDLIB_MESSAGES
+extern BV *lfcore_result_message(int32_t kind, uint64_t word, const BV *detail);
+static BV runtime_result(BV v) {
+    if (v.kind == B_OK) return v.items[0];
+    BV payload = v.items[0];
+    uint64_t word = 0;
+    if (payload.kind == B_UINT64) word = payload.u64;
+    else if (payload.kind == B_BOOL || payload.kind == B_INT || payload.kind == B_UINT)
+        word = (uint32_t)payload.i;
+    BV detail = payload.kind == B_TEXT ? payload : bt("");
+    b_error = lfcore_result_message(payload.kind, word, &detail)->s;
+    return bi(0);
+}
+BV *lf_unwrap_result(BV *v) {
+    BV result = runtime_result(*v);
+    if (b_error) b_fail(b_error);
+    return box(result);
+}
+BV *lf_try_unwrap_result(BV *v) { return box(runtime_result(*v)); }
+#else
 BV *lf_unwrap_result(BV *v) { return box(b_must_result(*v)); }
 BV *lf_try_unwrap_result(BV *v) { return box(b_unwrap_result(*v)); }
+#endif
 int32_t lf_pending(void) { return b_error != NULL; }
 void lf_restore_error(BV *msg) { b_error = msg->s; }
 BV *lf_catch(void) {

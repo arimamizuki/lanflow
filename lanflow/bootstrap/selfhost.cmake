@@ -82,8 +82,8 @@ file(WRITE "${OUT}/stage0-input.lf" "${flat}${driver}")
 message(STATUS "Stage0 compiler modules: ${parts}")
 emit(stage0 "${OUT}/stage0-input.lf" stage1)
 compile("${OUT}/stage1.c" stage1)
-function(emit_stdlib compiler name)
-  execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/stdlib/core.lf" --emit-stdlib
+function(emit_stdlib compiler name unit)
+  execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/stdlib/${unit}.lf" --emit-stdlib
     OUTPUT_FILE "${OUT}/${name}.ll" RESULT_VARIABLE rc TIMEOUT 60)
   if(NOT rc STREQUAL "0")
     file(READ "${OUT}/${name}.ll" diagnostic LIMIT 512)
@@ -99,11 +99,14 @@ if(DIRECT_LLVM)
     set(threads -pthread)
   endif()
   # Preserve the single runtime object accepted by the linker on both COFF
-  # and ELF. The LanFlow code has no dependencies on platform or C helpers.
-  emit_stdlib(stage1 stdlib)
+  # and ELF. Keep allocation-free code separate from text formatting.
+  emit_stdlib(stage1 stdlib core)
+  emit_stdlib(stage1 errors errors)
   run("${LL_CLANG}" -O2 -emit-llvm -c "${OUT}/stdlib.ll" -o "${OUT}/stdlib.bc")
-  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} -c -DLF_STDLIB
+  run("${LL_CLANG}" -O2 -emit-llvm -c "${OUT}/errors.ll" -o "${OUT}/errors.bc")
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} -c -DLF_STDLIB -DLF_STDLIB_MESSAGES
       -Xclang -mlink-bitcode-file -Xclang "${OUT}/stdlib.bc"
+      -Xclang -mlink-bitcode-file -Xclang "${OUT}/errors.bc"
       "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.o")
   execute_process(COMMAND "${OUT}/stage1${ext}" "${src}/verify_ssa.lf" --emit-llvm
     OUTPUT_FILE "${OUT}/verify-ssa.ll" RESULT_VARIABLE rc TIMEOUT 90)
@@ -121,10 +124,13 @@ endfunction()
 if(DIRECT_LLVM)
   verify_direct(verify-ssa)
   verify_direct(stdlib)
+  verify_direct(errors)
   foreach(level IN ITEMS 0 3)
-    run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
-        "${src}/runtime_text_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/text-${level}${ext}")
-    run("${OUT}/text-${level}${ext}")
+    foreach(probe IN ITEMS text error)
+      run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
+          "${src}/runtime_${probe}_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/${probe}-${level}${ext}")
+      run("${OUT}/${probe}-${level}${ext}")
+    endforeach()
   endforeach()
 endif()
 
@@ -181,11 +187,16 @@ endif()
 # Exercise the IR emitted by LanFlow itself, with no C translation of the probe.
 if(DIRECT_LLVM)
   foreach(compiler IN ITEMS stage2 stage3)
-    emit_stdlib("${compiler}" "${compiler}-stdlib")
-    run("${CMAKE_COMMAND}" -E compare_files "${OUT}/stdlib.ll" "${OUT}/${compiler}-stdlib.ll")
+    emit_stdlib("${compiler}" "${compiler}-stdlib" core)
+    emit_stdlib("${compiler}" "${compiler}-errors" errors)
+    foreach(unit IN ITEMS stdlib errors)
+      run("${CMAKE_COMMAND}" -E compare_files "${OUT}/${unit}.ll" "${OUT}/${compiler}-${unit}.ll")
+    endforeach()
   endforeach()
-  file(SHA256 "${OUT}/stdlib.ll" stdlib_digest)
-  message(STATUS "Standard library fixed point: ${stdlib_digest}")
+  foreach(unit IN ITEMS stdlib errors)
+    file(SHA256 "${OUT}/${unit}.ll" stdlib_digest)
+    message(STATUS "Standard library fixed point (${unit}): ${stdlib_digest}")
+  endforeach()
   execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/verify_ssa.lf" --emit-llvm
     OUTPUT_FILE "${OUT}/reproduced-verify.ll" RESULT_VARIABLE rc TIMEOUT 90)
   if(NOT rc STREQUAL "0")

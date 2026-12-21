@@ -215,7 +215,8 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
 }
 fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     let c = g.c
-    if number(c,"ll.core") != 0 && !text_contains(" bytes_at bytes_len text_byte_at text_len "," "+name+" ") {
+    let messageSlice = name == "text_slice" && number(c,"ll.messages") != 0
+    if number(c,"ll.core") != 0 && !messageSlice && !text_contains(" bytes_at bytes_len text_byte_at text_len "," "+name+" ") {
         return reject(c,"stdlib: disallowed dependency "+name)
     }
     mark(c,"ll.runtime",1)
@@ -953,7 +954,7 @@ fn llForeignDeclarations(g: LL, externs: Int32) -> Unit {
         let ret = llForeignType(c,typeAt(c,decl,3),true)
         let symbol = "@"+name
         if name == "puts" && types == "ptr" && ret == "i32" { continue }
-        let coreNames = " lfcore_contains lfcore_utf8_error lfcore_key_text lfcore_key_wide lfcore_key_word lfcore_map_capacity lfcore_partition lfcore_receive lfcore_next_slot lfcore_select_index "
+        let coreNames = " lfcore_contains lfcore_utf8_error lfcore_key_text lfcore_key_wide lfcore_key_word lfcore_map_capacity lfcore_partition lfcore_receive lfcore_next_slot lfcore_select_index lfcore_result_message "
         var conflict = intrinsic(name) != "" || text_contains(coreNames," "+name+" ")
         for k in 0..number(c,"ll.size") {
             let line = g.lines[k]
@@ -1605,10 +1606,12 @@ fn llCoreEntry(g: LL, name: Text, count: Int32, param: Text, result: Text) -> Un
 fn llCoreProgram(g: LL) -> Int32 effects {io} {
     let c = g.c
     let count = arity(c,child(c,1,1))
-    if count != 2 && count != 10 { reject(c,"stdlib: unexpected function list") }
+    let msg = number(c,"fn:result_message")
+    if count != 2 && count != 10 && !(count == 1 && msg != 0) { reject(c,"stdlib: unexpected function list") }
     for i in 2..13 {
         if i != 4 && i != 5 && arity(c,child(c,1,i)) != 0 { reject(c,"stdlib: unsupported declaration") }
     }
+    if count == 1 && msg != 0 && c.facts["!"] == "" { return llMessages(g,msg) }
     llByteAccess(g)
     llCoreEntry(g,"contains",2,"Text","Int32")
     llCoreEntry(g,"utf8_error",1,"Bytes","Int32")
@@ -1631,6 +1634,28 @@ fn llCoreProgram(g: LL) -> Int32 effects {io} {
         }
     }
     if c.facts["!"] != "" { print("err "+describeError(c,c.facts["!"])) return 1 }
+    for i in 0..number(c,"ll.size") { print(g.lines[i]) }
+    return 0
+}
+// This layer may allocate and copy text. Keep it separate from the
+// allocation-free leaf module used by the scheduler and map implementation.
+fn llMessages(g: LL, n: Int32) -> Int32 effects {io} {
+    let c = g.c
+    let params = child(c,n,2)
+    if arity(c,params) != 3 || typeAt(c,n,3) != "Text" || arity(c,child(c,n,5)) != 0 || atom(c,n,8) == "true" {
+        reject(c,"stdlib: bad signature result_message")
+    } else if typeAt(c,child(c,params,0),2) != "Int32" || typeAt(c,child(c,params,1),2) != "UInt64" || typeAt(c,child(c,params,2),2) != "Text" {
+        reject(c,"stdlib: bad signature result_message")
+    }
+    mark(c,"ll.messages",1)
+    if c.facts["!"] == "" { llFunction(g,n) }
+    llResolve(g)
+    if c.facts["!"] != "" { print("err "+describeError(c,c.facts["!"])) return 1 }
+    llLine(g,"declare void @llvm.trap()")
+    llLine(g,"declare ptr @lf_concat(ptr, ptr)")
+    llLine(g,"declare ptr @lf_text_slice(ptr, ptr, ptr)")
+    llRuntimeIR(g)
+    for i in 0..number(c,"ll.globals") { print(g.lines[-1-i]) }
     for i in 0..number(c,"ll.size") { print(g.lines[i]) }
     return 0
 }

@@ -9,11 +9,12 @@ import tempfile
 
 from bootstrap.check_direct import EXE, HERE, find_tool, invoke
 from bootstrap.check_rejections import rejected
-from bootstrap.runtime_inventory import CORE, symbols
+from bootstrap.runtime_inventory import CORE, MESSAGES, STDLIB, symbols
 
 EXPECTED = "decodes=75833 searches=74899"
 UTF = "fn utf8_error(x: Bytes) -> Int32 { return 0 }\n"
 HEAD = "fn contains(x: Text, y: Text) -> Int32 "
+FORMAT = "fn result_message(k: Int32, w: UInt64, d: Text) -> Text "
 BAD = [
     ("arity", UTF, "unexpected function list"),
     ("missing", UTF + "fn other() -> Int32 { return 0 }", "missing contains"),
@@ -21,6 +22,10 @@ BAD = [
     ("recursion", UTF + HEAD + "{return contains(x,y)}", "unexpected call contains"),
     ("builtin", UTF + HEAD + "{if text_contains(x,y) {return 1} return 0}", "disallowed dependency text_contains"),
     ("foreign", UTF + HEAD + '{return 0}\nextern "C" fn f() -> Int32', "unsupported declaration"),
+    ("tag", 'fn result_message(x: Int32) -> Text {return ""}', "bad signature result_message"),
+    ("width", FORMAT.replace("UInt64", "UInt32") + "{return d}", "bad signature result_message"),
+    ("cycle", FORMAT + "{return result_message(k,w,d)}", "unexpected call result_message"),
+    ("format", FORMAT + "{return int_to_text(k)}", "disallowed dependency int_to_text"),
 ]
 
 
@@ -60,8 +65,48 @@ def run(build, clang, nm, work, level):
     if cc["status"] != 0 or not policy.exists():
         return row
     proc = row["policy"] = invoke([policy], work, 45)
-    row["passed"] = (results == [EXPECTED, EXPECTED] and proc["status"] == 0 and
-                     proc["stdout"] == "policy_checks=87301\n" and not proc["stderr"])
+    if (results != [EXPECTED, EXPECTED] or proc["status"] != 0 or
+            proc["stdout"] != "policy_checks=87301\n" or proc["stderr"]):
+        return row
+    errors = work / f"errors-{level}.o"
+    cc = row["errors_cc"] = invoke([*options, "-c", build / "errors.ll", "-o", errors], work, 45)
+    if cc["status"] != 0:
+        return row
+    row["message_imports"] = symbols(nm, errors, "--undefined-only")
+    row["message_exports"] = symbols(nm, errors, "--defined-only")
+    imports = set(row["message_imports"]) - {"memcpy"}
+    if imports != {"lf_alloc", "lf_concat", "lf_text_slice"} or row["message_exports"] != MESSAGES:
+        return row
+    threads = [] if os.name == "nt" else ["-pthread"]
+    for name, extra in [("legacy", []), ("formatted", ["-DLF_STDLIB", "-DLF_STDLIB_MESSAGES", obj, errors])]:
+        cmd = [*options, "-std=c11", "-Wall", "-Werror", HERE / "runtime_error_compare.c",
+               HERE / "llvm_runtime.c", *extra, *threads, "-o", exe]
+        cc = row[name + "_cc"] = invoke(cmd, work, 45)
+        if cc["status"] != 0:
+            return row
+        proc = row[name] = invoke([exe], work, 45)
+        if proc["status"] != 0 or proc["stdout"] != "errors=3083 values=3083\n" or proc["stderr"]:
+            return row
+    runtime = build / "llvm_runtime.o"
+    if [s for s in symbols(nm, runtime, "--defined-only") if s.startswith("lfcore_")] != STDLIB:
+        return row
+    ir = work / f"values-{level}.ll"
+    compiler = build / ("stage3" + EXE)
+    emit = row["values_ir"] = invoke([compiler, HERE / "direct_runtime_values.lf", "--emit-llvm"],
+                                     work, 45, ir=ir)
+    if emit["status"] != 0 or not ir.exists():
+        return row
+    verify = row["verify"] = invoke([build / ("verify-ssa" + EXE), ir], work, 45)
+    if verify["status"] != 0:
+        return row
+    cc = row["values_cc"] = invoke([*options, ir, runtime, *threads, "-o", exe], work, 45)
+    if cc["status"] != 0:
+        return row
+    path = work / "roundtrip.txt"
+    path.unlink(missing_ok=True)
+    proc = row["values"] = invoke([exe], work, 45)
+    row["passed"] = (proc["status"] == 42 and not proc["stdout"] and not proc["stderr"] and
+                     path.is_file() and path.read_bytes() == b"ten")
     return row
 
 

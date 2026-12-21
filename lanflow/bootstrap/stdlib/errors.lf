@@ -1,0 +1,26 @@
+// The runtime hands us a BV tag, scalar payload bits and a valid Text.
+// Success never enters this function. Formatting owns no thread-local state.
+fn result_message(kind: Int32, word: UInt64, detail: Text) -> Text {
+    let prefix = "unwrap called on err: "
+    if kind == 2 { return prefix + detail }
+    if kind == 1 {
+        if word == 0 { return prefix + "False" }
+        return prefix + "True"
+    }
+    if kind != 0 && kind != 16 && kind != 18 { return "unwrap failed" }
+    var value = word
+    var sign = ""
+    if kind == 0 && (word as Int32) < 0 {
+        sign = "-"
+        let zero: UInt32 = 0
+        value = (zero - (word as UInt32)) as UInt64
+    }
+    var digits = ""
+    while true {
+        let index = (value % 10) as Int32
+        digits = text_slice("0123456789",index,index+1) + digits
+        value = value / 10
+        if value == 0 { break }
+    }
+    return prefix + sign + digits
+}
