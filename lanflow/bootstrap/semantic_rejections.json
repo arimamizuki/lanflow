@@ -94,5 +94,20 @@
     "source": "fn grow<T>(x: T) -> Int32 { return grow([x]) }\nfn main() -> Int32 { return grow(0) }\n",
     "stage": "specialize",
     "expected": "generic instantiation depth exceeds 32"
+  },
+  {
+    "name": "async_method_ref",
+    "source": "record Item { offset: Int32 }\ninterface Sum { async fn add(self: Item, p: &Int32) -> Int32 }\nimpl Sum for Item { async fn add(self: Item, p: &Int32) -> Int32 { return self.offset + *p } }\nfn main() -> Int32 { let item = Item { offset: 2 } let n = 40 let f = item.add(&n) return await f }\n",
+    "expected": "cannot pass borrowed value to async call"
+  },
+  {
+    "name": "async_closure_ref",
+    "source": "async fn apply(f: Fn<Int32>) -> Int32 { return f() }\nfn main() -> Int32 {\n    let n = 42\n    let p = &n\n    let read = fn() -> Int32 { return *p }\n    let job = apply(read)\n    return await job\n}\n",
+    "expected": "cannot pass borrowed value to async call"
+  },
+  {
+    "name": "async_ref_parameter",
+    "source": "async fn read(p: &Int32) -> Int32 { return *p }\nfn forward(p: &Int32) -> Future<Int32> { return read(p) }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot pass borrowed value to async call"
   }
 ]

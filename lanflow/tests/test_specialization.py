@@ -12,6 +12,7 @@ EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
 @pytest.mark.parametrize("name", [
     "async_interface_snapshot", "async_interface_order", "async_interface_error",
     "generic_module_recursion", "returned_generic_closure", "generic_key_collision",
+    "closure_capture_time", "async_capture_time", "async_propagate_error",
 ])
 def test_methods_and_specializations(name, tmp_path, capsys):
     case = EDGES[name]

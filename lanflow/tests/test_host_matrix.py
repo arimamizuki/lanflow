@@ -41,6 +41,7 @@ def test_llvm_aggregate_cases(name, level, tmp_path):
 @pytest.mark.parametrize("name", [
     "enum_nested", "cancel_future", "generic_borrow_local", "rendezvous",
     "async_interface_order", "async_interface_snapshot", "generic_key_collision",
+    "closure_capture_time", "async_capture_time", "async_propagate_error",
 ])
 def test_host_edges(mode, level, name, tmp_path):
     case = EDGES[name]
