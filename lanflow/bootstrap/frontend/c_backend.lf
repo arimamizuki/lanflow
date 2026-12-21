@@ -1,0 +1,747 @@
+// Memory-form SSA. Each expression defines one fresh immutable value.
+// Addressable locals and join slots are separate from value temporaries.
+record Emitter { c: Checker, lines: Map<Int32, Text>, counters: Map<Text, Int32>, types: Map<Text, Text>, instance: Int32 }
+fn lineOut(e: Emitter, code: Text) -> Unit {
+    var counts = e.counters
+    var lines = e.lines
+    let i = counts["line"]
+    lines[i] = code
+    counts["line"] = i + 1
+}
+fn fresh(e: Emitter) -> Text {
+    var counts = e.counters
+    let i = counts["id"]
+    counts["id"] = i + 1
+    return "v" + int_to_text(i)
+}
+fn tempValue(e: Emitter, rhs: Text) -> Text {
+    let id = fresh(e)
+    lineOut(e, "const BV " + id + "=" + rhs + "; (void)" + id + ";")
+    return id
+}
+// Only address-taken bindings need stable cells. A function id distinguishes
+// unrelated parameters and locals with the same spelling in other functions.
+fn prepareCells(e: Emitter, n: Int32) -> Unit {
+    let c = e.c
+    var counters = e.counters
+    counters["function"] = n
+    var body = child(c, n, 4)
+    if tag(c,n) == "StageDecl" { body = child(c,n,5) }
+    if tag(c,n) == "LambdaExpr" { body = child(c,n,3) }
+    if tag(c,n) == "AsyncExpr" || tag(c,n) == "SpawnStmt" { body = child(c,n,1) }
+    if tag(c,n) == "ForStmt" { body = n }
+    for i in body..c.jump[body] {
+        if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
+            let root = rootNode(c, child(c, i - 1, 1))
+            if tag(c, root) == "NameExpr" { mark(c, "cell:" + atom(c, root, 1), n) }
+        }
+    }
+}
+fn needsCell(e: Emitter, name: Text) -> Bool {
+    return number(e.c, "cell:" + name) == e.counters["function"]
+}
+fn bindingRead(e: Emitter, name: Text) -> Text {
+    if needsCell(e, name) { return "b_load(x_" + name + ")" }
+    return "x_" + name
+}
+fn bindingWrite(e: Emitter, name: Text, value: Text) -> Unit {
+    if needsCell(e, name) { lineOut(e, "b_store(x_" + name + "," + value + ");") }
+    else { lineOut(e, "x_" + name + "=" + value + ";") }
+}
+fn emitObject(e: Emitter, n: Int32) -> Text {
+    let value = emitValue(e, n)
+    if isRef(concrete(e, n)) { return tempValue(e, "b_load(" + value + ")") }
+    return value
+}
+fn emitAddress(e: Emitter, n: Int32, mode: Text) -> Text {
+    let c = e.c
+    let kind = tag(c, n)
+    let obj = child(c, n, 1)
+    if kind == "NameExpr" {
+        let name = c.words[obj]
+        if !needsCell(e, name) { return unsupported(e, "unaddressable binding " + name) }
+        return tempValue(e, "b_access(x_" + name + "," + mode + ")")
+    }
+    if kind == "DerefExpr" {
+        let refValue = emitValue(e, obj)
+        return tempValue(e, "b_access(" + refValue + "," + mode + ")")
+    }
+    if kind == "FieldExpr" {
+        var parent = ""
+        if isRef(concrete(e, obj)) { parent = emitValue(e, obj) }
+        else { parent = emitAddress(e, obj, mode) }
+        let field = projection(e, obj, atom(c, n, 2))
+        return tempValue(e, "b_member_ref(" + parent + "," + field + "," + mode + ")")
+    }
+    if kind == "IndexExpr" {
+        let container = emitObject(e, obj)
+        let index = emitValue(e, child(c, n, 2))
+        return tempValue(e, "b_index_ref(" + container + "," + index + "," + mode + ")")
+    }
+    if mode == "1" { return unsupported(e, "mutable temporary") }
+    let value = emitValue(e, n)
+    return tempValue(e, "b_access(b_cell(" + value + "),0)")
+}
+
+fn slot(e: Emitter, name: Text, value: Text) -> Unit {
+    if needsCell(e, name) {
+        lineOut(e, "BV x_" + name + "=b_cell(" + value + "); (void)x_" + name + ";")
+        return
+    }
+    lineOut(e, "BV x_" + name + "=" + value + "; (void)x_" + name + ";")
+}
+fn unsupported(e: Emitter, what: Text) -> Text {
+    reject(e.c, "bootstrap backend does not support " + what)
+    return "bi(0)"
+}
+fn fieldIndex(c: Checker, list: Int32, field: Text) -> Int32 {
+    var item = child(c, list, 0)
+    var index = 0
+    while item != 0 {
+        if atom(c, item, 1) == field { return index }
+        index = index + 1
+        item = sibling(c, item)
+    }
+    reject(c, "unknown projection " + field)
+    return 0
+}
+fn projection(e: Emitter, obj: Int32, field: Text) -> Text {
+    let c = e.c
+    let decl = number(c, "record:" + baseType(targetType(concrete(e, obj))))
+    return int_to_text(fieldIndex(c, child(c, decl, 2), field))
+}
+fn emitBinary(e: Emitter, n: Int32) -> Text {
+    let c = e.c
+    let a = child(c, n, 1)
+    let op = atom(c, n, 2)
+    let left = emitValue(e, a)
+    if op == "&&" || op == "||" {
+        let join = fresh(e)
+        lineOut(e, "BV " + join + "=" + left + ";")
+        var test = left + ".i"
+        if op == "||" { test = "!" + test }
+        lineOut(e, "if(" + test + "){")
+        let rhs = emitValue(e, child(c, n, 3))
+        lineOut(e, join + "=" + rhs + ";}")
+        return tempValue(e, join)
+    }
+    let b = child(c, n, 3)
+    let right = emitValue(e, b)
+    let la = concrete(e, a)
+    let isUint = unsignedType(la)
+    if la == "Float64" {
+        let formula = left + ".f" + op + right + ".f"
+        if power(op) <= 4 { return tempValue(e, "bb(" + formula + ")") }
+        if op == "/" { return tempValue(e, "b_fdiv(" + left + "," + right + ")") }
+        if op != "+" && op != "-" && op != "*" { return unsupported(e, "Float64 operator " + op) }
+        return tempValue(e, "bf(" + formula + ")")
+    }
+    if power(op) <= 4 {
+        if number(c,"enum:"+baseType(la)) != 0 && (op == "==" || op == "!=") {
+            return tempValue(e,"bb(b_cmp("+left+","+right+")"+op+"0)")
+        }
+        if isUint { return tempValue(e, "bb(b_cmp("+left+","+right+")"+op+"0)") }
+        if la != "Text" && la != "Char" && la != "Bytes" && la != "Int32" && la != "Bool" { return unsupported(e, "comparison of " + la) }
+        return tempValue(e, "bb(b_cmp(" + left + "," + right + ")" + op + "0)")
+    }
+    if op == "+" && concrete(e, n) == "Text" { return tempValue(e, "b_concat(" + left + "," + right + ")") }
+    if op == "/" || op == "%" {
+        var rem = "0"
+        if op == "%" { rem = "1" }
+        if isUint { return tempValue(e, "b_udiv(" + left + "," + right + "," + rem + ")") }
+        return tempValue(e, "b_div(" + left + "," + right + "," + rem + ")")
+    }
+    if isUint {
+        let width = integerWidth(la)
+        if width == 64 {
+            var wide = right+".u64"
+            if op == "<<" || op == ">>" { wide = "("+wide+"&63u)" }
+            return tempValue(e,"bu64("+left+".u64"+op+wide+")")
+        }
+        var operand = "(uint32_t)" + right + ".i"
+        if op == "<<" || op == ">>" { operand = "(" + operand + "&" + int_to_text(width-1) + "u)" }
+        return tempValue(e, "bu((uint"+int_to_text(width)+"_t)((uint32_t)"+left+".i"+op+operand+"))")
+    }
+    if op == "<<" {
+        return tempValue(e, "bi((int32_t)((uint32_t)" + left + ".i<<((uint32_t)" + right + ".i&31u)))")
+    }
+    if op == ">>" {
+        return tempValue(e, "bi(" + left + ".i>>((uint32_t)" + right + ".i&31u))")
+    }
+    return tempValue(e, "bi((int32_t)((uint32_t)" + left + ".i" + op + "(uint32_t)" + right + ".i))")
+}
+fn emitGroup(e: Emitter, items: Int32, kind: Text, fields: Int32, variant: Int32) -> Text {
+    let c = e.c
+    let builder = fresh(e)
+    var i = 0
+    if variant >= 0 { i = 1 }
+    lineOut(e, "BV " + builder + "=b_group(" + kind + "," + int_to_text(arity(c, items) + i) + ");")
+    if variant >= 0 { lineOut(e, builder + ".items[0]=bi(" + int_to_text(variant) + ");") }
+    var k = child(c, items, 0)
+    while k != 0 {
+        var value = k
+        if fields != 0 {
+            i = fieldIndex(c, fields, tag(c, k))
+            value = child(c, k, 1)
+        }
+        let item = emitValue(e, value)
+        lineOut(e, builder + ".items[" + int_to_text(i) + "]=" + item + ";")
+        i = i + 1
+        k = sibling(c, k)
+    }
+    return tempValue(e, builder)
+}
+fn emitVariant(e: Emitter, callee: Int32, args: Int32) -> Text {
+    let c = e.c
+    let name = atom(c, child(c, callee, 1), 1)
+    let decl = number(c, "enum:" + name)
+    if decl == 0 { return unsupported(e, "method calls") }
+    let variant = fieldIndex(c, child(c, decl, 2), atom(c, callee, 2))
+    return emitGroup(e, args, "B_ENUM", 0, variant)
+}
+// Propagate exceptions through ordinary function calls. Each handler is
+// local to one function, so returns and loop exits cannot leave stale frames.
+fn checkedCall(e: Emitter, code: Text) -> Text {
+    let value = tempValue(e, code)
+    if number(e.c, "usesCatch") != 0 {
+        let handler = number(e.c, "handler")
+        if handler == 0 { lineOut(e, "if(b_error)return bi(0);") }
+        else { lineOut(e, "if(b_error)goto caught_" + int_to_text(handler) + ";") }
+    }
+    return value
+}
+fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
+    let c = e.c
+    if tag(c, callee) == "FieldExpr" {
+        let obj = child(c, callee, 1)
+        let field = atom(c, callee, 2)
+        if tag(c, obj) == "NameExpr" && number(c, "enum:" + atom(c, obj, 1)) != 0 { return emitVariant(e, callee, args) }
+        let method = number(c, "method:" + baseType(concrete(e, obj)) + "." + field)
+        if method == 0 { return unsupported(e, "unresolved method " + field) }
+        var actuals = emitValue(e, obj)
+        for i in 0..arity(c, args) { actuals = appendType(actuals, emitValue(e, child(c, args, i))) }
+        return checkedCall(e, "m_" + int_to_text(method) + "(" + actuals + ")")
+    }
+    let name = atom(c, callee, 1)
+    var target = "f_" + name
+    if number(c,"pipeline:"+name) != 0 { return unsupported(e,"pipeline call "+name) }
+    if intrinsic(name) != "" {
+        if !text_contains(" channel close send recv recv_cancel select cancel_token cancel is_cancelled atomic atomic_load atomic_store atomic_add mutex lock unlock mutex_get mutex_set print len some none ok err is_ok is_some unwrap file_cap read_file write_file program_args int_to_text text_len text_byte_at text_contains text_slice text_split text_replace text_join bytes_from_text bytes_at bytes_len bytes_slice text_from_utf8 map_get map_contains now_ms sleep_ms env_get tcp_listen tcp_listener_port tcp_accept tcp_connect tcp_read tcp_write tcp_read_bytes tcp_write_bytes tcp_close ", " " + name + " ") {
+            return unsupported(e, "builtin " + name)
+        }
+        target = "b_" + name
+        if name == "lock" { target = "b_mutex_lock" }
+        if name == "unlock" { target = "b_mutex_unlock" }
+        if name == "send" && number(c,"usesCatch") != 0 { target = "b_try_send" }
+        if name == "recv" && typeArg(concrete(e,child(c,args,0)),0) == "Int32" { target = "b_recv_i32" }
+        if name == "unwrap" && number(c, "usesCatch") == 0 { target = "b_must" }
+        if name == "unwrap" && baseType(concrete(e,child(c,args,0))) == "Result" {
+            target = target + "_result"
+        }
+    } else if tag(c, callee) != "NameExpr" || number(c, "fn:" + name) == 0 {
+        let obj = emitValue(e, callee)
+        let actuals = emitGroup(e, args, "B_ARRAY", 0, -1)
+        return checkedCall(e, "b_invoke(" + obj + "," + actuals + ")")
+    }
+    else { target = instanceName(e, number(c, "fn:" + name), args) }
+    var values = ""
+    var k = child(c, args, 0)
+    while k != 0 {
+        if name == "print" {
+            let ty = concrete(e, k)
+            if ty != "Int32" && !unsignedType(ty) && ty != "Bool" && ty != "Text" && ty != "Char" && ty != "Float64" { return unsupported(e, "print of " + ty) }
+        }
+        values = appendType(values, emitValue(e, k))
+        k = sibling(c, k)
+    }
+    return checkedCall(e, target + "(" + values + ")")
+}
+// Preserve LanFlow escape semantics and keep C trigraphs out of literals.
+fn literalC(word: Text) -> Text {
+    var out = "\""
+    var begin = 1
+    var i = 1
+    while i < text_len(word) - 1 {
+        let b = text_byte_at(word, i)
+        if b == 92 {
+            let esc = text_byte_at(word, i + 1)
+            if esc != 110 && esc != 116 && esc != 114 && esc != 34 && esc != 92 && esc != 63 {
+                out = out + text_slice(word, begin, i)
+                begin = i + 1
+            }
+            i = i + 1
+        } else if b == 63 {
+            out = out + text_slice(word, begin, i) + "\\?"
+            begin = i + 1
+        }
+        i = i + 1
+    }
+    return out + text_slice(word, begin, text_len(word)-1) + "\""
+}
+// Lift a lambda or task to a separate function. A reference belongs to
+// the environment only when its declaration predates the nested scope.
+fn queueClosure(e: Emitter, n: Int32) -> Int32 {
+    let c = e.c
+    var queue = e.counters
+    let id = queue["count"] + 1
+    let key = "closure:" + int_to_text(id) + ":"
+    queue["count"] = id
+    queue["decl:" + int_to_text(id)] = n
+    queue[key + "parent"] = e.instance
+    mark(c, "spec.depth:" + int_to_text(id), number(c, "spec.depth:" + int_to_text(e.instance)))
+    var count = 0
+    for i in n..c.jump[n] {
+        if c.words[i] == "(" && tag(c, i) == "NameExpr" {
+            let scope = number(c, "use:" + int_to_text(i))
+            let name = atom(c, i, 1)
+            if scope > 0 && scope < n && number(c, key + "seen:" + name) == 0 {
+                mark(c, key + "seen:" + name, 1)
+                save(c, key + int_to_text(count), name)
+                count = count + 1
+            }
+        }
+    }
+    queue[key + "size"] = count
+    return id
+}
+fn makeClosure(e: Emitter, n: Int32) -> Text {
+    let c = e.c
+    let id = queueClosure(e,n)
+    let key = "closure:" + int_to_text(id) + ":"
+    let count = e.counters[key+"size"]
+    let obj = tempValue(e, "b_closure(lift_" + int_to_text(id) + "," + int_to_text(count) + ")")
+    for i in 0..count {
+        let name = fact(c, key + int_to_text(i))
+        lineOut(e, obj + ".items[" + int_to_text(i+1) + "]=" + bindingRead(e, name) + ";")
+    }
+    return obj
+}
+fn emitLifted(e: Emitter, n: Int32, prototype: Bool) -> Unit {
+    let c = e.c
+    let key = "closure:" + int_to_text(e.instance) + ":"
+    let signature = "BV lift_" + int_to_text(e.instance) + "(BV env,BV args)"
+    if prototype { lineOut(e, signature + ";") return }
+    var queue = e.counters
+    queue["function"] = n
+    lineOut(e, signature + "{(void)env;(void)args;")
+    for i in 0..queue[key + "size"] {
+        slot(e, fact(c, key + int_to_text(i)), "env.items[" + int_to_text(i+1) + "]")
+    }
+    var body = child(c, n, 1)
+    if tag(c, n) == "LambdaExpr" {
+        let params = body
+        for i in 0..arity(c, params) {
+            slot(e, atom(c, child(c, params, i), 1), "b_field(args," + int_to_text(i) + ")")
+        }
+        body = child(c, n, 3)
+    }
+    emitBlock(e, body)
+    lineOut(e, "return bi(0);}")
+}
+fn emitValue(e: Emitter, n: Int32) -> Text {
+    let c = e.c
+    if c.facts["!"] != "" || c.words[n] == "~" { return "bi(0)" }
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let word = c.words[a]
+    let ty = baseType(concrete(e, n))
+    if kind == "CastExpr" {
+        let src = concrete(e, a)
+        let operand = emitValue(e, a)
+        if src == ty { return operand }
+        if src == "Int32" && ty == "Float64" { return tempValue(e, "bf((double)" + operand + ".i)") }
+        if src == "Float64" && ty == "Int32" { return tempValue(e, "b_sat_i32(" + operand + ".f)") }
+        var raw = operand+".i"
+        if src == "UInt64" { raw = operand+".u64" }
+        if src == "UInt32" { raw = "(uint32_t)"+raw }
+        if ty == "UInt64" { return tempValue(e,"bu64((uint64_t)"+raw+")") }
+        if unsignedType(ty) { return tempValue(e,"bu((uint"+int_to_text(integerWidth(ty))+"_t)"+raw+")") }
+        if unsignedType(src) && ty == "Int32" { return tempValue(e,"bi((int32_t)"+raw+")") }
+        return unsupported(e, "cast")
+    }
+    if kind == "ComptimeExpr" { return emitValue(e, a) }
+    if kind == "CharLiteral" {
+        if text_byte_at(word, 1) == 34 { return tempValue(e, "bt(\"\\\"\" )") }
+        return tempValue(e, "bt(" + literalC(word) + ")")
+    }
+    if kind == "FloatLiteral" { return tempValue(e, "bf(" + word + ")") }
+    if kind == "IntLiteral" {
+        if ty == "UInt64" { return tempValue(e,"b_unum64(\""+word+"\")") }
+        if unsignedType(ty) { return tempValue(e, "b_unum(\"" + word + "\")") }
+        return tempValue(e, "b_num(\"" + word + "\")")
+    }
+    if kind == "StringLiteral" {
+        if text_contains(word, "\n") || text_contains(word, "\r") { return unsupported(e, "multiline literal") }
+        return tempValue(e, "bt(" + literalC(word) + ")")
+    }
+    if kind == "BoolLiteral" {
+        if word == "true" { return tempValue(e, "bb(1)") }
+        return tempValue(e, "bb(0)")
+    }
+    if kind == "NameExpr" { return tempValue(e, bindingRead(e, word)) }
+    if kind == "BorrowExpr" {
+        var mode = "0"
+        if c.words[b] == "true" { mode = "1" }
+        return emitAddress(e, a, mode)
+    }
+    if kind == "DerefExpr" {
+        let operand = emitValue(e, a)
+        return tempValue(e, "b_load(" + operand + ")")
+    }
+    if kind == "CallExpr" { return emitCall(e, a, b) }
+    if kind == "BinaryExpr" { return emitBinary(e, n) }
+    if kind == "UnaryExpr" {
+        let operand = emitValue(e, b)
+        if ty == "Float64" { return tempValue(e, "bf(-" + operand + ".f)") }
+        if word == "!" { return tempValue(e, "bb(!" + operand + ".i)") }
+        return tempValue(e, "bi((int32_t)(0u-(uint32_t)" + operand + ".i))")
+    }
+    if kind == "FieldExpr" {
+        if tag(c, a) == "NameExpr" && number(c, "enum:" + atom(c, a, 1)) != 0 { return emitVariant(e, n, 0) }
+        let obj = emitObject(e, a)
+        return tempValue(e, "b_field(" + obj + "," + projection(e, a, c.words[b]) + ")")
+    }
+    if kind == "IndexExpr" {
+        let obj = emitObject(e, a)
+        let index = emitValue(e, b)
+        return tempValue(e, "b_at(" + obj + "," + index + ")")
+    }
+    if kind == "LambdaExpr" { return makeClosure(e, n) }
+    if kind == "AsyncExpr" { return tempValue(e, "b_launch(" + makeClosure(e, n) + ")") }
+    if kind == "AwaitExpr" { return checkedCall(e, "b_await(" + emitValue(e, a) + ")") }
+    if kind == "TupleLiteral" { return emitGroup(e, a, "B_ARRAY", 0, -1) }
+    if kind == "ArrayLiteral" { return emitGroup(e, a, "B_ARRAY", 0, -1) }
+    if kind == "RecordLiteral" {
+        let decl = number(c, "record:" + word)
+        return emitGroup(e, b, "B_RECORD", child(c, decl, 2), -1)
+    }
+    if kind == "MapLiteral" {
+        let keyType = typeArg(concrete(e, n), 0)
+        if keyType != "Text" && keyType != "Int32" && !unsignedType(keyType) && keyType != "Bool" && keyType != "Any" { return unsupported(e, "map key " + keyType) }
+        let obj = tempValue(e, "b_map()")
+        var k = child(c, a, 0)
+        while k != 0 {
+            let key = emitValue(e, child(c, k, 0))
+            let value = emitValue(e, child(c, k, 1))
+            lineOut(e, "b_put(" + obj + "," + key + "," + value + ");")
+            k = sibling(c, k)
+        }
+        return obj
+    }
+    if kind == "IfExpr" {
+        let cond = emitValue(e, a)
+        let join = fresh(e)
+        lineOut(e, "BV " + join + ";if(" + cond + ".i){")
+        let yes = emitValue(e, b)
+        lineOut(e, join + "=" + yes + ";}else{")
+        let no = emitValue(e, child(c, n, 3))
+        lineOut(e, join + "=" + no + ";}")
+        return tempValue(e, join)
+    }
+    if kind == "MatchExpr" { return emitMatch(e, n, true) }
+    if kind == "TryExpr" {
+        let res = emitValue(e, a)
+        lineOut(e, "if(!b_is_ok(" + res + ").i)return " + res + ";")
+        return tempValue(e, "b_unwrap(" + res + ")")
+    }
+    return unsupported(e, kind)
+}
+
+fn emitMatch(e: Emitter, n: Int32, expr: Bool) -> Text {
+    let c = e.c
+    let subject = child(c, n, 1)
+    let value = emitValue(e, subject)
+    let arms = child(c, n, 2)
+    let bindings = child(c, n, 3)
+    let decl = number(c, "enum:" + baseType(concrete(e, subject)))
+    let join = fresh(e)
+    if expr { lineOut(e, "BV " + join + "=bi(0);") }
+    for i in 0..arity(c, arms) {
+        let arm = child(c, arms, i)
+        let variant = atom(c, arm, 1)
+        let body = child(c, arm, 2)
+        var test = "1"
+        if variant != "_" && tag(c, arm) != "_" {
+            let index = fieldIndex(c, child(c, decl, 2), variant)
+            test = value + ".items[0].i==" + int_to_text(index)
+        }
+        var prefix = ""
+        if i > 0 { prefix = "else " }
+        lineOut(e, prefix + "if(" + test + "){")
+        let list = child(c, bindings, i)
+        for j in 0..arity(c, list) {
+            let name = atom(c, list, j)
+            if name != "_" { slot(e, name, value + ".items[" + int_to_text(j + 1) + "]") }
+        }
+        if expr {
+            let item = emitValue(e, body)
+            lineOut(e, join + "=" + item + ";")
+        } else { emitBlock(e, body) }
+        lineOut(e, "}")
+    }
+    if expr { return tempValue(e, join) }
+    return "bi(0)"
+}
+fn emitStored(e: Emitter, ty: Text, n: Int32) -> Text {
+    let value = emitValue(e,n)
+    if unsignedType(ty) && concrete(e,n) == "Int32" {
+        return tempValue(e,"b_checked_uint("+value+","+int_to_text(integerWidth(ty))+")")
+    }
+    return value
+}
+fn emitFieldAssign(e: Emitter, a: Int32, b: Int32) -> Unit {
+    let c = e.c
+    var nodes: Map<Int32, Int32> = Map{0: 0}
+    var depth = 0
+    var cur = a
+    while tag(c, cur) == "FieldExpr" && !isRef(concrete(e, cur)) {
+        nodes[depth] = cur
+        depth = depth + 1
+        cur = child(c, cur, 1)
+    }
+    var mode = 0
+    var baseName = ""
+    var refVal = ""
+    var collVal = ""
+    var keyVal = ""
+    var rootObj = ""
+    if tag(c, cur) == "DerefExpr" {
+        mode = 1
+        refVal = emitValue(e, child(c, cur, 1))
+        rootObj = tempValue(e, "b_load(" + refVal + ")")
+    } else if isRef(concrete(e, cur)) {
+        mode = 1
+        refVal = emitValue(e, cur)
+        rootObj = tempValue(e, "b_load(" + refVal + ")")
+    } else if tag(c, cur) == "IndexExpr" {
+        mode = 2
+        collVal = emitObject(e, child(c, cur, 1))
+        keyVal = emitValue(e, child(c, cur, 2))
+        rootObj = tempValue(e, "b_at(" + collVal + "," + keyVal + ")")
+    } else if tag(c, cur) == "NameExpr" {
+        baseName = atom(c, cur, 1)
+        rootObj = tempValue(e, bindingRead(e, baseName))
+    } else { unsupported(e, "nested record writes") return }
+    var objs: Map<Int32, Text> = Map{0: rootObj}
+    var fields: Map<Int32, Text> = Map{0: ""}
+    for i in 0..depth {
+        let fnode = nodes[depth - 1 - i]
+        let fidx = projection(e, child(c, fnode, 1), atom(c, fnode, 2))
+        fields[i] = fidx
+        if i + 1 < depth { objs[i + 1] = tempValue(e, "b_field(" + objs[i] + "," + fidx + ")") }
+    }
+    var updated = emitStored(e,concrete(e,a),b)
+    var j = depth - 1
+    while j >= 0 {
+        updated = tempValue(e, "b_with(" + objs[j] + "," + fields[j] + "," + updated + ")")
+        j = j - 1
+    }
+    if mode == 0 { bindingWrite(e, baseName, updated) }
+    else if mode == 1 { lineOut(e, "b_store(" + refVal + "," + updated + ");") }
+    else { lineOut(e, "b_put(" + collVal + "," + keyVal + "," + updated + ");") }
+}
+fn emitSelect(e: Emitter, cases: Int32, fallback: Int32) -> Unit {
+    let c = e.c
+    let count = arity(c, cases)
+    if count == 0 {
+        if tag(c, fallback) == "Block" { emitBlock(e, fallback) }
+        return
+    }
+    let arr = fresh(e)
+    let picked = fresh(e)
+    let val = fresh(e)
+    lineOut(e, "BV " + arr + "=b_group(B_ARRAY," + int_to_text(count) + ");")
+    for i in 0..count {
+        let arm = child(c, cases, i)
+        let ch = emitValue(e, child(c, child(c, child(c, arm, 2), 2), 0))
+        lineOut(e, arr + ".items[" + int_to_text(i) + "]=" + ch + ";")
+    }
+    var blocking = "1"
+    if tag(c, fallback) == "Block" { blocking = "0" }
+    lineOut(e, "BV " + val + "=bi(0);int " + picked + "=b_select_case(" + arr + ".items," + int_to_text(count) + "," + blocking + ",&" + val + ");(void)" + val + ";")
+    for i in 0..count {
+        let arm = child(c, cases, i)
+        var prefix = ""
+        if i > 0 { prefix = "else " }
+        lineOut(e, prefix + "if(" + picked + "==" + int_to_text(i) + "){")
+        let bindName = atom(c, arm, 1)
+        if bindName != "~" && bindName != "_" { slot(e, bindName, val) }
+        emitBlock(e, child(c, arm, 3))
+        lineOut(e, "}")
+    }
+    if tag(c, fallback) == "Block" {
+        lineOut(e, "else{")
+        emitBlock(e, fallback)
+        lineOut(e, "}")
+    }
+}
+fn emitStatement(e: Emitter, n: Int32) -> Unit {
+    let c = e.c
+    let kind = tag(c, n)
+    let a = child(c, n, 1)
+    let b = child(c, n, 2)
+    let d = child(c, n, 3)
+    let name = c.words[a]
+    if kind == "LetStmt" {
+        let ty = typeAt(c, n, 2)
+        let val = emitStored(e,ty,d)
+        slot(e, name, val)
+    } else if kind == "AssignStmt" {
+        let value = emitValue(e, b)
+        bindingWrite(e, name, value)
+    } else if kind == "DerefAssignStmt" {
+        let refValue = emitValue(e, a)
+        let value = emitValue(e, b)
+        lineOut(e, "b_store(" + refValue + "," + value + ");")
+    } else if kind == "FieldAssignStmt" {
+        emitFieldAssign(e, a, b)
+    } else if kind == "IndexAssignStmt" {
+        let obj = emitObject(e, child(c, a, 1))
+        let key = emitValue(e, child(c, a, 2))
+        let value = emitStored(e,concrete(e,a),b)
+        lineOut(e, "b_put(" + obj + "," + key + "," + value + ");")
+    } else if kind == "SelectStmt" {
+        emitSelect(e, a, b)
+    } else if kind == "SpawnStmt" {
+        let task = makeClosure(e, n)
+        lineOut(e, "(void)b_launch(" + task + ");")
+    } else if kind == "TryCatchStmt" {
+        let outer = number(c, "handler")
+        let id = int_to_text(n)
+        mark(c, "handler", n)
+        lineOut(e, "{if(b_error)goto caught_" + id + ";")
+        emitBlock(e, a)
+        mark(c, "handler", outer)
+        lineOut(e, "}goto done_" + id + ";caught_" + id + ":{")
+        slot(e, c.words[b], "bt(b_error)")
+        lineOut(e, "b_error=NULL;")
+        emitBlock(e, d)
+        lineOut(e, "}done_" + id + ":;")
+    } else if kind == "ReturnStmt" {
+        let value = emitValue(e, a)
+        lineOut(e, "return " + value + ";")
+    } else if kind == "ExprStmt" { emitValue(e, a) }
+    else if kind == "IfStmt" {
+        let cond = emitValue(e, a)
+        lineOut(e, "if(" + cond + ".i){")
+        emitBlock(e, b)
+        if tag(c, d) == "Block" { lineOut(e, "}else{") emitBlock(e, d) }
+        lineOut(e, "}")
+    } else if kind == "DoWhileStmt" {
+        let first = fresh(e)
+        lineOut(e, "for(int " + first + "=1;;" + first + "=0){if(!" + first + "){")
+        let test = emitValue(e, b)
+        lineOut(e, "if(!" + test + ".i)break;}")
+        emitBlock(e, a)
+        lineOut(e, "}")
+    } else if kind == "WhileStmt" {
+        lineOut(e, "for(;;){")
+        let cond = emitValue(e, a)
+        lineOut(e, "if(!" + cond + ".i)break;")
+        emitBlock(e, b)
+        lineOut(e, "}")
+    } else if kind == "ForStmt" {
+        let index = fresh(e)
+        if tag(c, b) == "RangeExpr" {
+            let lo = emitValue(e, child(c, b, 1))
+            let hi = emitValue(e, child(c, b, 2))
+            lineOut(e, "for(int " + index + "=" + lo + ".i;" + index + "<" + hi + ".i;" + index + "++){")
+            slot(e, name, "bi(" + index + ")")
+        } else {
+            let array = emitValue(e, b)
+            lineOut(e, "for(int " + index + "=0;" + index + "<" + array + ".len;" + index + "++){")
+            slot(e, name, array + ".items[" + index + "]")
+        }
+        emitBlock(e, d)
+        lineOut(e, "}")
+    } else if kind == "BreakStmt" { lineOut(e, "break;") }
+    else if kind == "ContinueStmt" { lineOut(e, "continue;") }
+    else if kind == "MatchStmt" { emitMatch(e, n, false) }
+    else { unsupported(e, kind) }
+}
+fn emitBlock(e: Emitter, body: Int32) -> Unit {
+    var item = child(e.c, child(e.c, body, 1), 0)
+    while item != 0 && e.c.facts["!"] == "" {
+        emitStatement(e, item)
+        item = sibling(e.c, item)
+    }
+}
+fn emitFunction(e: Emitter, n: Int32, prototype: Bool) -> Unit {
+    let c = e.c
+    if tag(c, n) != "FunctionDecl" { emitLifted(e, n, prototype) return }
+    let name = atom(c, n, 1)
+    let params = child(c, n, 2)
+    if e.instance == 0 && arity(c, child(c, n, 5)) > 0 { return }
+    if atom(c, n, 8) == "true" { unsupported(e, "async functions") return }
+    if name == "main" && (arity(c, params) != 0 || (typeAt(c, n, 3) != "Int32" && typeAt(c, n, 3) != "UInt32" && typeAt(c, n, 3) != "Unit")) {
+        unsupported(e, "main signature") return
+    }
+    var args = ""
+    var p = child(c, params, 0)
+    while p != 0 {
+        args = appendType(args, "BV x_" + atom(c, p, 1))
+        p = sibling(c, p)
+    }
+    if args == "" { args = "void" }
+    var symbol = "f_" + name
+    if number(c, "methodDecl:" + int_to_text(n)) != 0 { symbol = "m_" + int_to_text(n) }
+    if e.instance != 0 { symbol = "g_" + int_to_text(e.instance) + "_" + name }
+    let signature = "BV " + symbol + "(" + args + ")"
+    if prototype { lineOut(e, signature + ";") return }
+    prepareCells(e, n)
+    lineOut(e, signature + "{")
+    p = child(c, params, 0)
+    while p != 0 {
+        let param = atom(c, p, 1)
+        if needsCell(e, param) { lineOut(e, "x_" + param + "=b_cell(x_" + param + ");") }
+        lineOut(e, "(void)x_" + param + ";")
+        p = sibling(c, p)
+    }
+    emitBlock(e, child(c, n, 4))
+    lineOut(e, "return bi(0);}")
+}
+fn emitProgram(c: Checker) -> Int32 {
+    let e = Emitter { c: c, lines: Map{0: ""}, counters: Map{"line": 0, "id": 0, "count": 0}, types: Map{"#": ""}, instance: 0 }
+    for index in [11, 12] {
+        let first = child(c, child(c, 1, index), 0)
+        if first != 0 { unsupported(e, tag(c, first)) }
+    }
+    lineOut(e, "#include \"lf_boot.h\"")
+    for passIndex in 0..2 {
+        let impls = child(c, 1, 8)
+        for j in 0..arity(c, impls) {
+            let methods = child(c, child(c, impls, j), 3)
+            for k in 0..arity(c, methods) {
+                let method = child(c, methods, k)
+                mark(c, "methodDecl:" + int_to_text(method), 1)
+                emitFunction(e, method, passIndex == 0)
+            }
+        }
+        var f = child(c, child(c, 1, 1), 0)
+        while f != 0 && c.facts["!"] == "" {
+            if number(c, "fn:" + atom(c, f, 1)) != f { unsupported(e, "duplicate function") }
+            emitFunction(e, f, passIndex == 0)
+            f = sibling(c, f)
+        }
+    }
+    // Bodies may enqueue further instances. Print declarations before all bodies.
+    var id = 1
+    while id <= e.counters["count"] && c.facts["!"] == "" {
+        let decl = e.counters["decl:" + int_to_text(id)]
+        let inner = instanceContext(e,id)
+        emitFunction(inner, decl, false)
+        id = id + 1
+    }
+    lineOut(e, "int main(int argc,char **argv){b_start(argc,argv);return b_status(f_main());}")
+    let end = e.counters["line"]
+    for i in 1..(e.counters["count"] + 1) {
+        let proto = Emitter { c: c, lines: e.lines, counters: e.counters, types: e.types, instance: i }
+        emitFunction(proto, e.counters["decl:" + int_to_text(i)], true)
+    }
+    if c.facts["!"] != "" { print("err " + c.facts["!"]) return 1 }
+    print(e.lines[0])
+    for i in end..e.counters["line"] { print(e.lines[i]) }
+    for i in 1..end { print(e.lines[i]) }
+    return 0
+}
