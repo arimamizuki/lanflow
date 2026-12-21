@@ -290,5 +290,11 @@
     "source": "fn pass(p: &Int32) -> &Int32 { return p }\nfn main() -> Int32 { let n = 42 return *pass(&n) }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "shared_future_waiters",
+    "source": "fn main() -> Int32 {\n    let gate: Channel<Int32> = channel(0)\n    let first = async { return recv(gate) }\n    let a = async { return await first }\n    let b = async { return await first }\n    send(gate, 21)\n    let va = await a\n    let vb = await b\n    close(gate)\n    if (await first) != 21 { return 1 }\n    return va + vb\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

@@ -38,10 +38,12 @@ static inline void b_unlock(void){pthread_mutex_unlock(&b_mu);}
 static inline void b_wait(void){pthread_cond_wait(&b_cv,&b_mu);}
 static inline void b_wake(void){pthread_cond_broadcast(&b_cv);}
 #endif
-typedef struct BBlock { struct BBlock *prev; size_t left; max_align_t align; unsigned char data[]; } BBlock;
-static BBlock *b_blocks;
+typedef struct BBlock { struct BBlock *prev, *idle; size_t left; max_align_t align; unsigned char data[]; } BBlock;
+static BBlock *b_blocks, *b_idle;
 static _Thread_local BBlock *b_heap;
 static inline void b_finish(void) {
+    b_idle=NULL;
+    b_heap=NULL;
     while(b_blocks){ BBlock *p=b_blocks; b_blocks=p->prev; free(p); }
 }
 static inline _Noreturn void b_fail(const char *msg){ fprintf(stderr,"bootstrap: %s\n",msg); fflush(stderr); _Exit(70); }
@@ -210,8 +212,8 @@ typedef struct BTask {
     BV closure,result;
     const char *error;
     BThread thread;
-    int ready;
-    struct BTask *next;
+    int joining, joined;
+    struct BTask *prev, *next;
 } BTask;
 static BTask *b_tasks;
 #ifdef _WIN32
@@ -220,8 +222,17 @@ static inline DWORD WINAPI b_worker(void *arg){
 static inline void *b_worker(void *arg){
 #endif
     BTask *t=arg;
+    /* Transfer only the never-allocated tail of a previous worker's block.
+       Its published values remain owned by the process arena. */
+    b_lock();
+    if(b_idle){b_heap=b_idle;b_idle=b_idle->idle;}
+    b_unlock();
     BV value=b_invoke(t->closure,bi(0));
-    b_lock();t->result=value;t->error=b_error;t->ready=1;b_wake();b_unlock();
+    t->result=value;t->error=b_error;
+    if(b_heap && b_heap->left>=_Alignof(max_align_t)){
+        b_lock();b_heap->idle=b_idle;b_idle=b_heap;b_unlock();
+    }
+    b_heap=NULL;
     return 0;
 }
 static inline BV b_launch(BV closure){
@@ -232,28 +243,48 @@ static inline BV b_launch(BV closure){
 #else
     if(pthread_create(&t->thread,NULL,b_worker,t))b_fail("thread creation failed");
 #endif
-    b_lock();t->next=b_tasks;b_tasks=t;b_unlock();
+    b_lock();
+    t->next=b_tasks;
+    if(b_tasks)b_tasks->prev=t;
+    b_tasks=t;
+    b_unlock();
     return (BV){B_TASK,0,.ptr=t};
+}
+/* One waiter reaps the OS thread, other waiters share its result. A task
+   stays registered until the join completes, including during shutdown. */
+static inline void b_join_task(BTask *t){
+    b_lock();
+    while(t->joining && !t->joined)b_wait();
+    if(t->joined){b_unlock();return;}
+    t->joining=1;
+    b_unlock();
+#ifdef _WIN32
+    if(WaitForSingleObject(t->thread,INFINITE)!=WAIT_OBJECT_0)b_fail("join failed");
+    if(!CloseHandle(t->thread))b_fail("thread handle close failed");
+#else
+    if(pthread_join(t->thread,NULL))b_fail("join failed");
+#endif
+    b_lock();
+    if(t->prev)t->prev->next=t->next;
+    else b_tasks=t->next;
+    if(t->next)t->next->prev=t->prev;
+    t->prev=t->next=NULL;
+    t->joined=1;
+    b_wake();b_unlock();
 }
 static inline BV b_await(BV f){
     if(f.kind!=B_TASK)b_fail("not a future");
     BTask *t=f.ptr;
-    b_lock();while(!t->ready)b_wait();BV result=t->result;
+    b_join_task(t);
     /* Pipeline joins wait for every stage before propagating the first failure. */
     if(!b_error)b_error=t->error;
-    b_unlock();
-    return result;
+    return t->result;
 }
 static inline int b_status(BV x){
     for(;;){
-        b_lock();BTask *t=b_tasks;if(t)b_tasks=t->next;b_unlock();
+        b_lock();BTask *t=b_tasks;b_unlock();
         if(!t)break;
-#ifdef _WIN32
-        if(WaitForSingleObject(t->thread,INFINITE)!=WAIT_OBJECT_0)b_fail("join failed");
-        CloseHandle(t->thread);
-#else
-        if(pthread_join(t->thread,NULL))b_fail("join failed");
-#endif
+        b_join_task(t);
     }
     if(b_error)b_fail(b_error);
     return x.i;
