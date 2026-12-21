@@ -534,5 +534,45 @@
     "name": "call_store_maybe",
     "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box,src:&Int32,flag:Bool)->Unit { if flag { dst.p=src } }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } save(&mut r,&y,true) y=2 return *r.p }\n",
     "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "unwind_field_catch",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { send(q,p.x) let n=unwrap(missing) p.x=recv(q) } catch msg { return p.x } return 42\n}\n",
+    "expected": "use of moved field p.x"
+  },
+  {
+    "name": "unwind_field_join",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { send(q,p.x) let n=unwrap(missing) p.x=recv(q) } catch msg { close(q) } return p.x\n}\n",
+    "expected": "use of moved field p.x"
+  },
+  {
+    "name": "unwind_whole",
+    "source": "fn main() -> Int32 {\n    var x=42 let q:Channel<Int32> = channel(1) let missing:Option<Int32> = none()\n    try { send(q,x) let n=unwrap(missing) x=recv(q) } catch msg { return x } return 42\n}\n",
+    "expected": "use of moved binding x"
+  },
+  {
+    "name": "unwind_branch",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { if p.y==2 { send(q,p.x) return unwrap(missing) } } catch msg { return p.x } return 42\n}\n",
+    "expected": "use of moved field p.x"
+  },
+  {
+    "name": "exit_loop_live",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    for i in 0..2 { if i==0 { send(q,p.x) break } let n=p.x } return p.x\n}\n",
+    "expected": "use of moved field p.x"
+  },
+  {
+    "name": "edge_break_loan",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { if i==0 { p=&b break } p=&c } b=4 return *p\n}\n",
+    "expected": "cannot write borrowed binding b"
+  },
+  {
+    "name": "edge_continue_loan",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..1 { if i==0 { p=&b continue } p=&c } b=4 return *p\n}\n",
+    "expected": "cannot write borrowed binding b"
+  },
+  {
+    "name": "edge_continue_back",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { b=3 let n=*p if i==0 { p=&b continue } p=&c } return 42\n}\n",
+    "expected": "cannot write borrowed binding b"
   }
 ]

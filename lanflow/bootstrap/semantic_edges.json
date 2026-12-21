@@ -598,5 +598,83 @@
     "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box,src:&Int32,flag:Bool)->Unit { if flag { dst.p=src } }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } save(&mut r,&y,true) let v=*r.p y=2 return v }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "unwind_restore",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { send(q,p.x) let n=unwrap(missing) p.x=recv(q) } catch msg { p.x=recv(q) } close(q) return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "unwind_sibling",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { send(q,p.x) return unwrap(missing) } catch msg { let n=recv(q) close(q) return n+p.y }\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_if_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    if p.y==3 { send(q,p.x) return recv(q) } close(q) return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_nested_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    if p.y==3 { send(q,p.x) if p.y==4 { return 0 } else { return recv(q) } } close(q) return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_match_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nenum Mode { Keep, Stop }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    match Mode.Keep { Mode.Stop => { send(q,p.x) return recv(q) } Mode.Keep => { close(q) } } return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_select_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    select { case a=recv(q) => { send(q,p.x) return recv(q) } default => { close(q) } } return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_catch_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2) let missing:Option<Int32> = none()\n    try { if p.y==4 { return unwrap(missing) } } catch msg { send(q,p.x) return recv(q) } close(q) return p.x+p.y\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_loop_move",
+    "source": "record Pair { x:Int32, y:Int32 }\nfn main() -> Int32 {\n    var p=Pair { x:40, y:2 } let q:Channel<Int32> =channel(2)\n    for i in 0..2 { if i==0 { send(q,p.x) break } let n=p.x } let out=recv(q) close(q) return out+2\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_if_loan",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    if c==3 { p=&b return *p } b=4 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_match_loan",
+    "source": "enum Mode { Keep, Stop }\nfn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    match Mode.Keep { Mode.Stop => { p=&b return *p } Mode.Keep => { c=1 } } b=4 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "exit_catch_loan",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a let missing:Option<Int32> = none()\n    try { if c==4 { return unwrap(missing) } } catch msg { p=&b return *p } b=4 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "edge_break_released",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { if i==0 { p=&b break } b=2 p=&c } let v=*p b=4 return v+39\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "edge_break_rebind",
+    "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { if i==0 { p=&b break } p=&c } p=&a b=1 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]
