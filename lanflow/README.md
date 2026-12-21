@@ -6,6 +6,8 @@ LanFlow 是一门静态类型语言，包含解释器、原生编译器、LLVM/W
 
 ```sh
 cmake -P bootstrap/selfhost.cmake
+# 直接由澜语生成第二、三代 LLVM IR 并验证固定点
+cmake -DDIRECT_LLVM=ON -DOUT=build/direct -P bootstrap/selfhost.cmake
 ```
 
 

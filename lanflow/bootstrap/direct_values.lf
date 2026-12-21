@@ -1,0 +1,24 @@
+record Entry { label: Text, value: Int32 }
+
+fn rename(original: Entry) -> Entry {
+    var copy = original
+    copy.label = original.label + "!"
+    return copy
+}
+
+fn main() -> Int32 {
+    let a = Entry { value: 40, label: "澜" }
+    let b = rename(a)
+    if a.label != "澜" || b.label != "澜!" { return 1 }
+    var items = [a, b]
+    items[1] = Entry { label: b.label, value: 2 }
+    var sums = Map{"total": 0}
+    for entry in items {
+        sums["total"] = sums["total"] + entry.value
+    }
+    if !map_contains(sums, "total") || sums["total"] != 42 { return 2 }
+    let raw = bytes_from_text(a.label)
+    if bytes_len(raw) != 3 || bytes_at(raw, 0) != 230 { return 3 }
+    print(b.label + int_to_text(sums["total"]))
+    return 0
+}

@@ -32,19 +32,35 @@ echo $?
 
 自举编译器以 LanFlow 编写，采用带类型标签的值和进程级内存管理。它支持本地模块、泛型函数实例化、接口方法、元组、浮点运算、闭包、基本异常处理、线程任务和通道。局部模块从导入文件所在目录解析，深度上限为 128。任务通过原生线程运行，主程序退出前等待任务结束。
 
-自举路径通过 C11 连接本机工具链。`LLVM=ON` 使用 Clang 生成 IR。Python 宿主的直接 SSA → LLVM 后端、完整包管理、Python 互操作、具名 async 函数、select、并行循环和管道调度等仍未全部迁移。只声明 stage 和 pipeline 的程序不验证调度。浮点打印使用 C 的 %g 格式。自举成功只证明编译器可重复生成自身。
+自举路径通过 C11 连接本机工具链。`LLVM=ON` 使用 Clang 生成 IR。Python 宿主的完整包管理、Python 互操作、具名 async 函数、select、并行循环和管道调度等仍未全部迁移。只声明 stage 和 pipeline 的程序不验证调度。浮点打印使用 C 的 %g 格式。自举成功只证明编译器可重复生成自身。
 
 开发时可额外运行 `python -m bootstrap.check_codegen --host-reference` 对照两条宿主 C11 路径。它不参与上述独立构建。
 
-## 直接生成 LLVM IR
+## 直接 SSA → LLVM 自举
 
-执行 `cmake -DDIRECT_LLVM=ON -P bootstrap/selfhost.cmake`。完成 C11 自举后，第三代编译器直接将 direct.lf 生成为 direct.ll。脚本检查整数与布尔 phi 节点，再用 Clang 在 O0 和 O3 编译 IR，核对输出和退出码，并测试不支持的程序是否明确报错。
+在 lanflow 目录执行以下命令。需要 CMake、C11 编译器和支持不透明指针的 Clang，已验证 Clang 20 和 LLVM-MinGW。Windows 可通过 -DCC 和 -DLL_CLANG 指定编译器路径。
 
 ```sh
-build/selfhost/lanflow-front examples/hello.lf --emit-llvm > build/selfhost/hello.ll
-clang -x ir -O3 build/selfhost/hello.ll -o build/selfhost/hello
+cmake -DDIRECT_LLVM=ON -DOUT=build/direct -P bootstrap/selfhost.cmake
 ```
 
-后端由 lanflow_front.lf 中的 llProgram 及其辅助函数实现。每个基本块记录当前变量定义，控制流图完成后补齐 phi 的前驱操作数。当前支持 Int32、Bool、Unit 返回值、标量函数与递归、条件表达式、短路、范围循环、while、do…while、break、continue 和标量打印。整数除余先扩展到 i64，零除触发 trap。输出使用本机目标，打印依赖 libc。
+种子先通过 C11 构建 stage1。从 stage1 开始，编译器直接读取 lanflow_front.lf，构造基本块、SSA 定义和 phi 节点，写出 stage2.ll。Clang 将 IR 编译为机器码，并链接一次构建的 llvm_runtime.o。stage2 和 stage3 继续执行同一过程，脚本逐字节比较 stage2.ll、stage3.ll、reproduced.ll。此过程无需 Python，第二、三代不会把编译器源码翻译为 C。运行时的 C 接口复用 lf_boot.h 的数据表示、内存管理和文件操作。
 
-此选项与 LLVM=ON 独立。编译器本身用到的 Text、Map、记录等仍需 C11 自举后端。直接后端尚不能编译编译器自身，也不会自动回退到 C。
+可单独用第三代重建编译器。在 POSIX shell 或 Git Bash 运行以下命令，Windows 可省略 -pthread。
+
+```sh
+build/direct/lanflow-front bootstrap/lanflow_front.lf --emit-llvm > build/direct/again.ll
+cmp build/direct/stage3.ll build/direct/again.ll
+clang -O2 -pthread build/direct/again.ll build/direct/llvm_runtime.o -o build/direct/again
+build/direct/again bootstrap/direct_values.lf --emit-llvm > build/direct/values.ll
+clang -O2 -pthread build/direct/values.ll build/direct/llvm_runtime.o -o build/direct/values
+build/direct/values
+```
+
+预期输出为 澜!42。llvm_runtime.o 与目标平台相关，跨平台时请重新编译。默认构建仍验证 C11 路径。LLVM=ON 控制由 Clang 将 C 转为 IR 的间接路径。
+
+### 直接后端的范围
+
+Int32、Bool 使用原生寄存器。Text、Bytes、Array、Map、记录和读取文件所需的 Result 通过指针传递。记录字段更新产生副本，数组和 Map 共享底层容器。支持函数递归、短路、条件表达式、范围和数组循环、break、continue。整数除余扩展到 i64，零除触发 trap。
+
+自举覆盖编译器自身使用的功能。直接后端尚未覆盖所有宿主特性，例如浮点、通用泛型实例化、并发、闭包、嵌套字段写入和完整异常处理。脚本会确认当前不支持的浮点用例明确失败。直接后端不会回退到 C。
