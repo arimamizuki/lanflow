@@ -65,6 +65,13 @@ def verify(fronts, cc="gcc", host_reference=False, *, install_dir=None):
             seed = regenerated
 
         rows = json.loads((HERE / "codegen_cases.json").read_text(encoding="utf8"))
+        rows.append(dict(name="uint64_max", source="""
+            fn main() -> Int32 {
+                let x: UInt64 = 18446744073709551615
+                print(x)
+                print(x + 1)
+                return 0
+            }""", stdout="18446744073709551615\n0\n", status=0))
         rows.append(dict(name="file_roundtrip", source="""
             fn main() -> Int32 {
                 let cap = file_cap()
@@ -103,7 +110,8 @@ def verify(fronts, cc="gcc", host_reference=False, *, install_dir=None):
              "cannot assign through immutable reference"),
             ("fn local() -> &Int32 { let x = 1 return &x } fn main() -> Int32 { return 0 }",
              "cannot return reference to local variable x"),
-            ("fn main() -> Int32 { let x: UInt64 = 1 print(x) return 0 }", "bootstrap backend does not support"),
+            ("fn main() -> Int32 { let x: UInt64 = 18446744073709551616 print(x) return 0 }",
+             "integer literal out of range for UInt64"),
         ]:
             path.write_bytes(source.encode())
             for exe in fronts:

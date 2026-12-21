@@ -65,7 +65,7 @@ Int32、UInt32、Bool 和 Float64 直接使用原生寄存器；纯标量与浮�
 
 直接后端已覆盖 Int32/UInt32（含十六进制字面量、无符号除余与比较、逻辑/算术移位）、Float64 运算、Char、元组、枚举匹配与比较、Bytes 比较、接口方法调用、Option 和 Result 的常用操作、问号传播、unwrap、try/catch、defer、cast（Int32/Float64）、comptime、任意嵌套记录字段与容器下标写入（保留记录写时复制和拆字段借用语义）、阻塞与非阻塞 `select` 语句及 `select(...)` 轮询、`CancelToken`/`recv_cancel`、`lock`/`unlock`、`text_split`/`text_replace`/`text_join`、`now_ms`/`sleep_ms`/`env_get` 以及 TCP 环回读写。
 
-仍有未覆盖的功能，包括 UInt8/UInt16/UInt64、`extern "C"`、Python 互操作和 async 接口方法。脚本用 UInt64 检查不支持的输入是否明确失败，并确认没有输出部分 IR。直接后端不会回退到 C。
+Phase 47 增加了 UInt8、UInt16、UInt64。C11 和直接后端均以超出 UInt64 范围的字面量检查拒绝路径，确保没有输出部分代码。直接后端不会回退到 C。`extern "C"`、Python 互操作等的边界和最新实测结果见[自举进度与交接](../docs/SELFHOST_PROGRESS.md)。
 
 取过地址的局部绑定使用稳定的存储单元，其他局部变量继续使用 SSA。字段引用通过父引用读写，数组和 Map 元素引用保存容器和索引，以便容器扩容后仍能找到元素。
 
