@@ -69,18 +69,22 @@ def invoke(cmd, cwd, timeout, *, ir=None):
     return result
 
 
+def prepare(case, work):
+    if case.source is None:
+        # Preserve sibling modules, e.g. module_main.lf imports math.lf.
+        shutil.copytree(ROOT / "examples", work / "examples",
+                        ignore=shutil.ignore_patterns("*.exe", "*.o", "*.ll", ".lanflow-cache"))
+        return Path("examples") / (case.name + ".lf")
+    src = Path("input.lf")
+    (work / src).write_bytes(case.source.encode("utf-8"))
+    return src
+
+
 def check(case, args):
     rows = []
     with tempfile.TemporaryDirectory(prefix="lf-direct-") as tmp:
         work = Path(tmp)
-        if case.source is None:
-            # Copy siblings too. module_main.lf imports math.lf relative to itself.
-            shutil.copytree(ROOT / "examples", work / "examples", ignore=shutil.ignore_patterns(
-                "*.exe", "*.o", "*.ll", ".lanflow-cache"))
-            src = Path("examples") / (case.name + ".lf")
-        else:
-            src = Path("input.lf")
-            (work / src).write_bytes(case.source.encode("utf-8"))
+        src = prepare(case, work)
         ir = work / "program.ll"
         emit = invoke([args.compiler, src, "--emit-llvm"], work, args.timeout, ir=ir)
         verify = {"reason": "not_run"}

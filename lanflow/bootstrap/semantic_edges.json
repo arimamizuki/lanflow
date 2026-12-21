@@ -1,0 +1,128 @@
+[
+  {
+    "name": "nested_option",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    defer { print(7) }\n    try {\n        defer { print(5) }\n        try {\n            defer { print(1) }\n            return unwrap(x)\n        } catch msg {\n            defer { print(3) }\n            print(2)\n        }\n        print(4)\n    } catch e { return 99 }\n    print(6)\n    return 0\n}\n",
+    "status": 0,
+    "stdout": "1\n2\n3\n4\n5\n6\n7\n"
+  },
+  {
+    "name": "catch_fails",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(3) }\n        try {\n            defer { print(1) }\n            return unwrap(x)\n        } catch e {\n            defer { print(2) }\n            return unwrap(x)\n        }\n    } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "1\n2\n3\nunwrap called on none\n"
+  },
+  {
+    "name": "cross_fn",
+    "source": "fn fail() -> Int32 {\n    let x: Option<Int32> = none()\n    defer { print(2) }\n    defer { print(1) }\n    return unwrap(x)\n}\nfn main() -> Int32 {\n    try {\n        defer { print(4) }\n        try {\n            defer { print(3) }\n            return fail()\n        } catch inner { print(inner) }\n    } catch outer { return 99 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "1\n2\n3\nunwrap called on none\n4\n"
+  },
+  {
+    "name": "cleanup_catches",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(2) }\n        defer {\n            try { print(unwrap(x)) }\n            catch inner { print(1) }\n        }\n        return unwrap(x)\n    } catch outer { print(outer) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "1\n2\nunwrap called on none\n"
+  },
+  {
+    "name": "cleanup_throws",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(1) }\n        defer { print(unwrap(x)) }\n        return unwrap(x)\n    } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\n"
+  },
+  {
+    "name": "outer_cleanup_on_return",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(unwrap(x)) }\n        try { return 1 } catch inner { print(\"inner\") }\n    } catch outer { print(\"outer\") }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "outer\n"
+  },
+  {
+    "name": "cleanup_replaces",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    let y: Result<Int32, Text> = err(\"cleanup\")\n    try {\n        defer { print(unwrap(y)) }\n        return unwrap(x)\n    } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: cleanup\n"
+  },
+  {
+    "name": "question_cleanup",
+    "source": "fn propagate(out: &mut Array<Int32>) -> Result<Int32, Text> {\n    let bad: Result<Int32, Text> = err(\"early\")\n    defer { out[0] = 1 }\n    let value = bad?\n    return ok(value)\n}\nfn main() -> Int32 {\n    var out = [0]\n    let result = propagate(&mut out)\n    print(out[0])\n    if is_ok(result) { return 1 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "1\n"
+  },
+  {
+    "name": "same_scope",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(3) }\n        if true {\n            defer { print(9) }\n            defer { print(1) print(unwrap(x)) }\n            return unwrap(x)\n        }\n    } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "1\n3\nunwrap called on none\n"
+  },
+  {
+    "name": "nested_reuse",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        defer { print(1) }\n        defer { defer { print(2) } print(3) }\n        if false { return 12 }\n        return unwrap(x)\n    } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "3\n2\n1\nunwrap called on none\n"
+  },
+  {
+    "name": "result_only",
+    "source": "fn main() -> Int32 {\n    let r: Result<Int32,Text> = err(\"unwrap called on none\")\n    try { return unwrap(r) } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: unwrap called on none\n"
+  },
+  {
+    "name": "result_int",
+    "source": "fn main() -> Int32 {\n    let r: Result<Int32,Int32> = err(-7)\n    try { return unwrap(r) } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: -7\n"
+  },
+  {
+    "name": "result_bool",
+    "source": "fn main() -> Int32 {\n    let r: Result<Int32,Bool> = err(true)\n    try { return unwrap(r) } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: True\n"
+  },
+  {
+    "name": "outer_catch_binding",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    let msg = \"outside\"\n    defer { print(msg) }\n    try { return unwrap(x) }\n    catch msg { return 42 }\n}\n",
+    "status": 42,
+    "stdout": "outside\n"
+  },
+  {
+    "name": "handler_on_break",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        while true {\n            defer { print(unwrap(x)) }\n            try { break } catch inner { print(\"inner\") }\n        }\n    } catch outer { print(\"outer\") }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "outer\n"
+  },
+  {
+    "name": "nested_result",
+    "source": "fn main() -> Int32 {\n    let a: Option<Int32> = none()\n    let b: Result<Int32,Text> = err(\"missing\")\n    var n = 0\n    try {\n        try { n = unwrap(a) }\n        catch inner { print(inner) n = 39 }\n        n = unwrap(b)\n        n = 0\n    } catch outer { print(outer) n = n+3 }\n    return n\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\nunwrap called on err: missing\n"
+  },
+  {
+    "name": "handler_on_continue",
+    "source": "fn main() -> Int32 {\n    let x: Option<Int32> = none()\n    try {\n        for i in 0..2 {\n            defer { print(unwrap(x)) }\n            try { continue } catch inner { print(\"inner\") }\n        }\n    } catch outer { print(\"outer\") }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "outer\n"
+  },
+  {
+    "name": "enum_nested",
+    "source": "record P { x: Int32 }\nenum E { Point(P), Values(Array<Int32>), Scale(Float64) }\nfn main() -> Int32 {\n    if E.Point(P { x: 1 }) == E.Point(P { x: 2 }) { return 1 }\n    if E.Values([1,2]) == E.Values([1,3]) { return 2 }\n    if E.Values([1,2]) != E.Values([1,2]) { return 3 }\n    if E.Scale(1.5) == E.Scale(1.25) { return 4 }\n    if E.Scale(-0.0) != E.Scale(0.0) { return 5 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "order",
+    "source": "fn mark(x: Int32) -> Int32 { print(x) return x }\nfn pair(a: Int32, b: Int32) -> Int32 { return a*10+b }\nfn main() -> Int32 { return pair(mark(4),mark(2)) }\n",
+    "status": 42,
+    "stdout": "4\n2\n"
+  },
+  {
+    "name": "unsigned_boundary",
+    "source": "fn main() -> Int32 {\n    let u: UInt32 = 4294967295\n    if u + 1 != 0 || u >> 32 != u || u << 33 != 4294967294 { return 1 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "sat_and_divrem",
+    "source": "fn main() -> Int32 {\n    if (2147483648.0 as Int32) != 2147483647 || ((-3.75) as Int32) != -3 { return 1 }\n    if -7 / 3 != -2 || -7 % 3 != -1 { return 2 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": ""
+  }
+]

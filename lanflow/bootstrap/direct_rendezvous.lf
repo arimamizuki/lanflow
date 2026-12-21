@@ -1,0 +1,61 @@
+// Both senders can win. A completed handoff consumes the offer exactly once.
+fn main() -> Int32 {
+    let a: Channel<Int32> = channel(0)
+    let b: Channel<Int32> = channel(0)
+    let cancelNow = cancel_token()
+    cancel(cancelNow)
+    if is_some(recv_cancel(a, cancelNow)) { return 1 }
+    var value = 0
+    select {
+        case n = recv(a) => { value = n }
+        default => { value = 1 }
+    }
+    if value != 1 { return 2 }
+    let done = atomic(0)
+    spawn { send(a, 42) atomic_store(done, 1) }
+    // Poll without registering a blocking receiver. A sender must be visible
+    // to select, but cannot finish until somebody takes its value.
+    sleep_ms(1)
+    if atomic_load(done) != 0 { return 3 }
+    var attempts = 0
+    while attempts < 200 {
+        let maybe = select(a)
+        if is_some(maybe) { value = unwrap(maybe) break }
+        sleep_ms(1)
+        attempts = attempts + 1
+    }
+    if attempts == 200 {
+        let unblock = recv(a)
+        if unblock != 42 { return 4 }
+        return 5
+    }
+    if value != 42 { return 6 }
+    spawn { for i in 0..32 { send(a, i) } }
+    spawn { for j in 0..32 { send(b, j) } }
+    var left = 0
+    var right = 0
+    var error = 0
+    for k in 0..64 {
+        select {
+            case x = recv(a) => {
+                if x < left { error = 7 }
+                if x > left { error = 8 }
+                left = left + 1
+            }
+            case y = recv(b) => {
+                if y < right { error = 7 }
+                if y > right { error = 8 }
+                right = right + 1
+            }
+        }
+    }
+    if error != 0 { return error }
+    if left != 32 || right != 32 { return 9 }
+    close(a)
+    close(b)
+    let token = cancel_token()
+    if is_some(recv_cancel(b, token)) { return 10 }
+    if is_some(select([a,b])) { return 11 }
+    print(42)
+    return 0
+}

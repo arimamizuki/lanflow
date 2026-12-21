@@ -5,6 +5,73 @@ fn failWithCleanup(out: &mut Array<Int32>) -> Int32 {
     let empty: Option<Int32> = none()
     return unwrap(empty)
 }
+
+// The inner try has already been left when the outer cleanup fails.
+fn outerCleanup() -> Int32 {
+    let empty: Option<Int32> = none()
+    var calls = 0
+    try {
+        defer { calls = calls + 1 calls = unwrap(empty) }
+        try { return 2 } catch inner { calls = 99 }
+    } catch outer {
+        if outer == "unwrap called on none" { return calls }
+    }
+    return 0
+}
+
+// A second error interrupts this block's cleanup, but not its parent's.
+fn cleanupError() -> Int32 {
+    let empty: Option<Int32> = none()
+    let bad: Result<Int32, Text> = err("cleanup")
+    var trace = 0
+    try {
+        defer { trace = trace * 10 + 2 }
+        if true {
+            defer { trace = 99 }
+            defer { trace = 1 trace = unwrap(bad) }
+            return unwrap(empty)
+        }
+    } catch msg {
+        if msg == "unwrap called on err: cleanup" { return trace }
+    }
+    return 0
+}
+
+// Emitting the return in one branch must not overwrite another branch's defer.
+fn nestedCleanup(early: Bool) -> Int32 {
+    let empty: Option<Int32> = none()
+    var trace = 0
+    try {
+        defer { trace = trace * 10 + 3 }
+        defer {
+            defer { trace = trace * 10 + 2 }
+            try { trace = unwrap(empty) } catch inner { trace = 1 }
+        }
+        if early { return 7 }
+        return unwrap(empty)
+    } catch outer {
+        if outer == "unwrap called on none" { return trace }
+    }
+    return 0
+}
+
+fn propagate(out: &mut Array<Int32>) -> Result<Int32, Text> {
+    let bad: Result<Int32, Text> = err("early")
+    defer { out[0] = 1 }
+    let value = bad?
+    return ok(value)
+}
+
+fn shadowedCatch(out: &mut Array<Int32>) -> Int32 {
+    let msg = "outside"
+    let bad: Result<Int32, Int32> = err(-7)
+    defer { if msg == "outside" { out[0] = 2 } }
+    try { return unwrap(bad) } catch msg {
+        if msg == "unwrap called on err: -7" { return 42 }
+    }
+    return 0
+}
+
 fn main() -> Int32 {
     if Measure.Num(1) == Measure.Num(2) { return 1 }
     if Measure.Label("a") == Measure.Label("b") { return 2 }
@@ -21,6 +88,12 @@ fn main() -> Int32 {
     if (2147483648.0 as Int32) != 2147483647 { return 6 }
     if ((-2147483649.0) as Int32) != (-2147483647 - 1) { return 7 }
     if ((-3.75) as Int32) != -3 { return 8 }
+    if outerCleanup() != 1 { return 9 }
+    if cleanupError() != 12 { return 10 }
+    if nestedCleanup(false) != 123 || nestedCleanup(true) != 7 { return 11 }
+    let failed = propagate(&mut out)
+    if is_ok(failed) || out[0] != 1 { return 12 }
+    if shadowedCatch(&mut out) != 42 || out[0] != 2 { return 13 }
     print(42)
     return 0
 }
