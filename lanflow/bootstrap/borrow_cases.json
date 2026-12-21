@@ -94,5 +94,47 @@
     "source": "fn bad() -> &Int32 { return &1 }\nfn main() -> Int32 { return 0 }",
     "expected": "cannot return reference to temporary value",
     "origin": "test_lanflow.py"
+  },
+  {
+    "name": "local_generic_borrow_closure",
+    "source": "fn read<T>(x: T) -> T {\n    let r = &x\n    let f = fn() -> T { return *r }\n    return f()\n}\nfn main() -> Int32 {\n    print(read(\"ok\"))\n    return read(42)\n}\n",
+    "expected": "ok",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "release_after_closure_use",
+    "source": "fn main() -> Int32 { var x = 41 let r = &x let f = fn() -> Int32 { return *r } let v = f() x = v+1 return x }",
+    "expected": "ok",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "write_before_closure_use",
+    "source": "fn main() -> Int32 { var x = 1 let r = &x let f = fn() -> Int32 { return *r } x = 42 return f() }",
+    "expected": "cannot write borrowed binding x",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "escape_generic_borrow_closure",
+    "source": "fn bad<T>(x: T) -> Fn<T> { let r = &x return fn() -> T { return *r } } fn main() -> Int32 { let f = bad(42) return f() }",
+    "expected": "cannot return closure capturing borrowed binding x",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "escape_named_borrow_closure",
+    "source": "fn bad() -> Fn<Int32> { let x = 1 let r = &x let f = fn() -> Int32 { return *r } return f } fn main() -> Int32 { return 0 }",
+    "expected": "cannot return closure capturing borrowed binding x",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "async_local_reference",
+    "source": "fn main() -> Int32 { var x = 5 let r = &mut x let f = async { return *r } return await f }",
+    "expected": "cannot capture borrowed binding r in async",
+    "origin": "Phase 46"
+  },
+  {
+    "name": "spawn_local_reference",
+    "source": "fn main() -> Int32 { let x = 5 let r = &x spawn { print(*r) } return 0 }",
+    "expected": "cannot capture borrowed binding r in spawn",
+    "origin": "Phase 46"
   }
 ]
