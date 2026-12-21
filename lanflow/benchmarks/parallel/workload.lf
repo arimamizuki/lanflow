@@ -1,0 +1,66 @@
+// The runner replaces the two worker-count literals and removes "parallel"
+// for the sequential control. Each process runs a single workload.
+extern "C" fn measure_begin(mode: Int32, sample: Int32, lanes: Int32) -> Unit
+extern "C" fn mark_start(i: Int32) -> Unit
+extern "C" fn mark_send(i: Int32) -> Unit
+extern "C" fn mark_received(i: Int32) -> Unit
+extern "C" fn measure_end(check: Int32) -> Unit
+
+fn tile(i: Int32, uneven: Bool) -> Int32 {
+    var steps = 8192
+    if uneven {
+        steps = 1024
+        if i < 256 { steps = 59392 }
+    }
+    var x = (i+1) as UInt32
+    for j in 0..steps {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+    }
+    return (x & 32767) as Int32
+}
+
+fn main() -> Int32 {
+    let args = program_args()
+    if len(args) != 1 { return 2 }
+    let mode = text_byte_at(args[0],0)-48
+    if mode < 0 || mode > 4 { return 2 }
+    let lanes = 4
+    var units = 2048
+    if mode == 2 { units = 65536 }
+    if mode == 3 { units = lanes }
+    var samples = 8
+    if mode == 3 { samples = 101 }
+    for k in 0..samples {
+        let sum = atomic(0)
+        if mode == 4 {
+            let q: Channel<Int32> = channel(32)
+            measure_begin(mode,k,lanes)
+            let task = async {
+                var value = 0
+                for j in 0..8192 {
+                    let received = recv(q)
+                    mark_received(received)
+                    value = value+received
+                }
+                return value
+            }
+            for j in 0..8192 {
+                mark_send(j)
+                send(q,j)
+            }
+            close(q)
+            measure_end(await task)
+        } else {
+            measure_begin(mode,k,lanes)
+            parallel(4) for i in 0..units {
+                if mode == 3 { mark_start(i) }
+                else if mode == 2 { atomic_add(sum,1) }
+                else { atomic_add(sum,tile(i,mode == 1)) }
+            }
+            measure_end(atomic_load(sum))
+        }
+    }
+    return 0
+}
