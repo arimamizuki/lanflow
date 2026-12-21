@@ -29,6 +29,7 @@ def main():
     if not args.cc or not args.clang or args.timeout <= 0:
         p.error("need a C compiler, clang and a positive timeout")
     outputs = {"ffi_scalars": "-42\n", "ffi_text": "null Text from C\ninvalid UTF-8\ncopy\n"}
+    outputs["ffi_records"] = ""
     negatives = {
         "reserved": ('extern "C" fn printf(x: Int32) -> Int32', "direct LLVM: conflicting C symbol printf"),
         "stdlib": ('extern "C" fn lfcore_contains(x: Int32) -> Int32',
@@ -37,8 +38,12 @@ def main():
         "char": ('extern "C" fn take(x: Char) -> Int32', "direct LLVM: unsupported C ABI type Char"),
         "array": ('extern "C" fn take(x: Array<Int32>) -> Int32',
                   "extern take parameter x has non-FFI type Array<Int32>"),
-        "record": ('record R { value: Int32 }\nextern "C" fn take(x: R) -> Int32',
+        "record": ('record R { value: Text }\nextern "C" fn take(x: R) -> Int32',
                    "extern take parameter x has non-FFI type R"),
+        "large": ('record R { x: Int32, y: Int32, z: Int32 }\nextern "C" fn take() -> R',
+                  "extern take returns non-FFI type R"),
+        "odd": ('record R { x: UInt8, y: UInt8, z: UInt8 }\nextern "C" fn take(x: R) -> Int32',
+                "extern take parameter x has non-FFI type R"),
     }
     rows, diagnostics = [], []
     with tempfile.TemporaryDirectory(prefix="lf-abi-") as folder:

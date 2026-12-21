@@ -1,0 +1,30 @@
+record Point { x: Int32, y: Int32 }
+record Frame { kind: UInt8, count: UInt16, id: UInt32 }
+record Small { lo: UInt8, hi: UInt8 }
+record Single { byte: UInt8 }
+record Wide { value: UInt64 }
+record TwoWords { x: UInt16, y: UInt16 }
+extern "C" fn bridge_point(a: Point, b: Point) -> Point
+extern "C" fn bridge_frame(f: Frame) -> Frame
+extern "C" fn bridge_small(s: Small) -> Small
+extern "C" fn bridge_single(s: Single) -> Single
+extern "C" fn bridge_full(s: Wide) -> Wide
+extern "C" fn bridge_words(s: TwoWords) -> TwoWords
+fn main() -> Int32 {
+    let a = Point { x: -45, y: 41 }
+    let b = bridge_point(a, Point { x: 1, y: -3 })
+    if b.x != 42 || b.y != -48 || a.x != -45 { return 1 }
+    let max: UInt32 = 4294967295
+    let count: UInt16 = 65535
+    let byte: UInt8 = 255
+    let high: UInt64 = 18446744073709551615
+    let f = bridge_frame(Frame { kind: byte, count: count, id: max })
+    if f.kind != 1 || f.count != 32769 || f.id != 2147483648 { return 2 }
+    let pair = bridge_small(Small { lo: 2, hi: byte })
+    if pair.lo != byte || pair.hi != 2 { return 3 }
+    if bridge_single(Single { byte: byte }).byte != 0 { return 4 }
+    if bridge_full(Wide { value: high }).value != 42 { return 5 }
+    let words = bridge_words(TwoWords { x: count, y: 1 })
+    if words.x != 1 || words.y != count { return 6 }
+    return b.x
+}

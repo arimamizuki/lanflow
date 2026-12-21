@@ -5,6 +5,25 @@
 #include <stddef.h>
 #include <string.h>
 
+typedef struct { int32_t x, y; } Point;
+typedef struct { uint8_t kind; uint16_t count; uint32_t id; } Frame;
+typedef struct { uint8_t lo, hi; } Small;
+typedef struct { uint8_t byte; } Single;
+typedef struct { uint64_t value; } Wide;
+typedef struct { uint16_t x, y; } TwoWords;
+_Static_assert(sizeof(Point)==8 && offsetof(Point,y)==4, "point layout");
+_Static_assert(sizeof(Frame)==8 && offsetof(Frame,count)==2 && offsetof(Frame,id)==4, "frame layout");
+_Static_assert(sizeof(Single)==1 && sizeof(Small)==2 && sizeof(TwoWords)==4 && sizeof(Wide)==8, "widths");
+Point bridge_point(Point a, Point b) { return (Point){a.y+b.x,a.x+b.y}; }
+Frame bridge_frame(Frame f) {
+    if (f.kind!=255 || f.count!=65535 || f.id!=UINT32_MAX) return (Frame){0};
+    return (Frame){1,32769,UINT32_C(2147483648)};
+}
+Small bridge_small(Small s) { return (Small){s.hi,s.lo}; }
+Single bridge_single(Single s) { return (Single){(uint8_t)(s.byte+1)}; }
+Wide bridge_full(Wide s) { return (Wide){s.value+43}; }
+TwoWords bridge_words(TwoWords s) { return (TwoWords){s.y,s.x}; }
+
 _Static_assert(sizeof(int32_t)==4 && sizeof(uint64_t)==8 && sizeof(double)==8, "scalar ABI");
 _Static_assert(sizeof(bool)==1 && sizeof(uint16_t)==2, "narrow scalar ABI");
 
