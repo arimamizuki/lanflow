@@ -98,6 +98,8 @@ jobs:
           python -m bootstrap.check_projects --build build/selfhost --output build/proof/projects.json
           cmake -DBUILD=build/selfhost "-DWORK=$RUNNER_TEMP/lanflow outside" -P bootstrap/check_offline.cmake
           cp "$RUNNER_TEMP/lanflow outside/transcript.log" build/proof/offline.log
+          cmake -DBUILD=build/selfhost "-DWORK=$RUNNER_TEMP/lanflow rebuild" "-DLL_CLANG=$(command -v clang)" -P bootstrap/check_native.cmake
+          cp "$RUNNER_TEMP/lanflow rebuild/transcript.log" build/proof/native.log
           python -m bootstrap.check_modules --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --output build/proof/modules.json
       - name: Full direct matrix
