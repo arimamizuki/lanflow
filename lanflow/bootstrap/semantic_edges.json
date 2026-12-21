@@ -532,5 +532,53 @@
     "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) match w { Wrap.R(r) => { p=r } Wrap.Number(n) => { p=&z } } x=4 return *p\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "call_store_live",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } put(&mut r,&y) let v=*r.p y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_read_only",
+    "source": "record Box { p: &Int32 }\nfn read(dst:&mut Box, other:&Int32) -> Int32 { return *other }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=read(&mut r,&y) y=4 return z + *r.p - 1 }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_store_map_read",
+    "source": "fn put(dst:&mut Map<Int32,&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=Map{0:&x} put(&mut a,&y) let v=*a[0] y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_store_array_read",
+    "source": "fn put(dst:&mut Array<&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=[&x] put(&mut a,&y) let v=*a[0] y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_store_alias_read",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let q=&mut r put(q,&y) let v=*r.p y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_store_forward_read",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn relay(dst:&mut Box, v:&Int32) -> Unit { put(dst,v) }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } relay(&mut r,&y) let v=*r.p y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_store_later_read",
+    "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box, val:&Int32) -> Int32 { dst.p=val return 42 }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=save(&mut r,&y) let v=*r.p y=4 return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_write_released",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } put(&mut r,&y) y=4 return y+38 }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

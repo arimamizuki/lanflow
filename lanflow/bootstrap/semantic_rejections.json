@@ -459,5 +459,65 @@
     "name": "flow_enum_send",
     "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let ch: Channel<Wrap> = channel(1) let w=Wrap.R(&y) send(ch,w) return 0\n}\n",
     "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "call_store_write",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } put(&mut r,&y) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_alias",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let q=&mut r put(q,&y) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_forward",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn relay(dst:&mut Box, v:&Int32) -> Unit { put(dst,v) }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } relay(&mut r,&y) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_local_alias",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn relay(dst:&mut Box) -> Unit { var z=42 put(dst,&z) }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } relay(&mut r) return *r.p }\n",
+    "expected": "cannot store borrowed value through unresolved reference"
+  },
+  {
+    "name": "call_store_array",
+    "source": "fn put(dst:&mut Array<&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=[&x] put(&mut a,&y) y=4 return *a[0] }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_map",
+    "source": "fn put(dst:&mut Map<Int32,&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=Map{0:&x} put(&mut a,&y) y=4 return *a[0] }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_later",
+    "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box, val:&Int32) -> Int32 { dst.p=val return 42 }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=save(&mut r,&y) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_temporary",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } put(&mut r,&(y+1)) return *r.p }\n",
+    "expected": "cannot store reference to temporary value"
+  },
+  {
+    "name": "call_store_escape",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn save(x:&Int32) -> &Int32 { var y=42 var r=Box { p:x } put(&mut r,&y) return r.p }\nfn main() -> Int32 {return 42}\n",
+    "expected": "cannot return reference to local variable y"
+  },
+  {
+    "name": "call_store_local_let",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=&y put(&mut r,z) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_sub",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nrecord Env { inner:Box, n:Int32 }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } var env=Env { inner:r, n:0 } put(&mut env.inner,&y) y=4 return *env.inner.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_nested",
+    "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box, val:&Int32) -> Int32 { dst.p=val return 42 }\nfn use(k:Int32) -> Int32 {return k}\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=use(save(&mut r,&y)) y=4 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
   }
 ]

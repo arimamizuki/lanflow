@@ -22,6 +22,8 @@ EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
     "move_cycle_break", "move_cycle_fresh_local", "move_cycle_continue_restored", "move_cycle_write_first",
     "flow_match_released", "flow_select_released", "flow_catch_released", "flow_enum_read",
     "flow_enum_scalar", "flow_enum_unwrap",
+    "call_store_live", "call_read_only", "call_store_map_read", "call_store_array_read",
+    "call_store_alias_read", "call_store_forward_read", "call_store_later_read", "call_write_released",
 ])
 def test_valid_loans(name, capsys):
     case = EDGES[name]
