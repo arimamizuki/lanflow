@@ -95,6 +95,25 @@ fn loanAccess(c: Checker, l: Loans, owner: Text, path: Text, action: Text) -> Un
     }
 }
 fn inferred(c: Checker, n: Int32) -> Text { return fact(c, "ty" + int_to_text(n)) }
+fn carriesLoan(c: Checker, ty: Text, seen: Text) -> Bool {
+    if isRef(ty) { return true }
+    let base = baseType(ty)
+    if base == "Fn" || base == "Channel" || base == "Future" { return false }
+    for i in 0..typeCount(ty) {
+        if carriesLoan(c,typeArg(ty,i),seen) { return true }
+    }
+    let recordId = number(c,"record:"+base)
+    if recordId == 0 || text_contains(seen," "+base+" ") { return false }
+    var f = child(c,child(c,recordId,2),0)
+    while f != 0 {
+        if carriesLoan(c,typeAt(c,f,2),seen+base+" ") { return true }
+        f = sibling(c,f)
+    }
+    return false
+}
+fn loanCarrier(c: Checker, ty: Text) -> Bool {
+    return carriesLoan(c,ty," ")
+}
 // A reference captured by a local closure must stay live through the last
 // use of that closure. Do not let the reference leave its owner via a task.
 fn captureLoans(c: Checker, l: Loans, n: Int32, initial: Loans, mode: Text) -> Loans {
@@ -144,6 +163,19 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
             if l.refs[i] == c.words[a] { out = loanAdd(out, "", l.roots[i], l.paths[i], force || l.exclusive[i]) }
             i = l.next[i]
         }
+    } else if kind == "ArrayLiteral" || kind == "TupleLiteral" || kind == "RecordLiteral" || kind == "MapLiteral" {
+        var members = a
+        if kind == "RecordLiteral" { members = b }
+        var item = child(c,members,0)
+        while item != 0 {
+            if kind == "MapLiteral" { out = origins(c,l,child(c,item,0),out,force) }
+            var value = item
+            if kind == "MapLiteral" || kind == "RecordLiteral" { value = child(c,item,1) }
+            out = origins(c,l,value,out,force)
+            item = sibling(c,item)
+        }
+    } else if (kind == "FieldExpr" || kind == "IndexExpr") && loanCarrier(c,inferred(c,n)) {
+        out = origins(c,l,a,out,force)
     } else if kind == "IfExpr" {
         out = origins(c, l, b, out, force)
         out = origins(c, l, child(c, n, 3), out, force)
@@ -153,7 +185,7 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
             out = origins(c, l, child(c, arm, 2), out, force)
             arm = sibling(c, arm)
         }
-    } else if kind == "CallExpr" && isRef(inferred(c, n)) {
+    } else if kind == "CallExpr" && loanCarrier(c,inferred(c,n)) {
         var arg = child(c, b, 0)
         while arg != 0 {
             out = origins(c, l, arg, out, force || baseType(inferred(c, n)) == "MutRef")
@@ -176,9 +208,9 @@ fn loanFilter(c: Checker, l: Loans, removeName: Text, prefix: Text, point: Int32
     return out
 }
 fn registerLoans(c: Checker, l: Loans, list: Loans, name: Text, replace: Bool, sequential: Bool) -> Loans {
-    if list.head == 0 { return l }
     var out = l
     if replace { out = loanFilter(c, l, name, "", 0) }
+    if list.head == 0 { return out }
     var prior = out
     var i = list.head
     while i != 0 {
@@ -203,8 +235,8 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
     let b = child(c, n, 2)
     if escape {
         if kind == "LambdaExpr" { captureLoans(c,l,n,l,"return") return }
-        if kind == "DerefExpr" || (kind == "CallExpr" && !l.returnsRef) { return }
-        if (kind == "FieldExpr" || kind == "IndexExpr") && !l.returnsRef && !isRef(inferred(c, n)) { return }
+        if kind == "DerefExpr" { return }
+        if (kind == "CallExpr" || kind == "FieldExpr" || kind == "IndexExpr") && !l.returnsRef && !loanCarrier(c,inferred(c,n)) { return }
         if kind == "BorrowExpr" { let p = placeOf(c, l, a, false) escapeLoan(c, l, p.owner) return }
         if kind == "NameExpr" {
             var i = l.head
@@ -221,6 +253,27 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
         if kind == "AsyncExpr" { captureLoans(c,l,n,l,"async") }
         if kind == "NameExpr" { loanAccess(c, l, c.words[a], "", "read") return }
         if kind == "BorrowExpr" && allow { return }
+        if kind == "ArrayLiteral" || kind == "TupleLiteral" || kind == "MapLiteral" || kind == "RecordLiteral" {
+            var members = a
+            if kind == "RecordLiteral" { members = b }
+            var item = child(c,members,0)
+            var combined = l
+            var empty = l
+            empty.head = 0
+            while item != 0 {
+                if kind == "MapLiteral" {
+                    let key = child(c,item,0)
+                    loanExpr(c,combined,key,true,false)
+                    combined = registerLoans(c,combined,origins(c,l,key,empty,false),"#member",false,false)
+                }
+                var value = item
+                if kind == "MapLiteral" || kind == "RecordLiteral" { value = child(c,item,1) }
+                loanExpr(c,combined,value,true,false)
+                combined = registerLoans(c,combined,origins(c,l,value,empty,false),"#member",false,false)
+                item = sibling(c,item)
+            }
+            return
+        }
         if kind == "DerefExpr" || kind == "FieldExpr" {
             if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 {
                 loanAccess(c,l,atom(c,a,1),"","read")
@@ -303,6 +356,12 @@ fn joinLoans(initial: Loans, left: Loans, right: Loans) -> Loans {
     }
     return joined
 }
+fn loanCount(l: Loans) -> Int32 {
+    var count = 0
+    var i = l.head
+    while i != 0 { count = count+1 i = l.next[i] }
+    return count
+}
 fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
     if c.trace { visitSite(c,n) }
     let kind = tag(c, n)
@@ -365,8 +424,23 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
             arm = sibling(c, arm)
         }
     }
-    var after = c.jump[n]
-    if kind == "WhileStmt" || kind == "DoWhileStmt" || kind == "ForStmt" { after = n }
+    if kind == "WhileStmt" || kind == "DoWhileStmt" || kind == "ForStmt" {
+        var body = b
+        if kind == "DoWhileStmt" { body = a }
+        if kind == "ForStmt" { body = d }
+        var inputs = joinLoans(l,l,l)
+        while c.facts["!"] == "" {
+            let result = loanBlock(c,inputs,body,live,n)
+            let joined = joinLoans(inputs,inputs,result)
+            // The union retains previous origins and removes duplicates.
+            if loanCount(joined) == loanCount(inputs) { return joined }
+            inputs = joined
+            if kind == "WhileStmt" { loanExpr(c,inputs,a,false,false) }
+            if kind == "DoWhileStmt" { loanExpr(c,inputs,b,false,false) }
+        }
+        return inputs
+    }
+    let after = c.jump[n]
     for i in 1..4 {
         let body = child(c, n, i)
         if tag(c, body) == "Block" { loanBlock(c, l, body,live,after) }

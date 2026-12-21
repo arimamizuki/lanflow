@@ -817,7 +817,7 @@ fn simpleCall(c: Checker, name: Text, sig: Text, args: Int32) -> Text {
         if name == "send" || name == "atomic_store" || name == "mutex_set" { requireType(c, inner, second) }
     }
     let sent = child(c, args, 1)
-    if name == "send" && isRef(second) { return reject(c,"cannot send borrowed value") }
+    if name == "send" && loanCarrier(c,second) { return reject(c,"cannot send borrowed value") }
     if name == "send" && tag(c, sent) == "NameExpr" {
         let key = lookup(c, atom(c, sent, 1))
         moveKey(c, key)
@@ -864,7 +864,7 @@ fn declaredCall(c: Checker, decl: Int32, args: Int32, receiver: Text) -> Text {
                 let formal = typeAt(c, child(c, params, i + skip), 2)
                 let actual = inferNode(c, arg, subst(formal, mapping))
                 unify(c, formal, actual, generics, mapping)
-                if delayed && isRef(actual) { return reject(c, "cannot pass borrowed value to async call") }
+                if delayed && loanCarrier(c,actual) { return reject(c, "cannot pass borrowed value to async call") }
             }
         }
     }

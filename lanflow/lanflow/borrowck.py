@@ -10,7 +10,7 @@ from .ast import (BorrowExpr, DerefExpr, DerefAssignStmt, NameExpr, FieldExpr,
                   IndexAssignStmt, ReturnStmt, ExprStmt, CallExpr, Block,
                   IfStmt, IfExpr, WhileStmt, DoWhileStmt, ForStmt, MatchStmt,
                   MatchExpr, DeferStmt, TryCatchStmt, SelectStmt, SpawnStmt, Program,
-                  LambdaExpr, AsyncExpr)
+                  LambdaExpr, AsyncExpr, ArrayLiteral, TupleLiteral, RecordLiteral, MapLiteral)
 from .errors import LanFlowError
 
 
@@ -40,6 +40,7 @@ class _Borrow:
 class Borrowck:
     def check(self, program: Program) -> OwnershipFacts:
         self._aliases = {a.name: a.target for a in getattr(program, "type_aliases", [])}
+        self._records = {r.name:r for r in program.records}
         facts = OwnershipFacts({}, [])
         for fn in program.functions:
             self._function(fn, facts)
@@ -58,6 +59,23 @@ class Borrowck:
         if type_name.name in self._aliases and type_name.name not in seen:
             return self._resolve_type_name(self._aliases[type_name.name], seen | {type_name.name})
         return type_name.name
+
+    def _contains_reference(self, ty, seen=frozenset()):
+        if ty is None:
+            return False
+        name = ty.name
+        if name in {"Ref", "MutRef"}:
+            return True
+        if name in {"Fn","Channel","Future"}:
+            return False
+        if any(self._contains_reference(t,seen) for t in getattr(ty,"args",())):
+            return True
+        if name in seen:
+            return False
+        if name in self._aliases:
+            return self._contains_reference(self._aliases[name],seen|{name})
+        rec = self._records.get(name)
+        return bool(rec and any(self._contains_reference(f.type_name,seen|{name}) for f in rec.fields))
 
     def _function(self, fn, facts, name=None):
         name = name or fn.name
@@ -95,10 +113,10 @@ class Borrowck:
 
     def _register_derived_borrows(self, ref_name: str, expr, params, active, records, facts, replace: bool = False) -> bool:
         origins = self._extract_borrow_origins(expr, active, params)
-        if not origins:
-            return False
         if replace:
             active.pop(ref_name, None)
+        if not origins:
+            return False
         created: list[_Borrow] = []
         for owner, path, mutable, origin_local, span in origins:
             self._check_conflict(owner, path, mutable, span, active, facts)
@@ -122,6 +140,12 @@ class Borrowck:
             return [(eff_owner, path if owner else (), expr.mutable, (owner is None) or (owner not in params), expr.span)]
         if isinstance(expr, NameExpr) and expr.name in active:
             return [(b.owner, b.path, b.mutable, b.origin_local, expr.span) for b in active[expr.name]]
+        if isinstance(expr, (ArrayLiteral, TupleLiteral, MapLiteral, RecordLiteral)):
+            return [entry for value in self._direct_expr_children(expr)
+                    for entry in self._extract_borrow_origins(value, active, params)]
+        if isinstance(expr, (FieldExpr, IndexExpr)) and self._contains_reference(getattr(expr,"inferred_type",None)):
+            base = expr.target if isinstance(expr, FieldExpr) else expr.collection
+            return self._extract_borrow_origins(base, active, params)
         if isinstance(expr, IfExpr):
             return (
                 self._extract_borrow_origins(expr.then_expr, active, params)
@@ -134,7 +158,7 @@ class Borrowck:
             return out
         if isinstance(expr, CallExpr):
             inf = getattr(expr, "inferred_type", None)
-            if inf is not None and inf.name in {"Ref", "MutRef"}:
+            if self._contains_reference(inf):
                 out = []
                 for arg in expr.arguments:
                     for owner, path, is_mut, origin_local, span in self._extract_borrow_origins(arg, active, params):
@@ -216,6 +240,22 @@ class Borrowck:
             self._check_expr(cond_expr, active, facts)
         if isinstance(stmt, (WhileStmt, DoWhileStmt, ForStmt)):
             live_out = live_out | (self._names(stmt) & active.keys())
+            # Merge the zero-trip path and all back edges. Recheck the body
+            # with new origins until the set of possible loans stops growing.
+            while True:
+                branch = {key:list(entries) for key,entries in active.items()}
+                self._block(stmt.body, branch, records, facts, fn_name, return_name, params, live_out)
+                changed = False
+                for key in active.keys() & live_out:
+                    for loan in branch.get(key, ()):
+                        if loan not in active[key]:
+                            active[key].append(loan)
+                            changed = True
+                if not changed or facts.violations:
+                    return
+                if isinstance(stmt, (WhileStmt, DoWhileStmt)):
+                    for cond_expr in self._stmt_header_exprs(stmt):
+                        self._check_expr(cond_expr, active, facts)
         exits = []
         for child in self._child_blocks(stmt):
             branch = {key: list(entries) for key, entries in active.items()}
@@ -239,11 +279,12 @@ class Borrowck:
             return
         if isinstance(expr, DerefExpr):
             return
-        if isinstance(expr, CallExpr) and return_name not in {"Ref", "MutRef"}:
+        if (isinstance(expr, CallExpr) and return_name not in {"Ref", "MutRef"}
+                and not self._contains_reference(getattr(expr,"inferred_type",None))):
             return
         if isinstance(expr, (FieldExpr, IndexExpr)):
             inf = getattr(expr, "inferred_type", None)
-            if inf is not None and inf.name not in {"Ref", "MutRef"} and return_name not in {"Ref", "MutRef"}:
+            if inf is not None and not self._contains_reference(inf) and return_name not in {"Ref", "MutRef"}:
                 return
         if isinstance(expr, BorrowExpr):
             owner = self._owner(expr.operand)
@@ -322,6 +363,13 @@ class Borrowck:
         if isinstance(expr, DerefExpr):
             self._check_expr(expr.operand, active, facts)
             return
+        if isinstance(expr, (ArrayLiteral, TupleLiteral, MapLiteral, RecordLiteral)):
+            # Members coexist. Alternative branches inside one member do not.
+            combined = {key:list(entries) for key,entries in active.items()}
+            for value in self._direct_expr_children(expr):
+                self._check_expr(value,combined,facts,allow_borrow=True)
+                self._register_derived_borrows("#member",value,set(),combined,[],facts)
+            return
         if isinstance(expr, FieldExpr):
             if isinstance(expr.target, NameExpr) and expr.target.name in active:
                 return
@@ -341,7 +389,7 @@ class Borrowck:
             temp_records: list[tuple[str, str, bool]] = []
             for idx, arg in enumerate(expr.arguments):
                 origins = self._extract_borrow_origins(arg, active, set())
-                if origins or getattr(getattr(arg, "inferred_type", None), "name", None) in {"Ref", "MutRef"}:
+                if origins or self._contains_reference(getattr(arg,"inferred_type",None)):
                     if getattr(expr, "async_call", False):
                         self._violate(facts, "cannot pass borrowed value to async call", arg.span)
                         return
