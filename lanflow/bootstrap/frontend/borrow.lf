@@ -1,12 +1,12 @@
 // Persistent loan lists. Forking a block or a call only copies its head.
 // Each origin carries the projection path and whether it came from a parameter.
 record Loans {
-    head: Int32, next: Map<Int32, Int32>, refs: Map<Int32, Text>,
+    head: Int32, holders: Int32, next: Map<Int32, Int32>, refs: Map<Int32, Text>,
     roots: Map<Int32, Text>, paths: Map<Int32, Text>, exclusive: Map<Int32, Bool>,
     params: Int32, returnsRef: Bool, serial: Map<Int32, Int32>
 }
 fn emptyLoans(params: Int32, returnsRef: Bool) -> Loans {
-    return Loans { head: 0, next: Map{0: 0}, refs: Map{0: ""}, roots: Map{0: ""},
+    return Loans { head: 0, holders: 0, next: Map{0: 0}, refs: Map{0: ""}, roots: Map{0: ""},
         paths: Map{0: ""}, exclusive: Map{0: false}, params: params, returnsRef: returnsRef, serial: Map{0: 0} }
 }
 fn loanAdd(l: Loans, name: Text, owner: Text, path: Text, exclusive: Bool) -> Loans {
@@ -34,6 +34,16 @@ fn loanFind(l: Loans, name: Text) -> Int32 {
         i = l.next[i]
     }
     return 0
+}
+// Keep declarations on a separate list in the same node pool. An empty
+// variant has no live loan, but can acquire one in a branch or loop.
+fn loanHolder(l: Loans, name: Text) -> Loans {
+    var holders = l
+    holders.head = l.holders
+    let node = loanAdd(holders,name,"","",false)
+    var out = l
+    out.holders = node.head
+    return out
 }
 fn segmentEnd(path: Text, start: Int32) -> Int32 {
     var i = start
@@ -397,11 +407,13 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
 fn joinLoans(initial: Loans, left: Loans, right: Loans) -> Loans {
     var joined = initial
     joined.head = 0
+    var holders = initial
+    holders.head = initial.holders
     for head in [left.head, right.head] {
         var i = head
         while i != 0 {
             let name = initial.refs[i]
-            if loanFind(initial,name) != 0 {
+            if loanFind(initial,name) != 0 || loanFind(holders,name) != 0 {
                 var prior = joined.head
                 while prior != 0 {
                     let same = joined.refs[prior] == name && joined.roots[prior] == initial.roots[i]
@@ -565,7 +577,13 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
         loanExpr(c, l, value, !replace || tag(c, value) == "BorrowExpr", false)
         var empty = l
         empty.head = 0
-        return registerLoans(c, l, origins(c, l, value, empty, false), c.words[a], replace, false)
+        let out = registerLoans(c,l,origins(c,l,value,empty,false),c.words[a],replace,false)
+        if !replace {
+            var ty = typeAt(c,n,2)
+            if ty == "" { ty = inferred(c,value) }
+            if loanCarrier(c,ty) { return loanHolder(out,c.words[a]) }
+        }
+        return out
     }
     if kind == "ReturnStmt" { loanExpr(c, l, a, false, true) }
     if kind == "ReturnStmt" || kind == "ExprStmt" { loanExpr(c, l, a, false, false) }
@@ -675,11 +693,13 @@ fn loanBlock(c: Checker, initial: Loans, body: Int32, parent: Text, after: Int32
     for i in body..c.jump[body] {
         if c.words[i] == "NameExpr" && c.words[i - 1] == "(" { mark(c, prefix + c.words[i + 1], i) }
     }
-    var prior = initial.head
-    while prior != 0 {
-        let name = initial.refs[prior]
-        if number(c,parent+name) >= after { mark(c,prefix+name,c.jump[body]) }
-        prior = initial.next[prior]
+    for first in [initial.head,initial.holders] {
+        var prior = first
+        while prior != 0 {
+            let name = initial.refs[prior]
+            if number(c,parent+name) >= after { mark(c,prefix+name,c.jump[body]) }
+            prior = initial.next[prior]
+        }
     }
     var l = initial
     var n = child(c, child(c, body, 1), 0)

@@ -157,8 +157,8 @@ class Borrowck:
         return self._register_origins(ref_name, origins, active, records, facts, replace)
 
     def _register_origins(self, ref_name, origins, active, records, facts, replace=False):
-        if replace:
-            active.pop(ref_name, None)
+        if replace and ref_name in active:
+            active[ref_name] = []
         if not origins:
             return False
         created: list[_Borrow] = []
@@ -324,6 +324,10 @@ class Borrowck:
         if isinstance(stmt, LetStmt):
             self._check_expr(stmt.initializer, active, facts, allow_borrow=True)
             self._register_derived_borrows(stmt.name, stmt.initializer, params, active, records, facts)
+            # A declaration survives the join even when its original
+            # variant contains no references (e.g. none() or Empty).
+            if self._contains_reference(stmt.type_name or getattr(stmt.initializer, "inferred_type", None)):
+                active.setdefault(stmt.name, [])
             return
         if isinstance(stmt, AssignStmt):
             self._check_direct_place(stmt.name, (), active, stmt.span, facts, "write")
