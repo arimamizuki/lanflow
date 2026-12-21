@@ -1,5 +1,55 @@
 [
   {
+    "name": "borrow_record_channel",
+    "source": "record Holder { p: Ref<Int32> }\nfn main() -> Int32 { let q: Channel<Holder> = channel(1) let x = 42 let h = Holder { p: &x } send(q,h) return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_nested_channel",
+    "source": "record Holder { ptrs: Array<Ref<Int32>> }\nfn main() -> Int32 { let q: Channel<Holder> = channel(1) let x = 42 let p = &x send(q, Holder { ptrs: [p] }) return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_nested_map",
+    "source": "fn main() -> Int32 { let q: Channel<Map<Text,Array<Ref<Int32>>>> = channel(1) let x = 42 let a = Map{\"k\":[&x]} send(q,a) return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_return_array",
+    "source": "fn build() -> Array<Ref<Int32>> { let x = 42 let xs = [&x] return xs }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "borrow_return_record",
+    "source": "record Holder { p: Ref<Int32> }\nfn build() -> Holder { let x = 42 let h = Holder {p:&x} return h }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "borrow_array_write",
+    "source": "fn main() -> Int32 { var x = 42 let xs = [&x] x = 0 return *xs[0] }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "borrow_async_nested",
+    "source": "async fn take(xs: Array<Ref<Int32>>) -> Int32 { return *xs[0] }\nfn main() -> Int32 { let x = 42 let xs = [&x] let f = take(xs) return await f }\n",
+    "expected": "cannot pass borrowed value to async call"
+  },
+  {
+    "name": "borrow_option",
+    "source": "fn build() -> Option<Ref<Int32>> { let x = 42 let r = some(&x) return r }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "loop_rebind_escape",
+    "source": "fn main() -> Int32 { let x = 5 var y = 42 var p = &x for i in 0..2 { p = &y } y = 0 return *p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "loop_back_edge",
+    "source": "fn main() -> Int32 { let x = 5 var y = 42 var p = &x for i in 0..2 { y = i print(*p) p = &y } return 0 }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
     "name": "out_of_scope",
     "source": "fn main() -> Int32 { if true { let hidden = 1 } return hidden }",
     "expected": "unknown binding hidden"

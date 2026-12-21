@@ -1,5 +1,17 @@
 [
   {
+    "name": "valid_derived",
+    "source": "fn main() -> Int32 { var x = 42 let a = [&x] let n = *a[0] x = 1 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "valid_field",
+    "source": "record View { p: Ref<Int32>, n: Int32 }\nfn get() -> Int32 { let x = 5 let v = View { p:&x,n:42 } return v.n }\nfn main() -> Int32 { return get() }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
     "name": "multiline_record",
     "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 {\n    let p = Pair {\n        // Keep the first field on its own line.\n        a: 12,\n        b: 30\n    }\n    let ok = true\n    if ok {\n        print(p.a+p.b)\n    }\n    return 0\n}\n",
     "status": 0,
