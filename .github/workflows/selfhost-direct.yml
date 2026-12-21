@@ -79,14 +79,18 @@ jobs:
             --output build/proof/rejections.json
           python -m bootstrap.semantic_matrix --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --edges-only --modes interpreter direct \
-            --output build/proof/edges --jobs 2
+            --ssa-verifier "build/selfhost/verify-ssa$ext" --output build/proof/edges --jobs 2
           python -m bootstrap.semantic_matrix --compiler "build/selfhost/stage3$ext" \
+            --ssa-verifier "build/selfhost/verify-ssa$ext" \
             --runtime build/selfhost/llvm_runtime.o --widths-only --jobs 2 --output build/proof/widths
           python -m bootstrap.check_integer_traps --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --output build/proof/integer-traps.json
           python -m bootstrap.check_resources --cc clang --output build/proof/resources.json
           python -m bootstrap.check_ffi --compiler "build/selfhost/stage3$ext" \
+            --ssa-verifier "build/selfhost/verify-ssa$ext" \
             --runtime build/selfhost/llvm_runtime.o --cc clang --output build/proof/ffi.json
+          python -m bootstrap.check_ssa --verifier "build/selfhost/verify-ssa$ext" \
+            --output build/proof/verify.json
           python -m bootstrap.check_modules --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --output build/proof/modules.json
       - name: Full direct matrix
@@ -95,6 +99,7 @@ jobs:
           ext=""
           if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
           python -m bootstrap.check_direct --compiler "build/selfhost/stage3$ext" \
+            --ssa-verifier "build/selfhost/verify-ssa$ext" \
             --runtime build/selfhost/llvm_runtime.o --opt 0 3 --output build/proof/direct.json
           python -m bootstrap.check_rendezvous --build build/selfhost --runs 30 \
             --output build/proof/rendezvous.json

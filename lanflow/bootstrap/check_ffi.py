@@ -17,10 +17,13 @@ def main():
     p.add_argument("--cc", default=find_tool("gcc", "clang", "clang-20"))
     p.add_argument("--clang", default=find_tool("clang", "clang-20"))
     p.add_argument("--verifier", default=find_tool("opt", "opt-20"))
+    p.add_argument("--ssa-verifier", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--timeout", type=float, default=30)
     args = p.parse_args()
     args.compiler = args.compiler.resolve(strict=True)
+    if args.ssa_verifier:
+        args.ssa_verifier = args.ssa_verifier.resolve(strict=True)
     args.runtime = args.runtime.resolve(strict=True)
     args.opt = [0, 3]
     if not args.cc or not args.clang or args.timeout <= 0:

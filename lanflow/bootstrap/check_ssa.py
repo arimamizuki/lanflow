@@ -61,11 +61,18 @@ EDITS = [
     ("missing terminator", "  ret i32 %n\n", ""),
     ("unclosed function", "  ret i32 %n\n}", "  ret i32 %n"),
     ("unsupported operation", "add i32 %x", "mystery i32 %x"),
+    ("invalid constant", "add i32 %x, 1", "add i32 %x, 1oops"),
+    ("invalid cast", "add i32 %x, 1", "trunc i32 %x to i32"),
+    ("invalid predicate", "icmp eq", "icmp oeq"),
 ]
 
 
 def cases():
     yield "valid", PROGRAM, ""
+    wide = "define i64 @wide() {\nentry:\n  ret i64 u0xFFFFFFFFFFFFFFFF\n}\n"
+    yield "uint64_hex", wide, ""
+    yield "empty_hex", wide.replace("FFFFFFFFFFFFFFFF",""), "invalid constant"
+    yield "bad_hex", wide.replace("FFFF","0G00"), "invalid constant"
     for i, (reason, old, new) in enumerate(EDITS):
         if PROGRAM.count(old) != 1:
             raise ValueError(f"ambiguous edit {old}")

@@ -126,6 +126,7 @@ def main(argv=None):
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--clang", default=direct.find_tool("clang", "clang-20"))
     parser.add_argument("--verifier", default=direct.find_tool("opt", "opt-20"))
+    parser.add_argument("--ssa-verifier", type=Path)
     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=30)
@@ -136,6 +137,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.opt = [0, 3]
     args.compiler = args.compiler.resolve(strict=True)
+    if args.ssa_verifier:
+        args.ssa_verifier = args.ssa_verifier.resolve(strict=True)
     args.runtime = args.runtime.resolve(strict=True)
     if args.jobs < 1 or args.timeout <= 0 or not args.clang or not shutil.which(args.clang):
         parser.error("need Clang, a positive job count and a timeout")

@@ -98,21 +98,28 @@ def check(case, args, *, objects=()):
         src = prepare(case, work)
         ir = work / "program.ll"
         emit = invoke([args.compiler, src, "--emit-llvm"], work, args.timeout, ir=ir)
+        ssa_check = {"reason": "not_run"}
         verify = {"reason": "not_run"}
         problem = None
         if emit["status"] != 0 or not ir.is_file():
             problem = "emit" if emit["status"] != 0 else "invalid_ir_output"
-        elif args.verifier:
+        elif getattr(args, "ssa_verifier", None):
+            ssa_check = invoke([args.ssa_verifier, ir.name], work, args.timeout)
+            if ssa_check["status"] != 0 or not ssa_check["stdout"].startswith("ok functions="):
+                problem = "verify_ssa"
+        else:
+            ssa_check["reason"] = "unavailable"
+        if not problem and args.verifier:
             verify = invoke([args.verifier, "-passes=verify", "-disable-output", ir.name],
                             work, args.timeout)
             if verify["status"] != 0:
                 problem = "verify"
-        else:
+        elif not problem:
             verify["reason"] = "unavailable"
         for level in args.opt:
             row = dict(suite=case.suite, name=case.name, opt=level,
                        expected=dict(status=case.status, stdout=case.stdout, stderr=""),
-                       emit=emit, verify=verify, link={"reason": "not_run"},
+                       emit=emit, ssa_check=ssa_check, verify=verify, link={"reason": "not_run"},
                        run={"reason": "not_run"}, result=problem)
             rows.append(row)
             if problem:
@@ -145,6 +152,7 @@ def main(argv=None):
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--clang", default=find_tool("clang", "clang-20"))
     parser.add_argument("--verifier", default=find_tool("opt", "opt-20"))
+    parser.add_argument("--ssa-verifier", help="path to the native LanFlow verify-ssa executable")
     parser.add_argument("--opt", type=int, nargs="+", choices=range(4), default=[0, 3])
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--jobs", type=int, default=1)
@@ -159,9 +167,9 @@ def main(argv=None):
         if not value.is_file():
             parser.error(f"missing {name}: {value}")
         setattr(args, name, value)
-    for name in ("clang", "verifier"):
+    for name in ("clang", "verifier", "ssa_verifier"):
         value = getattr(args, name)
-        if name == "verifier" and value is None:
+        if name != "clang" and value is None:
             continue
         path = shutil.which(value) if value else None
         if not path:
@@ -176,6 +184,7 @@ def main(argv=None):
     report = dict(backend="selfhost-direct-llvm", platform=platform.platform(),
                   machine=platform.machine(), compiler=str(args.compiler),
                   runtime=str(args.runtime), clang=args.clang, verifier=args.verifier,
+                  ssa_verifier=args.ssa_verifier,
                   timeout=args.timeout, cases=len(inputs), totals=totals, rows=rows)
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

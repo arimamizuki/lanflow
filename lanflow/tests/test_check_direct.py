@@ -19,14 +19,16 @@ IR = b'@msg = private constant [2 x i8] c"x\\00"\n; LanFlow direct SSA\n' \
      b'define i32 @main() { ret i32 42 }\n'
 
 
-@pytest.mark.parametrize("failure", ["emit", "invalid_ir_output", "verify", "link", "timeout"])
+@pytest.mark.parametrize("failure", ["emit", "invalid_ir_output", "verify_ssa", "verify", "link", "timeout"])
 def test_stops_at_failed_step(monkeypatch, failure):
     calls = []
 
     def run(cmd, **opts):
         tool = str(cmd[0])
         calls.append(tool)
-        assert tool in ("stage3", "opt", "clang"), "ran a program after a failed build"
+        assert tool in ("stage3", "verify-ssa", "opt", "clang"), "ran a program after a failed build"
+        if tool == "verify-ssa":
+            return subprocess.CompletedProcess(cmd, 1, b"err line=4 phi predecessor\n", b"")
         if failure == "timeout":
             raise subprocess.TimeoutExpired(cmd, opts["timeout"], output=b"partial")
         status = int(failure == {"stage3": "emit", "opt": "verify", "clang": "link"}[tool])
@@ -35,11 +37,16 @@ def test_stops_at_failed_step(monkeypatch, failure):
 
     monkeypatch.setattr(direct, "subprocess", SimpleNamespace(
         run=run, TimeoutExpired=subprocess.TimeoutExpired))
-    rows = direct.check(direct.Case("codegen", "bad", 42, "", "source"), options())
+    args = options()
+    if failure == "verify_ssa":
+        args.ssa_verifier = "verify-ssa"
+    rows = direct.check(direct.Case("codegen", "bad", 42, "", "source"), args)
     assert len(rows) == 2
     assert all(row["run"]["reason"] == "not_run" for row in rows)
     assert all(row["result"] == ("emit" if failure == "timeout" else failure) for row in rows)
     assert calls.count("stage3") == 1
+    if failure == "verify_ssa":
+        assert calls == ["stage3", "verify-ssa"]
     if failure == "timeout":
         assert rows[0]["emit"]["reason"] == "timeout"
         assert rows[0]["emit"]["stdout"] == "partial"

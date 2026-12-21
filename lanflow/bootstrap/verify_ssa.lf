@@ -1,0 +1,417 @@
+// Verify LanFlow's direct SSA dialect before native compilation. The private
+// runtime definitions are hand-written LLVM. Check their interfaces here and
+// leave verification of their bodies to LLVM.
+record Graph {
+    labels: Map<Text, Int32>, blocks: Map<Int32, Text>,
+    heads: Map<Text, Int32>, links: Map<Int32, Int32>, edges: Map<Int32, Text>,
+    types: Map<Text, Text>, sites: Map<Text, Int32>,
+    visited: Map<Text, Int32>, stack: Map<Int32, Text>
+}
+fn newGraph() -> Graph {
+    return Graph { labels: Map{"": 0}, blocks: Map{0: ""}, heads: Map{"": 0},
+        links: Map{0: 0}, edges: Map{0: ""}, types: Map{"": ""}, sites: Map{"": 0},
+        visited: Map{"": 0}, stack: Map{0: ""} }
+}
+fn problem(line: Int32, message: Text) -> Text {
+    return "err line=" + int_to_text(line+1) + " " + message
+}
+fn strip(s: Text) -> Text {
+    var lo = 0
+    var hi = text_len(s)
+    while lo < hi && text_byte_at(s,lo) <= 32 { lo = lo+1 }
+    while lo < hi && text_byte_at(s,hi-1) <= 32 { hi = hi-1 }
+    if lo == 0 && hi == text_len(s) { return s }
+    return text_slice(s,lo,hi)
+}
+fn tokens(src: Text) -> Array<Text> {
+    var s = src
+    if text_contains(s," zeroext") {
+        s = text_replace(s," zeroext "," ")
+        s = text_replace(s," zeroext,",",")
+        s = text_replace(s," zeroext)",")")
+        if text_slice(s,text_len(s)-8,text_len(s)) == " zeroext" { s = text_slice(s,0,text_len(s)-8) }
+    }
+    if text_contains(s,"(") {
+        s = text_replace(s," (ptr, ...)","")
+        s = text_replace(s,"("," ")
+        s = text_replace(s,")","")
+    }
+    s = text_replace(s,",","")
+    return text_split(strip(s)," ")
+}
+fn header(src: Text) -> Array<Text> {
+    var i = 0
+    while i < text_len(src) && text_byte_at(src,i) != 41 { i = i+1 }
+    if i == text_len(src) { return [""] }
+    let prefix = text_replace(text_slice(src,0,i),"define private ","define ")
+    return tokens(prefix)
+}
+fn scalar(t: Text) -> Bool {
+    return t == "ptr" || t == "i1" || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "double"
+}
+fn signature(h: Array<Text>) -> Text {
+    if len(h) < 3 || text_byte_at(h[2],0) != 64 { return "" }
+    if h[1] != "void" && !scalar(h[1]) { return "" }
+    var sig = h[1]
+    var i = 3
+    while i < len(h) {
+        let t = h[i]
+        if t != "..." && !scalar(t) { return "" }
+        sig = sig+" "+t
+        if h[0] == "define" {
+            i = i+1
+            if i == len(h) || text_byte_at(h[i],0) != 37 { return "" }
+        }
+        i = i+1
+    }
+    return sig
+}
+fn head(g: Graph, label: Text) -> Int32 {
+    if map_contains(g.heads,label) { return g.heads[label] }
+    return 0
+}
+fn connect(g: Graph, fromBlock: Text, dest: Text) -> Unit {
+    var links = g.links
+    var heads = g.heads
+    var edges = g.edges
+    let id = len(edges)
+    links[id] = head(g,dest)
+    heads[dest] = id
+    edges[id] = fromBlock
+}
+// A definition dominates a use iff no backward path to the entry avoids it.
+// Reuse scratch storage for traversals, including through cycles. A phi input
+// is used at the end of the incoming block, never inside the join itself.
+fn dominates(g: Graph, def: Text, block: Text) -> Bool {
+    let entry = g.blocks[0]
+    if def == block || def == entry { return true }
+    var seen = g.visited
+    var stack = g.stack
+    let epoch = seen[""]+1
+    seen[""] = epoch
+    seen[block] = epoch
+    stack[0] = block
+    var top = 1
+    while top > 0 {
+        top = top-1
+        let current = stack[top]
+        if current == entry { return false }
+        var id = head(g,current)
+        while id != 0 {
+            let pred = g.edges[id]
+            if pred != def && (!map_contains(seen,pred) || seen[pred] != epoch) {
+                stack[top] = pred
+                top = top+1
+                seen[pred] = epoch
+            }
+            id = g.links[id]
+        }
+    }
+    return true
+}
+fn numericLiteral(t: Text, v: Text) -> Bool {
+    let n = text_len(v)
+    let wide = t == "i64" && text_slice(v,0,3) == "u0x"
+    let ieee = t == "double" && text_slice(v,0,2) == "0x"
+    if wide || ieee {
+        var first = 3
+        if ieee { first = 2 }
+        if n == first { return false }
+        for j in first..n {
+            let c = text_byte_at(v,j)
+            if (c < 48 || c > 57) && (c < 65 || c > 70) && (c < 97 || c > 102) { return false }
+        }
+        return true
+    }
+    var i = 0
+    if text_byte_at(v,0) == 45 { i = 1 }
+    var digits = false
+    var point = false
+    var exponent = false
+    while i < n {
+        let c = text_byte_at(v,i)
+        i = i+1
+        if c >= 48 && c <= 57 { digits = true continue }
+        if t != "double" || !digits || exponent { return false }
+        if c == 46 && !point { point = true continue }
+        if c != 101 && c != 69 { return false }
+        exponent = true
+        digits = false
+        if text_byte_at(v,i) == 45 || text_byte_at(v,i) == 43 { i = i+1 }
+    }
+    return digits && (t != "double" || point || exponent)
+}
+fn operand(g: Graph, block: Text, at: Int32, t: Text, v: Text) -> Text {
+    if !scalar(t) || v == "" { return "type mismatch" }
+    if text_byte_at(v,0) != 37 {
+        if v == "zeroinitializer" { return "" }
+        if t == "ptr" {
+            if v == "null" || text_byte_at(v,0) == 64 { return "" }
+            return "type mismatch"
+        }
+        if t == "i1" && (v == "true" || v == "false" || v == "0" || v == "1") { return "" }
+        if v == "null" || v == "true" || v == "false" || t == "i1" { return "type mismatch" }
+        if numericLiteral(t,v) { return "" }
+        return "invalid constant"
+    }
+    if !map_contains(g.types,v) { return "undefined value "+v }
+    if g.types[v] != t { return "type mismatch "+v+" expected "+t+" got "+g.types[v] }
+    let site = g.sites[v]
+    if site == 0 { return "" }
+    let def = g.blocks[site]
+    if def == block && at > 0 && site >= at { return "use before definition "+v }
+    if !dominates(g,def,block) { return "definition does not dominate "+v }
+    return ""
+}
+fn checkPhi(g: Graph, block: Text, w: Array<Text>) -> Text {
+    var seen = Map{"":false}
+    var count = 0
+    var edge = head(g,block)
+    while edge != 0 {
+        let pred = g.edges[edge]
+        if map_contains(seen,pred) { return "duplicate edge" }
+        seen[pred] = false
+        count = count+1
+        edge = g.links[edge]
+    }
+    if count == 0 || len(w) != 4+4*count { return "phi predecessor count" }
+    for j in 0..count {
+        let i = 4+4*j
+        let p = w[i+2]
+        if w[i] != "[" || w[i+3] != "]" || !map_contains(seen,p) || seen[p] { return "phi predecessor "+p }
+        seen[p] = true
+        let bad = operand(g,p,0,w[3],w[i+1])
+        if bad != "" { return bad }
+    }
+    return ""
+}
+fn arithmetic(op: Text) -> Bool {
+    return text_contains(" add sub mul sdiv udiv srem urem and or xor shl lshr ashr fadd fsub fmul fdiv frem "," "+op+" ")
+}
+fn castOp(op: Text) -> Bool {
+    return text_contains(" trunc zext sext sitofp uitofp fptosi fptoui bitcast "," "+op+" ")
+}
+fn bits(t: Text) -> Int32 {
+    if t == "i1" { return 1 }
+    if t == "i8" { return 8 }
+    if t == "i16" { return 16 }
+    if t == "i32" { return 32 }
+    if t == "i64" { return 64 }
+    return 0
+}
+fn validCast(op: Text, src: Text, dst: Text) -> Bool {
+    if op == "trunc" { return bits(dst) > 0 && bits(src) > bits(dst) }
+    if op == "sext" || op == "zext" { return bits(src) > 0 && bits(dst) > bits(src) }
+    if op == "sitofp" || op == "uitofp" { return bits(src) > 0 && dst == "double" }
+    if op == "fptosi" || op == "fptoui" { return bits(dst) > 0 && src == "double" }
+    return (src == "i64" && dst == "double") || (src == "double" && dst == "i64")
+}
+fn outputType(w: Array<Text>) -> Text {
+    if len(w) < 4 || w[1] != "=" { return "" }
+    let op = w[2]
+    if op == "icmp" || op == "fcmp" { return "i1" }
+    if op == "getelementptr" { return "ptr" }
+    if op == "select" && len(w) == 9 { return w[5] }
+    if castOp(op) && len(w) == 7 { return w[6] }
+    if op == "phi" || op == "call" || op == "load" || op == "fneg" || arithmetic(op) { return w[3] }
+    return ""
+}
+fn checkCall(g: Graph, block: Text, pos: Int32, w: Array<Text>, start: Int32, sigs: Map<Text,Text>) -> Text {
+    let first = start+3
+    if len(w) < first || (len(w)-first)%2 != 0 { return "call signature" }
+    let name = w[start+2]
+    if !map_contains(sigs,name) { return "unknown callee "+name }
+    var sig = w[start+1]
+    var j = first
+    while j < len(w) {
+        let bad = operand(g,block,pos,w[j],w[j+1])
+        if bad != "" { return bad }
+        sig = sig+" "+w[j]
+        j = j+2
+    }
+    if sigs[name] != sig {
+        if name == "@printf" && sigs[name] == "i32 ptr ..." && text_slice(sig,0,8) == "i32 ptr " { return "" }
+        return "call signature "+name
+    }
+    return ""
+}
+fn operands(g: Graph, pos: Int32, w: Array<Text>, result: Text, sigs: Map<Text,Text>) -> Text {
+    let block = g.blocks[pos]
+    let n = len(w)
+    if w[0] == "unreachable" && n == 1 { return "" }
+    if w[0] == "ret" {
+        if n < 2 || w[1] != result { return "return type" }
+        if n == 2 && result == "void" { return "" }
+        if n != 3 || result == "void" { return "return type" }
+        return operand(g,block,pos,result,w[2])
+    }
+    if w[0] == "br" {
+        if n == 3 { return "" }
+        if w[1] != "i1" { return "branch condition" }
+        return operand(g,block,pos,"i1",w[2])
+    }
+    if w[0] == "call" { return checkCall(g,block,pos,w,0,sigs) }
+    if n < 4 { return "unsupported operation" }
+    let op = w[2]
+    if op == "call" { return checkCall(g,block,pos,w,2,sigs) }
+    if op == "phi" { return checkPhi(g,block,w) }
+    if op == "load" && n == 6 && w[4] == "ptr" { return operand(g,block,pos,"ptr",w[5]) }
+    if op == "getelementptr" && n >= 8 && w[4] == "ptr" && n%2 == 0 {
+        var j = 4
+        while j < n {
+            if j != 4 && w[j] != "i32" && w[j] != "i64" { return "type mismatch in index" }
+            let bad = operand(g,block,pos,w[j],w[j+1])
+            if bad != "" { return bad }
+            j = j+2
+        }
+        return ""
+    }
+    if op == "select" && n == 9 {
+        if w[3] != "i1" || w[5] != w[7] { return "type mismatch in select" }
+        for j in 0..3 {
+            let bad = operand(g,block,pos,w[3+j*2],w[4+j*2])
+            if bad != "" { return bad }
+        }
+        return ""
+    }
+    if op == "fneg" && n == 5 && w[3] == "double" { return operand(g,block,pos,w[3],w[4]) }
+    if castOp(op) && n == 7 && w[5] == "to" {
+        if !validCast(op,w[3],w[6]) { return "invalid cast" }
+        return operand(g,block,pos,w[3],w[4])
+    }
+    let cmp = op == "icmp" || op == "fcmp"
+    if (cmp && n == 7) || (arithmetic(op) && n == 6) {
+        let t = w[n-3]
+        if op == "icmp" && !text_contains(" eq ne sgt sge slt sle ugt uge ult ule "," "+w[3]+" ") { return "invalid predicate" }
+        if op == "fcmp" && !text_contains(" oeq one ogt oge olt ole ord uno ueq une ugt uge ult ule true false "," "+w[3]+" ") { return "invalid predicate" }
+        if (text_byte_at(op,0) == 102) != (t == "double") || (t == "ptr" && !cmp) { return "type mismatch in "+op }
+        let bad = operand(g,block,pos,t,w[n-2])
+        if bad != "" { return bad }
+        return operand(g,block,pos,t,w[n-1])
+    }
+    return "unsupported operation "+op
+}
+fn verifyFunction(lines: Array<Text>, first: Int32, stop: Int32, sigs: Map<Text,Text>) -> Text {
+    let h = header(lines[first])
+    let g = newGraph()
+    var blocks = g.blocks
+    var labels = g.labels
+    var types = g.types
+    var sites = g.sites
+    var words: Map<Int32,Array<Text>> = Map{0:[""]}
+    var j = 3
+    while j < len(h) {
+        let name = h[j+1]
+        if map_contains(types,name) { return problem(first,"duplicate definition "+name) }
+        types[name] = h[j]
+        sites[name] = 0
+        j = j+2
+    }
+    var current = ""
+    var done = true
+    var phiAllowed = true
+    for i in first+1..stop {
+        let line = strip(lines[i])
+        if line == "" || text_byte_at(line,0) == 59 { continue }
+        let n = text_len(line)
+        if text_byte_at(line,n-1) == 58 {
+            if !done { return problem(i,"missing terminator "+current) }
+            current = "%"+text_slice(line,0,n-1)
+            if map_contains(labels,current) { return problem(i,"duplicate block "+current) }
+            if blocks[0] == "" { blocks[0] = current }
+            labels[current] = i
+            done = false
+            phiAllowed = true
+            continue
+        }
+        if current == "" {
+            current = "%entry"
+            blocks[0] = current
+            labels[current] = i
+            done = false
+        }
+        if done { return problem(i,"after terminator "+current) }
+        let w = tokens(line)
+        let size = len(w)
+        words[i] = w
+        blocks[i] = current
+        if w[0] == "ret" || w[0] == "unreachable" { done = true }
+        else if w[0] == "br" {
+            if size == 3 && w[1] == "label" { connect(g,current,w[2]) }
+            else if size == 7 && w[3] == "label" && w[5] == "label" {
+                connect(g,current,w[4])
+                connect(g,current,w[6])
+            } else { return problem(i,"branch condition") }
+            done = true
+        } else if w[0] != "call" {
+            if size < 4 || text_byte_at(w[0],0) != 37 { return problem(i,"unsupported operation") }
+            if w[2] == "phi" && !phiAllowed { return problem(i,"late phi") }
+            if map_contains(types,w[0]) { return problem(i,"duplicate definition "+w[0]) }
+            let t = outputType(w)
+            if t == "" { return problem(i,"unsupported operation "+w[2]) }
+            if !scalar(t) { return problem(i,"type mismatch "+t) }
+            types[w[0]] = t
+            sites[w[0]] = i
+        }
+        if size < 3 || w[2] != "phi" { phiAllowed = false }
+    }
+    if !done || current == "" { return problem(stop,"missing terminator "+current) }
+    if head(g,blocks[0]) != 0 { return problem(first,"entry has predecessors") }
+    for i in first+1..stop {
+        if !map_contains(words,i) { continue }
+        let w = words[i]
+        if w[0] == "br" {
+            let last = len(w)-1
+            if !map_contains(labels,w[last]) { return problem(i,"undefined block "+w[last]) }
+            if last == 6 && !map_contains(labels,w[4]) { return problem(i,"undefined block "+w[4]) }
+        }
+        let bad = operands(g,i,w,h[1],sigs)
+        if bad != "" { return problem(i,bad) }
+    }
+    return ""
+}
+fn verifyModule(src: Text) -> Text {
+    let lines = text_split(src,"\n")
+    var sigs = Map{"":""}
+    var starts = Map{0:0}
+    var ends = Map{0:0}
+    var count = 0
+    var i = 0
+    while i < len(lines) {
+        let line = strip(lines[i])
+        let definition = text_slice(line,0,7) == "define "
+        if definition || text_slice(line,0,8) == "declare " {
+            let h = header(line)
+            let sig = signature(h)
+            if sig == "" { return problem(i,"invalid signature") }
+            if map_contains(sigs,h[2]) { return problem(i,"duplicate function "+h[2]) }
+            sigs[h[2]] = sig
+            if definition && text_slice(line,0,15) != "define private " {
+                if text_byte_at(line,text_len(line)-1) != 123 { return problem(i,"expected function body") }
+                count = count+1
+                starts[count] = i
+                i = i+1
+                while i < len(lines) && strip(lines[i]) != "}" { i = i+1 }
+                if i == len(lines) { return problem(starts[count],"unclosed function") }
+                ends[count] = i
+            }
+        }
+        i = i+1
+    }
+    if count == 0 { return problem(0,"no functions") }
+    for j in 1..count+1 {
+        let bad = verifyFunction(lines,starts[j],ends[j],sigs)
+        if bad != "" { return bad }
+    }
+    return "ok functions="+int_to_text(count)
+}
+fn main() -> Int32 effects {io} {
+    let args = program_args()
+    if len(args) != 1 { print("usage: verify-ssa <direct.ll>") return 2 }
+    let file = read_file(file_cap(),args[0])
+    if !is_ok(file) { print("err cannot read direct SSA") return 2 }
+    let message = verifyModule(unwrap(file))
+    print(message)
+    if text_slice(message,0,3) == "ok " { return 0 }
+    return 1
+}
