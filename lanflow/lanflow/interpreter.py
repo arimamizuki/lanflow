@@ -261,6 +261,13 @@ class Environment:
     def define(self, name: str, value) -> None:
         self.values[name] = Cell(_binding_value(value))
 
+    def capture(self, node) -> Environment:
+        captured = Environment()
+        for name, _ in node.captured_vars:
+            cell = self.find(name)
+            captured.values[name] = Cell(_binding_value(cell.value), cell.moved)
+        return captured
+
     def find(self, name: str) -> Cell:
         if name in self.values:
             return self.values[name]
@@ -1133,7 +1140,7 @@ class Interpreter:
                 except ContinueSignal:
                     continue
         elif isinstance(statement, SpawnStmt):
-            child = Environment(env)
+            child = env.capture(statement)
             self._start_thread(self._block, (statement.body, child))
         elif isinstance(statement, BreakStmt):
             raise BreakSignal()
@@ -1192,7 +1199,7 @@ class Interpreter:
                 raise LanFlowError(f"value out of range for {expression.target_type.name}", expression.span)
             return scalar_cast(value, expression.target_type.name)
         if isinstance(expression, AsyncExpr):
-            return FutureValue(expression.body, env, self)
+            return FutureValue(expression.body, env.capture(expression), self)
         if isinstance(expression, AwaitExpr):
             future = self._expr(expression.operand, env)
             if not isinstance(future, FutureValue):
@@ -1304,7 +1311,7 @@ class Interpreter:
                 raise LanFlowError(f"record {record.name} has no field {expression.field_name}", expression.span)
             return record.fields[expression.field_name]
         if isinstance(expression, LambdaExpr):
-            return FunctionValue(expression.params, expression.body, env)
+            return FunctionValue(expression.params, expression.body, env.capture(expression))
         if isinstance(expression, UnaryExpr):
             value = self._expr(expression.operand, env)
             return -value if expression.operator == "-" else not value

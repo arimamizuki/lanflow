@@ -1714,7 +1714,19 @@ class _SSAC11Emitter:
                     py_err_s = " ".join(f"Py_XDECREF({pv});" for pv in reversed(py_cleanup_vars))
                     if py_err_s:
                         py_err_s += " "
-                    if has_local_arena and self.ce.arena_needed:
+                    if is_conc_task and task_kind == "async":
+                        fut_ref = "_f->_fut" if is_stackless else "_fut"
+                        body_lines.append(f"{ind}if (!{ttmp}.is_ok) {{")
+                        body_lines.append(f"{ind}    {self.ce.ctype(ret_t)} _ret_err = {err_ret};")
+                        body_lines.append(f"{ind}    {py_err_s}lf_future_complete_{fut_tag}({fut_ref}, _ret_err);")
+                        if has_local_arena and self.ce.arena_needed:
+                            body_lines.append(f"{ind}    lf_arena_free(&_arena);")
+                        if frame_arena:
+                            body_lines.append(f"{ind}    lf_arena_free(&_f->_bytes_arena);")
+                        body_lines.extend(f"{ind}    {line}" for line in stage_finish)
+                        body_lines.append(f"{ind}    return 0;" if is_stackless else f"{ind}    return;")
+                        body_lines.append(f"{ind}}}")
+                    elif has_local_arena and self.ce.arena_needed:
                         body_lines.append(f"{ind}if (!{ttmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {py_err_s}{join_s}lf_arena_free(&_arena); return _ret_err; }}")
                     elif join_s or py_err_s:
                         body_lines.append(f"{ind}if (!{ttmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {py_err_s}{join_s}return _ret_err; }}")

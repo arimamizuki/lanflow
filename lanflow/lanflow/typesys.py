@@ -1051,6 +1051,7 @@ class TypeChecker:
             if method is None:
                 raise LanFlowError(f"no method {expression.callee.field_name} for {receiver_type}", expression.span)
             self._call_effects(method, expression.span)
+            expression.async_call = method.is_async
             actuals = [receiver_type] + [self._expr(argument, env) for argument in expression.arguments]
             if len(actuals) != len(method.params):
                 raise LanFlowError(f"{expression.callee.field_name} expects {len(method.params) - 1} arguments", expression.span)
@@ -1347,7 +1348,8 @@ class TypeChecker:
             if not self._implements(actual, interface):
                 raise LanFlowError(f"type {actual} does not implement {interface}", expression.span)
         result = self._substitute(self._convert_type(fn.return_type), substitutions)
-        return Type("Future", (result,)) if getattr(fn, "is_async", False) else result
+        expression.async_call = getattr(fn, "is_async", False)
+        return Type("Future", (result,)) if expression.async_call else result
 
     def _select_receive_type(self, operation: Expr, env: dict[str, Symbol]) -> Type:
         if not isinstance(operation, CallExpr) or not isinstance(operation.callee, NameExpr):

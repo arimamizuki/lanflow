@@ -310,6 +310,11 @@ class Borrowck:
             temp_records: list[tuple[str, str, bool]] = []
             for idx, arg in enumerate(expr.arguments):
                 origins = self._extract_borrow_origins(arg, active, set())
+                if getattr(expr, "async_call", False) and (
+                    origins or getattr(getattr(arg, "inferred_type", None), "name", None) in {"Ref", "MutRef"}
+                ):
+                    self._violate(facts, "cannot pass borrowed value to async call", arg.span)
+                    return
                 if origins:
                     self._check_expr(arg, temp_active, facts, allow_borrow=True)
                     for owner, path, is_mut, _, span in origins:

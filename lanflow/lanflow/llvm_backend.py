@@ -1345,7 +1345,7 @@ class _LLVMEmitter:
                             pred = "u" + pred[1:]
                         lines.append(f"  {ins.result} = icmp {pred} {ty} {lv}, {rv}")
                 elif op == "try.unwrap":
-                    if is_task or not fn.return_type.startswith("Result<"):
+                    if (is_task and not is_async_task) or not fn.return_type.startswith("Result<"):
                         raise LanFlowError("LLVM requires a Result-returning function for ?")
                     ty, value = load_val(ins.args[0])
                     label = try_labels[ins.result]
@@ -1360,7 +1360,16 @@ class _LLVMEmitter:
                         f"{label}.err:",
                         f"  {error} = extractvalue {ty} {value}, 2",
                         f"  {propagated} = insertvalue {ret_ty} zeroinitializer, {err_ty} {error}, 2",
-                        f"  ret {ret_ty} {propagated}",
+                    ])
+                    if is_async_task:
+                        self.rt_symbols.add("future_complete")
+                        slot = scratch_slot(ret_ty)
+                        lines.append(f"  store {ret_ty} {propagated}, ptr {slot}")
+                        lines.append(f"  call void @lf_llvm_future_complete(ptr %_fut, ptr {slot})")
+                        lines.append("  ret void")
+                    else:
+                        lines.append(f"  ret {ret_ty} {propagated}")
+                    lines.extend([
                         f"{label}.ok:",
                         f"  {ins.result} = extractvalue {ty} {value}, 1",
                     ])

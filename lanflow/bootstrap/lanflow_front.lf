@@ -1570,7 +1570,10 @@ fn declaredCall(c: Checker, decl: Int32, args: Int32, receiver: Text) -> Text {
     let delayed = atom(c, decl, 8) == "true"
     var skip = 0
     if receiver != "" { skip = 1 }
-    if delayed { requireEffect(c, "concurrency") }
+    if delayed {
+        requireEffect(c, "concurrency")
+        mark(c, "async.args:" + int_to_text(args), 1)
+    }
     for i in 0..arity(c, fx) { requireEffect(c, atom(c, fx, i)) }
     if tag(c, decl) != "ExternDecl" { recordCall(c, decl) }
     let count = arity(c, params) - skip
@@ -1585,6 +1588,7 @@ fn declaredCall(c: Checker, decl: Int32, args: Int32, receiver: Text) -> Text {
                 let formal = typeAt(c, child(c, params, i + skip), 2)
                 let actual = inferNode(c, arg, subst(formal, mapping))
                 unify(c, formal, actual, generics, mapping)
+                if delayed && isRef(actual) { return reject(c, "cannot pass borrowed value to async call") }
             }
         }
     }
@@ -2530,6 +2534,10 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
                 var empty = l
                 empty.head = 0
                 let list = origins(c, l, arg, empty, false)
+                if list.head != 0 && number(c,"async.args:"+int_to_text(b)) != 0 {
+                    reject(c,"cannot pass borrowed value to async call")
+                    return
+                }
                 loanExpr(c, temp, arg, list.head != 0, false)
                 temp = registerLoans(c, temp, list, "#arg", false, true)
                 arg = sibling(c, arg)

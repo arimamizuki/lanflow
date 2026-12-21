@@ -875,7 +875,7 @@ class _CEmitter:
             ret_type = self._resolve_type(self.current_return)
             if ret_type.name != "Result" or len(ret_type.args) != 2:
                 raise LanFlowError("? requires function returning Result<T, E>", expression.span)
-            self.ctype(ret_type)
+            ret_ctype = self.ctype(ret_type)
             ret_ok = INT if ret_type.args[0] == ANY else ret_type.args[0]
             ret_err = TEXT if ret_type.args[1] == ANY else ret_type.args[1]
             operand_expr = self.expr(expression.operand, prelude)
@@ -883,10 +883,22 @@ class _CEmitter:
             prelude.append(f"{c_res} {tmp} = {operand_expr};")
             err_ret = f"lf_err_{self._mangle(ret_ok)}_{self._mangle(ret_err)}({tmp}.err)"
             join_stmt = "lf_runtime_join_all(); " if (self.in_main and self.uses_concurrency) else ""
-            if self.use_local_arena:
-                prelude.append(f"if (!{tmp}.is_ok) {{ {c_res} _ret_err = {err_ret}; {join_stmt}lf_arena_free(&_arena); return _ret_err; }}")
+            if self.async_future_tag is not None:
+                prelude.append(f"if (!{tmp}.is_ok) {{")
+                prelude.append(f"    {ret_ctype} _ret_err = {err_ret};")
+                for name in reversed(self.stmt_py_tmps or []):
+                    prelude.append(f"    Py_XDECREF({name});")
+                self._emit_py_decref_frames(prelude, "    ")
+                prelude.append(f"    lf_future_complete_{self.async_future_tag}(_fut, _ret_err);")
+                if self.use_local_arena:
+                    self.arena_needed = True
+                    prelude.append("    lf_arena_free(&_arena);")
+                prelude.append("    return;")
+                prelude.append("}")
+            elif self.use_local_arena:
+                prelude.append(f"if (!{tmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {join_stmt}lf_arena_free(&_arena); return _ret_err; }}")
             elif join_stmt:
-                prelude.append(f"if (!{tmp}.is_ok) {{ {c_res} _ret_err = {err_ret}; {join_stmt}return _ret_err; }}")
+                prelude.append(f"if (!{tmp}.is_ok) {{ {ret_ctype} _ret_err = {err_ret}; {join_stmt}return _ret_err; }}")
             else:
                 prelude.append(f"if (!{tmp}.is_ok) {{ return {err_ret}; }}")
             return f"{tmp}.ok"
