@@ -47,6 +47,18 @@ fn main() -> Int32 effects {io} {
     (app / "passing.lf").write_bytes(b'fn main() -> Int32 effects {io} { print("passed") return 0 }\n')
     verify("test_success", [driver, "test", app / "passing.lf", "--clang", clang], 0, "passed\n")
     verify("test_failure", [driver, "test", source, "--clang", clang], 37, "42\n")
+    ffi = app / "ffi.lf"
+    ffi.write_bytes(b'extern "C" fn probe(x: Int32) -> Int32\nfn main() -> Int32 { return probe(21) }\n')
+    native = app / "桥 接.c"
+    native.write_bytes(b"int probe(int x){return x*2;}\n")
+    runtime = driver.parent / "llvm_runtime.o"
+    verify("ffi", [driver, ffi, "run", "--c-src", native, "--runtime", runtime, "--clang", clang], 42, "")
+    verify("missing_runtime", [driver, source, "build", "--runtime", work / "absent.o"], 1,
+           error="missing runtime")
+    verify("uncached_link_input", [driver, source, "run", "--cache", "--c-src", native], 2)
+    library = Path(__file__).resolve().parent / "stdlib/core.lf"
+    verify("stdlib", [driver, library, "emit-stdlib", "-o", ir],
+           extra=lambda: ir.is_file() and b"@lfcore_partition(" in ir.read_bytes())
     verify("bad_opt", [driver, source, "build", "--opt", "9"], 2)
     verify("no_fallback", [driver, source, "build", "--clang", work / "missing", "-o", out],
            127, error="missing")
