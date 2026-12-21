@@ -1375,7 +1375,8 @@ class _LLVMEmitter:
                     ])
                 elif op.startswith("call "):
                     callee = op[5:]
-                    if callee in {"tcp_read_bytes", "tcp_write_bytes"}:
+                    if callee in {"tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect",
+                                  "tcp_read", "tcp_write", "tcp_read_bytes", "tcp_write_bytes", "tcp_close"}:
                         raise LanFlowError(f"LLVM does not support {callee} yet; use the C11 backend")
                     if callee == "text_from_utf8":
                         self.rt_symbols.add(callee)

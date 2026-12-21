@@ -296,5 +296,17 @@
     "source": "fn main() -> Int32 {\n    let gate: Channel<Int32> = channel(0)\n    let first = async { return recv(gate) }\n    let a = async { return await first }\n    let b = async { return await first }\n    send(gate, 21)\n    let va = await a\n    let vb = await b\n    close(gate)\n    if (await first) != 21 { return 1 }\n    return va + vb\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "tcp_stale_handle",
+    "source": "fn main() -> Int32 {\n    let first = unwrap(tcp_listen(\"127.0.0.1\",0))\n    tcp_close(first)\n    let current = unwrap(tcp_listen(\"127.0.0.1\",0))\n    if tcp_listener_port(first) != 0 { return 1 }\n    tcp_close(first)\n    if tcp_listener_port(current) == 0 { return 2 }\n    tcp_close(current)\n    return 42\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "tcp_port_range",
+    "source": "fn main() -> Int32 {\n    if is_ok(tcp_listen(\"127.0.0.1\",65536)) { return 1 }\n    if is_ok(tcp_listen(\"127.0.0.1\",-65536)) { return 2 }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

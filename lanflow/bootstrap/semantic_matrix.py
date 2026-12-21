@@ -101,6 +101,8 @@ def compare(case, args):
                     cmd.append("rt.c")
                 if os.name != "nt":
                     cmd.extend(["-pthread", "-lm"])
+                elif "<winsock2.h>" in code:
+                    cmd.append("-lws2_32")
                 link = row["link"] = direct.invoke(cmd, work, args.timeout)
                 if link["status"] != 0 or not exe.is_file():
                     row.update(result="link")
