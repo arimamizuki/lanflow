@@ -124,5 +124,53 @@
     "source": "fn main() -> Int32 {\n    if (2147483648.0 as Int32) != 2147483647 || ((-3.75) as Int32) != -3 { return 1 }\n    if -7 / 3 != -2 || -7 % 3 != -1 { return 2 }\n    return 42\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "result_uint",
+    "source": "fn main() -> Int32 {\n    let high: UInt32 = 4000000000\n    let r: Result<Int32,UInt32> = err(high)\n    try { return unwrap(r) } catch e { print(e) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: 4000000000\n"
+  },
+  {
+    "name": "async_error_twice",
+    "source": "fn main() -> Int32 {\n    let f = async {\n        let missing: Option<Int32> = none()\n        return unwrap(missing)\n    }\n    try { return await f } catch e { print(e) }\n    try { return await f } catch again { print(again) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\nunwrap called on none\n"
+  },
+  {
+    "name": "cancel_future",
+    "source": "fn main() -> Int32 {\n    let ch: Channel<Int32> = channel(0)\n    let token = cancel_token()\n    let f = async {\n        let n = recv_cancel(ch,token)\n        if is_some(n) { return 1 }\n        return 42\n    }\n    cancel(token)\n    let result = await f\n    close(ch)\n    return result\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "pipeline_source_error",
+    "source": "stage emit(out: Channel<Int32>) capacity 1 effects {concurrency} {\n    let missing: Option<Int32> = none()\n    send(out,unwrap(missing))\n}\nstage sink(input: Channel<Int32>) capacity 1 effects {concurrency} {\n    let token = cancel_token()\n    let item = recv_cancel(input,token)\n    if is_some(item) { return }\n}\npipeline work { emit -> sink }\nfn main() -> Int32 {\n    try { work() } catch e { print(e) return 42 }\n    return 1\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\n"
+  },
+  {
+    "name": "generic_borrow_local",
+    "source": "fn read<T>(x: T) -> T {\n    let r = &x\n    let f = fn() -> T { return *r }\n    return f()\n}\nfn main() -> Int32 {\n    print(read(\"ok\"))\n    return read(42)\n}\n",
+    "status": 42,
+    "stdout": "ok\n"
+  },
+  {
+    "name": "pipeline_sink_error",
+    "source": "stage fill(out: Channel<Int32>) capacity 1 effects {concurrency} {\n    for i in 0..4 { send(out,i) }\n}\nstage stop(input: Channel<Int32>) capacity 1 effects {concurrency} {\n    let missing: Option<Int32> = none()\n    let n = unwrap(missing)\n}\npipeline work { fill -> stop }\nfn main() -> Int32 {\n    try { work() } catch e { print(e) return 42 }\n    return 1\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\n"
+  },
+  {
+    "name": "closed_int",
+    "source": "fn main() -> Int32 {\n    let q: Channel<Int32> = channel(1)\n    send(q,42)\n    close(q)\n    if recv(q) != 42 { return 1 }\n    return 42 + recv(q)\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "closed_send_error",
+    "source": "fn main() -> Int32 {\n    let q: Channel<Int32> = channel(0)\n    close(q)\n    try { send(q,1) } catch e { print(e) return 42 }\n    return 1\n}\n",
+    "stdout": "send on closed channel\n",
+    "status": 42
   }
 ]
