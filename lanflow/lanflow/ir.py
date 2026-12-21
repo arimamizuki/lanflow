@@ -981,7 +981,13 @@ class Lowerer:
         if isinstance(expression, DerefExpr):
             ptr = self._expr(expression.operand, self._cur_block); result = self._tmp(); self._cur_block.instructions.append(IRInstruction("deref.get", result, (ptr,))); return result
         if isinstance(expression, CastExpr):
-            value = self._expr(expression.operand, self._cur_block); result = self._tmp(); self._cur_block.instructions.append(IRInstruction("cast", result, (str(convert_type(expression.target_type)), value))); return result
+            value = self._expr(expression.operand, self._cur_block)
+            result = self._tmp()
+            args = (str(convert_type(expression.target_type)), value)
+            if expression.checked:
+                args += ("checked",)
+            self._cur_block.instructions.append(IRInstruction("cast", result, args))
+            return result
         if isinstance(expression, TryExpr):
             value = self._expr(expression.operand, self._cur_block); result = self._tmp(); typ = getattr(expression, "inferred_type", None); self._cur_block.instructions.append(IRInstruction("try.unwrap", result, (value, str(typ) if typ else "Int32", "Text"))); return result
         if isinstance(expression, AsyncExpr):

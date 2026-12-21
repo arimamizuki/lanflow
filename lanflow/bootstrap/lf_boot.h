@@ -61,10 +61,18 @@ static inline void *b_alloc(size_t count, size_t size){
 }
 typedef struct BV BV;
 typedef struct BD BD;
-struct BV { int kind, len; union { int32_t i; double f; BV (*fn)(BV,BV); void *ptr; const char *s; BV *items; BD *dict; }; };
-enum { B_INT, B_BOOL, B_TEXT, B_BYTES, B_RECORD, B_ENUM, B_ARRAY, B_MAP, B_OK, B_ERR, B_REF, B_MUT, B_FLOAT, B_FN, B_TASK, B_CHANNEL, B_UINT, B_CANCEL };
+struct BV { int kind, len; union { int32_t i; uint64_t u64; double f; BV (*fn)(BV,BV); void *ptr; const char *s; BV *items; BD *dict; }; };
+enum { B_INT, B_BOOL, B_TEXT, B_BYTES, B_RECORD, B_ENUM, B_ARRAY, B_MAP, B_OK, B_ERR, B_REF, B_MUT, B_FLOAT, B_FN, B_TASK, B_CHANNEL, B_UINT, B_CANCEL, B_UINT64 };
 static inline BV bi(int32_t i){return (BV){B_INT,0,.i=i};}
 static inline BV bu(uint32_t i){return (BV){B_UINT,0,.i=(int32_t)i};}
+static inline BV bu64(uint64_t i){return (BV){B_UINT64,0,.u64=i};}
+static inline BV b_checked_uint(BV x,int bits){
+    if(x.i<0 || (bits<32 && (uint32_t)x.i>=(1u<<bits)))b_fail("integer out of range");
+    return bits==64?bu64((uint64_t)x.i):bu((uint32_t)x.i);
+}
+static inline BV b_unum64(const char *s){
+    return bu64(strtoull(s,NULL,s[0]=='0'&&(s[1]=='x'||s[1]=='X')?16:10));
+}
 static inline BV bf(double x){return (BV){B_FLOAT,0,.f=x};}
 static inline BV b_sat_i32(double x){
     if(x!=x)return bi(0);
@@ -119,6 +127,7 @@ static inline int b_cmp(BV x,BV y){
         int r=memcmp(x.s,y.s,n);
         return r?r:(x.len>y.len)-(x.len<y.len);
     }
+    if(x.kind==B_UINT64)return (x.u64>y.u64)-(x.u64<y.u64);
     if(x.kind==B_UINT){
         uint32_t a=(uint32_t)x.i,b=(uint32_t)y.i;
         return (a>b)-(a<b);
@@ -130,6 +139,10 @@ static inline BV b_div(BV x,BV y,int rem){
     return bi((int32_t)(rem?(int64_t)x.i%y.i:(int64_t)x.i/y.i));
 }
 static inline BV b_udiv(BV x,BV y,int rem){
+    if(x.kind==B_UINT64){
+        if(!y.u64)b_fail("division by zero");
+        return bu64(rem?x.u64%y.u64:x.u64/y.u64);
+    }
     if(!y.i)b_fail("division by zero");
     uint32_t a=(uint32_t)x.i,b=(uint32_t)y.i;
     return bu(rem?a%b:a/b);
@@ -139,6 +152,7 @@ static inline BV b_print(BV x){
     else if(x.kind==B_FLOAT)printf("%g\n",x.f);
     else if(x.kind==B_BOOL)puts(x.i?"true":"false");
     else if(x.kind==B_UINT)printf("%u\n",(uint32_t)x.i);
+    else if(x.kind==B_UINT64)printf("%llu\n",(unsigned long long)x.u64);
     else printf("%d\n",x.i);
     return bi(0);
 }
@@ -186,6 +200,7 @@ static inline BV b_unwrap_result(BV x){
     else if(v.kind==B_BOOL)detail=v.i?"True":"False";
     else if(v.kind==B_INT){snprintf(number,sizeof number,"%d",v.i);detail=number;}
     else if(v.kind==B_UINT){snprintf(number,sizeof number,"%u",(uint32_t)v.i);detail=number;}
+    else if(v.kind==B_UINT64){snprintf(number,sizeof number,"%llu",(unsigned long long)v.u64);detail=number;}
     else {b_error="unwrap failed";return bi(0);}
     b_error=b_concat(bt("unwrap called on err: "),bt(detail)).s;
     return bi(0);
@@ -655,6 +670,9 @@ static inline BV b_map(void){return (BV){B_MAP,0,.dict=b_alloc(1,sizeof(BD))};}
 static inline uint32_t b_hash(BV key){
     uint32_t v=2166136261u;
     if(key.kind==B_TEXT){for(int i=0;i<key.len;i++)v=(v^(unsigned char)key.s[i])*16777619u;}
+    else if(key.kind==B_UINT64){
+        for(int i=0;i<64;i+=8)v=(v^(unsigned char)(key.u64>>i))*16777619u;
+    }
     else v=(uint32_t)key.i*2654435761u;
     v^=v>>16;return v?v:1;
 }

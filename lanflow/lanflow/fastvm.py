@@ -295,7 +295,7 @@ class _Compiler:
             self._emit("LOAD_VAR", slot, expr.name, expr.span)
         elif isinstance(expr, CastExpr):
             self._expr(expr.operand)
-            self._emit("CAST", expr.target_type.name)
+            self._emit("CAST", expr.target_type.name, expr.checked, expr.span)
         elif isinstance(expr, TryExpr):
             self._expr(expr.operand)
             self._emit("TRY_UNWRAP", expr.span)

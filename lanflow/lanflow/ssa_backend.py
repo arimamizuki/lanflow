@@ -1759,6 +1759,8 @@ class _SSAC11Emitter:
                         rhs = f"(strcmp({le}, {re}) {op} 0)"
                     else:
                         rhs = f"({le} {op} {re})"
+                elif op == "cast" and args[2:] == ("checked",):
+                    rhs = self.ce.checked_unsigned(self._fmt_arg(args[1]), args[0])
                 elif op == "cast" and args[0] == "Int32" and self._arg_type(args[1], reg_types) == FLOAT:
                     rhs = f"lf_sat_i32({self._fmt_arg(args[1])})"
                 elif op == "cast":

@@ -952,6 +952,8 @@ class Interpreter:
             elif op == "CAST":
                 val = pop()
                 tname = instr[1]
+                if instr[2] and not 0 <= val < 1 << UINT_BITS[tname]:
+                    raise LanFlowError(f"value out of range for {tname}", instr[3])
                 append(scalar_cast(val, tname))
             elif op == "TRY_UNWRAP":
                 val = pop()
@@ -1187,6 +1189,8 @@ class Interpreter:
             return self._expr(expression.operand, env)
         if isinstance(expression, CastExpr):
             value = self._expr(expression.operand, env)
+            if expression.checked and not 0 <= value < 1 << UINT_BITS[expression.target_type.name]:
+                raise LanFlowError(f"value out of range for {expression.target_type.name}", expression.span)
             return scalar_cast(value, expression.target_type.name)
         if isinstance(expression, AsyncExpr):
             return FutureValue(expression.body, env, self)

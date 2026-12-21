@@ -381,6 +381,7 @@ class LambdaExpr(Expr):
 class CastExpr(Expr):
     operand: Expr
     target_type: TypeName
+    checked: bool = False
 
 
 @dataclass

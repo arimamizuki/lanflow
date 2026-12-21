@@ -469,10 +469,7 @@ class TypeChecker:
                 value_type = self._expr(statement.initializer, env, declared)
             declared = declared or value_type
             if declared in UINT_TYPES and value_type == INT:
-                value = statement.initializer.value if isinstance(statement.initializer, IntLiteral) else None
-                limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[declared.name]
-                if value is not None and not 0 <= value < limit:
-                    raise LanFlowError(f"integer literal out of range for {declared.name}", statement.span)
+                statement.initializer = self._checked_unsigned(statement.initializer, declared)
                 value_type = declared
             self._require_same(declared, value_type, statement.span)
             self._refine_expr_type(statement.initializer, declared)
@@ -527,10 +524,7 @@ class TypeChecker:
             field_type = self._expr(statement.target, env)
             val_type = self._expr(statement.value, env, field_type)
             if field_type in UINT_TYPES and val_type == INT:
-                if isinstance(statement.value, IntLiteral):
-                    limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[field_type.name]
-                    if not 0 <= statement.value.value < limit:
-                        raise LanFlowError(f"integer literal out of range for {field_type.name}", statement.span)
+                statement.value = self._checked_unsigned(statement.value, field_type)
                 val_type = field_type
             self._require_same(field_type, val_type, statement.span)
             self._refine_expr_type(statement.value, field_type)
@@ -575,10 +569,7 @@ class TypeChecker:
             element_type = self._expr(statement.target, env)
             val_type = self._expr(statement.value, env, element_type)
             if element_type in UINT_TYPES and val_type == INT:
-                if isinstance(statement.value, IntLiteral):
-                    limit = {"UInt8": 2**8, "UInt16": 2**16, "UInt32": 2**32, "UInt64": 2**64}[element_type.name]
-                    if not 0 <= statement.value.value < limit:
-                        raise LanFlowError(f"integer literal out of range for {element_type.name}", statement.span)
+                statement.value = self._checked_unsigned(statement.value, element_type)
                 val_type = element_type
             self._require_same(element_type, val_type, statement.span)
             self._refine_expr_type(statement.value, element_type)
@@ -702,7 +693,16 @@ class TypeChecker:
                 keyword = "break" if isinstance(statement, BreakStmt) else "continue"
                 raise LanFlowError(f"{keyword} is only valid inside a loop", statement.span)
 
+    @staticmethod
+    def _checked_unsigned(expr: Expr, target: Type) -> CastExpr:
+        cast = CastExpr(expr.span, expr, TypeName(expr.span, target.name), checked=True)
+        cast.inferred_type = target
+        return cast
+
     def _expr(self, expression: Expr, env: dict[str, Symbol], expected: Type | None = None) -> Type:
+        if (expected in UINT_TYPES and isinstance(expression, UnaryExpr)
+                and expression.operator == "-" and isinstance(expression.operand, IntLiteral)):
+            raise LanFlowError(f"integer literal out of range for {expected.name}", expression.span)
         if isinstance(expression, IntLiteral) and expected in UINT_TYPES:
             if not 0 <= expression.value < 1 << UINT_BITS[expected.name]:
                 raise LanFlowError(f"integer literal out of range for {expected.name}", expression.span)

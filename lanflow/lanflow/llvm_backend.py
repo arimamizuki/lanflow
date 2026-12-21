@@ -388,6 +388,7 @@ class _LLVMEmitter:
         self.size_ty = "i32" if target.startswith("wasm32") else "i64"
         self.needs_abort = False
         self.needs_index_check = False
+        self.needs_integer_guard = False
         self.loop_metadata: list[str] = []
         self.rt_symbols: set[str] = set()
         self.has_concurrency = any(
@@ -998,6 +999,12 @@ class _LLVMEmitter:
                 elif op == "cast" and ins.result:
                     dst_ty = _llvm_ty(ins.args[0], self.record_names, self.payload_enums)
                     src_ty, src_v = load_val(ins.args[1], val_types)
+                    if ins.args[2:] == ("checked",):
+                        self.needs_integer_guard = True
+                        ok = self._next_tmp()
+                        limit = (1 << min(31, UINT_BITS[ins.args[0]])) - 1
+                        lines.append(f"  {ok} = icmp ule i32 {src_v}, {limit}")
+                        lines.append(f"  call void @lf.check_integer(i1 {ok})")
                     if src_ty == dst_ty:
                         # Copy the bit pattern, including the sign of zero.
                         lines.append(f"  {ins.result} = select i1 true, {dst_ty} {src_v}, {dst_ty} {src_v}")
@@ -1299,6 +1306,11 @@ class _LLVMEmitter:
                     bits = UINT_BITS.get(raw_types.get(ins.result))
                     if bits:
                         llvm_op = {"/": "udiv", "%": "urem", ">>": "lshr"}.get(op, llvm_op)
+                        if op in {"/", "%"}:
+                            self.needs_integer_guard = True
+                            ok = self._next_tmp()
+                            lines.append(f"  {ok} = icmp ne {ty} {rv}, 0")
+                            lines.append(f"  call void @lf.check_integer(i1 {ok})")
                         if op in {"<<", ">>"}:
                             amount = self._next_tmp()
                             lines.append(f"  {amount} = and {ty} {rv}, {bits - 1}")
@@ -1791,9 +1803,21 @@ class _LLVMEmitter:
         if self.needs_malloc:
             header.append(f"declare ptr @malloc({self.size_ty})")
         header.append("declare i32 @llvm.fptosi.sat.i32.f64(double)")
+        if self.needs_integer_guard or self.needs_index_check:
+            header.append("declare void @llvm.trap()")
+        if self.needs_integer_guard:
+            header.extend([
+                "define internal void @lf.check_integer(i1 %ok) {",
+                "  br i1 %ok, label %valid, label %invalid",
+                "invalid:",
+                "  call void @llvm.trap()",
+                "  unreachable",
+                "valid:",
+                "  ret void",
+                "}",
+            ])
         if self.needs_index_check:
             header.extend([
-                "declare void @llvm.trap()",
                 "define internal void @lf.check_index(i32 %index, i32 %length) {",
                 "entry:",
                 "  %ok = icmp ult i32 %index, %length",

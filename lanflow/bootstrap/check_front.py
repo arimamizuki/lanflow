@@ -28,7 +28,7 @@ def host_tree(value):
         return ["ParallelForStmt", host_tree(workers), host_tree(loop)]
     if is_dataclass(value):
         return [type(value).__name__, *(host_tree(getattr(value, f.name))
-                for f in fields(value) if f.name not in {"span", "resolved_param_types", "parallel_owned"})]
+                for f in fields(value) if f.name not in {"span", "resolved_param_types", "parallel_owned", "checked"})]
     if isinstance(value, (list, tuple)):
         return [host_tree(x) for x in value]
     if value is None:

@@ -108,6 +108,8 @@ class _CEmitter:
         self.records = {r.name: r for r in program.records}
         self.enums = {e.name: e for e in program.enums}
         self.equality_helpers: dict[Type, tuple[str, str, str]] = {}
+        self.needs_unsigned_divisor = False
+        self.needs_unsigned_check = False
         self.aliases = {a.name: a.target for a in program.type_aliases}
         self.tmp_counter = 0
         self.current_return: Type = UNIT
@@ -633,8 +635,12 @@ class _CEmitter:
             return f"{base} restrict"
         return base
 
-    @staticmethod
-    def unsigned_binary(op: str, left: str, right: str, bits: int) -> str:
+    def checked_unsigned(self, value: str, t: str) -> str:
+        self.needs_unsigned_check = True
+        bits = UINT_BITS[t]
+        return f"((uint{bits}_t)lf_checked_unsigned({value}, UINT{bits}_MAX))"
+
+    def unsigned_binary(self, op: str, left: str, right: str, bits: int) -> str:
         # Large unsuffixed C literals can otherwise promote both operands
         # to a signed long, and a shift by the word width is undefined in C.
         # Promote small operands to unsigned int, avoiding signed overflow
@@ -643,6 +649,9 @@ class _CEmitter:
         right = f"({wide})({right})"
         if op in {"<<", ">>"}:
             right = f"({right} & {bits - 1}u)"
+        elif op in {"/", "%"}:
+            self.needs_unsigned_divisor = True
+            right = f"(({wide})lf_unsigned_divisor({right}))"
         expr = f"(({wide})({left}) {op} {right})"
         if bits < 32 and op not in {"==", "!=", "<", ">", "<=", ">="}:
             return f"((uint{bits}_t){expr})"
@@ -687,6 +696,8 @@ class _CEmitter:
                 return f"lf_py_mod_{_sanitize_c_id(expression.name)}()"
             return expression.name
         if isinstance(expression, CastExpr):
+            if expression.checked:
+                return self.checked_unsigned(self.expr(expression.operand, prelude), expression.target_type.name)
             if expression.target_type.name == "Int32" and expression.operand.inferred_type.name == "Float64":
                 return f"lf_sat_i32({self.expr(expression.operand, prelude)})"
             return f"(({self.ctype(expression.target_type)})({self.expr(expression.operand, prelude)}))"
@@ -3714,6 +3725,20 @@ class _CEmitter:
             header = conc_headers + header
         header = native_headers(self.uses_net, self.uses_clock, self.uses_concurrency, "env_get" in self.native_builtins) + header
         helper_lines = self._emit_helpers(record_defs)
+        if self.needs_unsigned_check:
+            helper_lines.extend([
+                "static inline uint64_t lf_checked_unsigned(int32_t x, uint64_t limit) {",
+                '    if (x < 0 || (uint64_t)x > limit) { fputs("integer out of range\\n", stderr); exit(1); }',
+                "    return (uint64_t)x;",
+                "}",
+            ])
+        if self.needs_unsigned_divisor:
+            helper_lines.extend([
+                "static inline uint64_t lf_unsigned_divisor(uint64_t value) {",
+                '    if (!value) { fputs("division by zero\\n", stderr); exit(1); }',
+                "    return value;",
+                "}",
+            ])
         if self.uses_bytes or self.native_builtins & BYTES_BUILTINS:
             header.extend(BYTES_RUNTIME.splitlines())
         lines = (

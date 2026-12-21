@@ -10,13 +10,14 @@ _Static_assert(sizeof(BV) == 16, "BV must be 16 bytes");
 _Static_assert(offsetof(BV, kind) == 0, "BV.kind offset");
 _Static_assert(offsetof(BV, len) == 4, "BV.len offset");
 _Static_assert(offsetof(BV, i) == 8, "BV.i offset");
+_Static_assert(offsetof(BV, u64) == 8, "BV.u64 offset");
 _Static_assert(offsetof(BV, f) == 8, "BV.f offset");
 _Static_assert(offsetof(BV, ptr) == 8, "BV.ptr offset");
 _Static_assert(offsetof(BD, count) == 4, "BD.count offset");
 _Static_assert(B_INT == 0 && B_BOOL == 1 && B_TEXT == 2 && B_BYTES == 3
     && B_RECORD == 4 && B_ENUM == 5 && B_ARRAY == 6 && B_MAP == 7
     && B_OK == 8 && B_ERR == 9 && B_REF == 10 && B_MUT == 11
-    && B_FLOAT == 12 && B_UINT == 16, "BV kind tags");
+    && B_FLOAT == 12 && B_UINT == 16 && B_UINT64 == 18, "BV kind tags");
 
 static BV *box(BV value) {
     BV *p = b_alloc(1, sizeof *p);
