@@ -1,0 +1,34 @@
+record Point { x: Int32, y: Int32 }
+
+fn copyFrom(xs: Array<Point>, i: Int32) -> Point {
+    let old = xs[i]
+    return old
+}
+fn project() -> Int32 {
+    var xs = [Point { x: 12, y: 30 }]
+    let p = xs[0]
+    xs[0] = Point { x: 0, y: 1 }
+    return p.x+p.y
+}
+fn fromLoop() -> Point {
+    var xs = [Point { x: 4, y: 3 }]
+    var saved = xs[0]
+    for i in 0..5 {
+        let p = xs[0]
+        if i == 0 { saved = p }
+        xs[0] = Point { x: i, y: i+1 }
+    }
+    return saved
+}
+fn main() -> Int32 {
+    var items = [Point { x: 42, y: 9 }]
+    let old = copyFrom(items,0)
+    items[0] = Point { x: 0, y: 0 }
+    if old.x != 42 || project() != 42 { return 1 }
+    if fromLoop().x != 4 { return 2 }
+    let ticks = atomic(0)
+    let numbers = [10,20,30]
+    if numbers[atomic_add(ticks,1)] != 10 || atomic_load(ticks) != 1 { return 3 }
+    print(42)
+    return 0
+}
