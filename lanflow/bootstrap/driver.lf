@@ -1,10 +1,12 @@
 import driver.manifest
 import driver.packages
+import driver.cache
 // The native driver only invokes the direct compiler, verifier and linker.
 // Platform calls take individual arguments. No source path becomes a command.
 extern "C" fn driver_self() -> Text
 extern "C" fn driver_path(name: Text) -> Text
 extern "C" fn driver_kind(path: Text) -> Int32
+extern "C" fn driver_tool(name: Text) -> Text
 extern "C" fn driver_mkdir(path: Text) -> Int32
 extern "C" fn driver_list(root: Text) -> Text
 extern "C" fn driver_transfer(source: Text, dest: Text, label: Text) -> Int32
@@ -62,7 +64,9 @@ fn parseDriver(d: Driver) -> Int32 {
         if a == "--" { return i }
         if a == "--via-llvm" || a == "--verbose" || a == "--release" || a == "--offline" || a == "--locked" {
             f[a] = "1"
-        } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" {
+        } else if a == "--cache" {
+            if f["--cache-dir"] == "" { f["--cache-dir"] = ".lanflow-cache" }
+        } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" || a == "--cache-dir" {
             if i == len(d.args) || d.args[i] == "" { return -1 }
             var key = a
             if key == "-o" { key = "--output" }
@@ -143,15 +147,15 @@ fn buildAndRun(d: Driver, temp: Text) -> Int32 effects {io, ffi} {
         if checked != 0 { return checked }
         return driver_print(temp+"/app.ll",0)
     }
-    let rc = generate(d,temp)
-    if rc != 0 { return rc }
     if cmd == "emit-llvm" {
+        let rc = generate(d,temp)
+        if rc != 0 { return rc }
         if dest == "" { return driver_print(temp+"/app.ll",0) }
         return publish(temp+"/app.ll",dest)
     }
-    let linked = linkApp(d,temp)
-    if linked != 0 { return linked }
     let exe = temp+"/program"+d.ext
+    let linked = compileNative(d,temp,exe)
+    if linked != 0 { return linked }
     if cmd == "build" { return publish(exe,dest) }
     argument(d,exe)
     for i in d.first..len(d.args) { argument(d,d.args[i]) }
@@ -172,7 +176,7 @@ fn main() -> Int32 effects {io, ffi} {
     var cmake = "cmake"
     let defaultCmake = read_file(file_cap(),parent(self)+"cmake-path.txt")
     if is_ok(defaultCmake) { cmake = unwrap(defaultCmake) }
-    var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2", "project":"", "cmake":cmake, "graph":""}
+    var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2", "project":"", "cmake":cmake, "graph":"", "--cache-dir":""}
     var d = Driver { flags:flags, roots:Map{0:""}, args:args, home:parent(self), ext:ext, first:0 }
     let first = parseDriver(d)
     let pkg = flags["cmd"] == "lock" || flags["cmd"] == "pkg-check"
@@ -181,6 +185,12 @@ fn main() -> Int32 effects {io, ffi} {
     d.first = first
     if flags["cmd"] == "" { flags["cmd"] = "check" }
     let cmd = flags["cmd"]
+    if flags["--cache-dir"] != "" {
+        if cmd != "build" && cmd != "run" && cmd != "test" { return usage("cache requires build, run or test") }
+        let cache = driver_path(flags["--cache-dir"])
+        if cache == "" { return usage("invalid cache directory") }
+        flags["--cache-dir"] = cache
+    }
     if first < len(args) && cmd != "run" && cmd != "test" { return usage("arguments require run or test") }
     if flags["--output"] != "" && cmd != "emit-llvm" && cmd != "build" { return usage("unexpected output") }
     let opt = flags["--opt"]
@@ -212,6 +222,9 @@ fn main() -> Int32 effects {io, ffi} {
     cleanTemp(temp+"/input.bin")
     cleanTemp(temp+"/hash.txt")
     cleanTemp(temp+"/lock.tmp")
+    cleanTemp(temp+"/tool.txt")
+    cleanTemp(temp+"/key.bin")
+    cleanTemp(temp+"/deps.txt")
     cleanTemp(temp)
     return status
 }

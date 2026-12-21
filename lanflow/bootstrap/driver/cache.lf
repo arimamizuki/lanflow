@@ -1,0 +1,90 @@
+// Content-addressed whole-program artifacts. Re-resolve the import graph on
+// every lookup so that a newly introduced local module can shadow a package.
+fn cacheDir(path: Text, depth: Int32) -> Bool {
+    if driver_kind(path) == 2 { return true }
+    if depth > 64 || path == "" || driver_kind(path) != 0 { return false }
+    let p = parent(path)
+    if driver_kind(p) != 2 {
+        if text_len(p) < 2 || !cacheDir(text_slice(p,0,text_len(p)-1),depth+1) { return false }
+    }
+    return driver_mkdir(path) == 0 || driver_kind(path) == 2
+}
+fn cacheKey(d: Driver, temp: Text) -> Text {
+    let f = d.flags
+    let deps = temp+"/deps.txt"
+    if front(d,"--deps",deps) != 0 { return "" }
+    let sources = read_file(file_cap(),deps)
+    if !is_ok(sources) { return "" }
+    let tool = driver_tool(f["--clang"])
+    if tool == "" { driver_note("cannot start "+f["--clang"]) return "" }
+    let input = temp+"/key.bin"
+    var header = "lanflow-direct-v1\nBV16-tags18\n"+f["--opt"]+"\n"+jsonString(tool)+"\n"
+    if map_contains(f,"--release") { header = header+"release\n" }
+    header = header + f["graph"]
+    if !is_ok(write_file(file_cap(),input,header)) { return "" }
+    let meta = temp+"/tool.txt"
+    let opts = ["--version","-dumpmachine"]
+    for i in 0..len(opts) {
+        argument(d,f["--clang"])
+        argument(d,opts[i])
+        if driver_exec(meta) != 0 || driver_transfer(meta,input,opts[i]) != 0 { return "" }
+    }
+    let digest = fileDigest(d,temp,tool)
+    if digest == "" || !is_ok(write_file(file_cap(),meta,digest)) || driver_transfer(meta,input,"clang") != 0 { return "" }
+    let tools = ["lanflow-native"+d.ext,"lanflow-front"+d.ext,"verify-ssa"+d.ext,"llvm_runtime.o"]
+    for i in 0..len(tools) {
+        if driver_transfer(d.home+tools[i],input,tools[i]) != 0 { return "" }
+    }
+    let paths = text_split(text_replace(unwrap(sources),"\r\n","\n"),"\n")
+    for i in 0..len(paths) {
+        let path = paths[i]
+        if path != "" && driver_transfer(path,input,path) != 0 { return "" }
+    }
+    return fileDigest(d,temp,input)
+}
+fn recover(d: Driver, temp: Text, item: Text, exe: Text) -> Bool {
+    if driver_kind(item) != 1 { return false }
+    let expected = read_file(file_cap(),item+".sha256")
+    if !is_ok(expected) || text_len(unwrap(expected)) != 64 { return false }
+    if driver_transfer(item,exe,"") == 0 && fileDigest(d,temp,exe) == unwrap(expected) { return true }
+    cleanTemp(exe)
+    return false
+}
+fn saveCache(d: Driver, temp: Text, dir: Text, item: Text, exe: Text) -> Bool {
+    let digest = fileDigest(d,temp,exe)
+    if digest == "" { return false }
+    let folder = driver_temp(dir)
+    if folder == "" { return false }
+    let binary = folder+"/binary"
+    let stamp = folder+"/digest"
+    let saved = driver_transfer(exe,binary,"") == 0 && is_ok(write_file(file_cap(),stamp,digest)) && driver_move(binary,item) == 0 && driver_move(stamp,item+".sha256") == 0
+    cleanTemp(binary)
+    cleanTemp(stamp)
+    cleanTemp(folder)
+    return saved
+}
+fn compileNative(d: Driver, temp: Text, exe: Text) -> Int32 {
+    let dir = d.flags["--cache-dir"]
+    var key = ""
+    var item = ""
+    if dir != "" {
+        if !cacheDir(dir,0) { driver_note("cannot create cache "+dir) return 1 }
+        key = cacheKey(d,temp)
+        if key == "" { driver_note("cannot fingerprint build inputs") return 1 }
+        item = dir+"/"+key+".native"
+        if recover(d,temp,item,exe) {
+            if map_contains(d.flags,"--verbose") { driver_note("cache hit "+key) }
+            return 0
+        }
+        if map_contains(d.flags,"--verbose") { driver_note("cache miss "+key) }
+    }
+    let generated = generate(d,temp)
+    if generated != 0 { return generated }
+    let linked = linkApp(d,temp)
+    if linked != 0 { return linked }
+    if dir != "" {
+        if cacheKey(d,temp) != key { driver_note("inputs changed during compilation") return 1 }
+        if !saveCache(d,temp,dir,item,exe) { driver_note("cannot store "+item) return 1 }
+    }
+    return 0
+}

@@ -65,6 +65,33 @@ int32_t driver_kind(const char *path) {
 #endif
 }
 
+const char *driver_tool(const char *name) {
+#ifdef _WIN32
+    wchar_t path[32768];
+    DWORD n=SearchPathW(NULL,b_wide(name),L".exe",32768,path,NULL);
+    return n && n<32768 ? b_utf8(path).s : "";
+#else
+    if(strchr(name,'/')) return access(name,X_OK) ? "" : name;
+    const char *path=getenv("PATH");
+    if(!path) return "";
+    char buf[PATH_MAX];
+    while(1) {
+        const char *sep=strchr(path,':');
+        size_t len=sep?(size_t)(sep-path):strlen(path);
+        if(len+strlen(name)+2<sizeof buf) {
+            int n=snprintf(buf,sizeof buf,"%.*s/%s",len?(int)len:1,len?path:".",name);
+            if(n>0 && n<PATH_MAX && !access(buf,X_OK) && driver_kind(buf)==1) {
+                char *tool=b_alloc(n+1,1);
+                return strcpy(tool,buf);
+            }
+        }
+        if(!sep) break;
+        path=sep+1;
+    }
+    return "";
+#endif
+}
+
 const char *driver_temp(const char *parent) {
     char *name = b_alloc(strlen(parent) + 64, 1);
 #ifdef _WIN32

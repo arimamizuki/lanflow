@@ -52,6 +52,13 @@ def exercise(build: Path, work: Path):
     expect("driver_reads_lock", locked, output="42\n")
     expect("cold", cached, output="42\n", diagnostic="cache miss")
     expect("warm", cached, output="42\n", diagnostic="cache hit")
+    for binary in cache.glob("*.native"):
+        binary.write_bytes(b"truncated")
+    expect("corrupt_artifact", cached, output="42\n", diagnostic="cache miss")
+    expect("recovered", cached, output="42\n", diagnostic="cache hit")
+    expect("missing_tool", [*cached, "--clang", work / "no compiler"], 1, diagnostic="cannot start")
+    expect("release", [*cached, "--release"], output="42\n", diagnostic="cache miss")
+    expect("release_reuse", [*cached, "--release"], output="42\n", diagnostic="cache hit")
     expect("optimization", [*cached, "--opt", "0"], output="42\n", diagnostic="cache miss")
     expect("restore", cached, output="42\n", diagnostic="cache hit")
     leaf.write_bytes(b"fn twice(i: Int32) -> Int32 { return i*3 }\n")
@@ -72,6 +79,22 @@ def exercise(build: Path, work: Path):
     expect("cycle", [app, "check"], 1, diagnostic="cyclic")
     (base / "lanflow.toml").unlink()
     expect("missing", [app, "check"], 1, diagnostic="cannot resolve")
+    # A plain file has no package-wide hash. These checks depend entirely on
+    # the same parser and import resolver used for direct compilation.
+    plain = work / "standalone"
+    plain.mkdir()
+    (plain / "main.lf").write_bytes(entry.read_bytes())
+    (plain / "helper.lf").write_bytes(module.read_bytes())
+    local = plain / "value.lf"
+    local.write_bytes(leaf.read_bytes())
+    standalone = [plain / "main.lf", "run", "--cache", "--verbose"]
+    expect("file_cold", standalone, output="65\n", diagnostic="cache miss")
+    (plain / "unrelated.lf").write_bytes(b"fn broken(\n")
+    expect("file_unrelated", standalone, output="65\n", diagnostic="cache hit")
+    local.write_bytes(b"fn twice(i: Int32, j: Int32) -> Int32 { return i+j }\n")
+    expect("file_transitive", standalone, output="18\n", diagnostic="cache miss")
+    local.unlink()
+    expect("file_missing", standalone, 1, diagnostic="cannot read module")
     expect("unknown_flags", [app, "build", "--via-ssa"], 2,
            extra=lambda: not list(work.rglob(".lf-tmp-*")))
     return rows
