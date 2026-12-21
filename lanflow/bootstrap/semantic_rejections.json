@@ -1,0 +1,62 @@
+[
+  {
+    "name": "out_of_scope",
+    "source": "fn main() -> Int32 { if true { let hidden = 1 } return hidden }",
+    "expected": "unknown binding hidden"
+  },
+  {
+    "name": "immutable_write",
+    "source": "fn main() -> Int32 { let x = 42 x = 1 return x }",
+    "expected": "cannot assign to immutable binding x"
+  },
+  {
+    "name": "bad_index",
+    "source": "fn main() -> Int32 { let xs = [1,2] return xs[true] }",
+    "expected": "expected Int32, got Bool"
+  },
+  {
+    "name": "unsigned_large",
+    "source": "fn main() -> Int32 { let x: UInt32 = 4294967296 print(x) return 0 }",
+    "expected": "integer literal out of range for UInt32"
+  },
+  {
+    "name": "bad_shift",
+    "source": "fn main() -> Int32 { return 2 << true }",
+    "expected": "bitwise operands must have the same integer type"
+  },
+  {
+    "name": "bad_floating",
+    "source": "fn main() -> Int32 { return 1.5 }",
+    "expected": "expected Int32, got Float64"
+  },
+  {
+    "name": "bad_enum",
+    "source": "enum E { Value(Int32) } fn main() -> Int32 { let k = E.Value(true) return 0 }",
+    "expected": "expected Int32, got Bool"
+  },
+  {
+    "name": "bad_propagation",
+    "source": "fn main() -> Int32 { let e: Result<Int32,Text> = err(\"no\") return e? }",
+    "expected": "? can only be used in a function returning Result<T, E>"
+  },
+  {
+    "name": "bad_async",
+    "source": "fn main() -> Int32 { return await 42 }",
+    "expected": "await expects Future<T>"
+  },
+  {
+    "name": "break_outside_loop",
+    "source": "fn main() -> Int32 { break return 0 }",
+    "expected": "break is only valid inside a loop"
+  },
+  {
+    "name": "bad_channel",
+    "source": "fn main() -> Int32 { let q: Channel<Int32> = channel(1) send(q,true) return 0 }",
+    "expected": "expected Int32, got Bool"
+  },
+  {
+    "name": "bad_divisor",
+    "source": "fn main() -> Int32 { return 2 / false }",
+    "expected": "arithmetic operands must have the same numeric type"
+  }
+]

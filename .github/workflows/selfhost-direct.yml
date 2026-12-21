@@ -69,7 +69,15 @@ jobs:
         run: |
           set -eo pipefail
           python -m pytest -q tests/test_selfhost_semantics.py tests/test_phase43_selfhost.py \
-            tests/test_integer_divrem.py tests/test_check_direct.py | tee build/proof/short.log
+            tests/test_integer_divrem.py tests/test_check_direct.py tests/test_check_rejections.py \
+            tests/test_rendezvous.py tests/test_uint32_paths.py tests/test_host_matrix.py | tee build/proof/short.log
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
+          python -m bootstrap.check_rejections --compiler "build/selfhost/stage3$ext" \
+            --output build/proof/rejections.json
+          python -m bootstrap.semantic_matrix --compiler "build/selfhost/stage3$ext" \
+            --runtime build/selfhost/llvm_runtime.o --edges-only --modes interpreter direct \
+            --output build/proof/edges --jobs 2
       - name: Full direct matrix
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
@@ -77,6 +85,8 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
           python -m bootstrap.check_direct --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --opt 0 3 --output build/proof/direct.json
+          python -m bootstrap.check_rendezvous --build build/selfhost --runs 30 \
+            --output build/proof/rendezvous.json
       - name: Full test suite
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
