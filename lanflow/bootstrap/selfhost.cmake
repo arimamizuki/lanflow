@@ -349,4 +349,32 @@ endif()
 
 configure_file("${OUT}/stage3${ext}" "${OUT}/lanflow-front${ext}" COPYONLY)
 
+if(DIRECT_LLVM)
+  foreach(compiler IN ITEMS stage1 stage2 stage3)
+    execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/driver.lf" --emit-llvm --locations
+      OUTPUT_FILE "${OUT}/${compiler}-driver.ll" RESULT_VARIABLE rc TIMEOUT 90)
+    if(NOT rc STREQUAL "0")
+      file(READ "${OUT}/${compiler}-driver.ll" diagnostic LIMIT 512)
+      message(FATAL_ERROR "Cannot emit driver with ${compiler}: ${diagnostic}")
+    endif()
+    if(NOT compiler STREQUAL "stage1")
+      run("${CMAKE_COMMAND}" -E compare_files "${OUT}/stage1-driver.ll" "${OUT}/${compiler}-driver.ll")
+    endif()
+  endforeach()
+  verify_direct(stage3-driver)
+  file(SHA256 "${OUT}/stage3-driver.ll" driver_digest)
+  message(STATUS "Driver fixed point: ${driver_digest}")
+  set(native "${OUT}/lanflow-native${ext}")
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -Wno-override-module -O2 ${threads}
+      "${OUT}/stage3-driver.ll" "${src}/driver/platform.c" "${OUT}/llvm_runtime.o" -o "${native}")
+  file(WRITE "${OUT}/clang-path.txt" "${LL_CLANG}")
+  run("${native}" check "${OUT}/tests/demo.lf")
+  run("${native}" "${OUT}/tests/demo.lf" build -o "${OUT}/tests/driver-demo${ext}" --verbose)
+  execute_process(COMMAND "${OUT}/tests/driver-demo${ext}" OUTPUT_VARIABLE output
+    RESULT_VARIABLE rc OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 15)
+  if(NOT rc STREQUAL "0" OR NOT output STREQUAL "42")
+    message(FATAL_ERROR "Driver-built program failed: ${rc}, ${output}")
+  endif()
+endif()
+
 message(STATUS "Verified compiler: ${OUT}/lanflow-front${ext}")

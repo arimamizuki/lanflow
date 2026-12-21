@@ -1,0 +1,182 @@
+// The native driver only invokes the direct compiler, verifier and linker.
+// Platform calls take individual arguments. No source path becomes a command.
+extern "C" fn driver_self() -> Text
+extern "C" fn driver_path(name: Text) -> Text
+extern "C" fn driver_kind(path: Text) -> Int32
+extern "C" fn driver_temp(parent: Text) -> Text
+extern "C" fn driver_move(src: Text, dest: Text) -> Int32
+extern "C" fn driver_remove(path: Text) -> Int32
+extern "C" fn driver_note(message: Text) -> Unit
+extern "C" fn driver_print(path: Text, error: Int32) -> Int32
+extern "C" fn driver_arg(value: Text) -> Unit
+extern "C" fn driver_exec(output: Text) -> Int32
+
+record Driver {
+    flags: Map<Text,Text>,
+    args: Array<Text>,
+    home: Text,
+    ext: Text,
+    first: Int32
+}
+
+fn parent(path: Text) -> Text {
+    var i = text_len(path)
+    while i > 0 {
+        let b = text_byte_at(path,i-1)
+        if b == 47 || b == 92 { return text_slice(path,0,i) }
+        i = i-1
+    }
+    return "./"
+}
+fn ends(path: Text, suffix: Text) -> Bool {
+    let n = text_len(path)
+    let m = text_len(suffix)
+    return n >= m && text_slice(path,n-m,n) == suffix
+}
+fn verb(name: Text) -> Bool {
+    return name == "check" || name == "emit-llvm" || name == "build" || name == "run" || name == "test"
+}
+fn usage(msg: Text) -> Int32 {
+    driver_note(msg)
+    driver_note("usage: lanflow-native <file.lf> [check|emit-llvm|build|run|test] [-o file] [--opt 0..3] [--release] [--clang path] [--verbose] [-- args...]")
+    return 2
+}
+fn parseDriver(d: Driver) -> Int32 {
+    var f = d.flags
+    var i = 0
+    while i < len(d.args) {
+        let a = d.args[i]
+        i = i+1
+        if a == "--" { return i }
+        if a == "--via-llvm" || a == "--verbose" || a == "--release" {
+            f[a] = "1"
+        } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" {
+            if i == len(d.args) || d.args[i] == "" { return -1 }
+            var key = a
+            if key == "-o" { key = "--output" }
+            f[key] = d.args[i]
+            i = i+1
+        } else if verb(a) {
+            if f["cmd"] != "" { return -1 }
+            f["cmd"] = a
+        } else {
+            if f["source"] != "" || a == "" || text_byte_at(a,0) == 45 { return -1 }
+            f["source"] = a
+        }
+    }
+    return i
+}
+fn argument(d: Driver, s: Text) -> Unit {
+    if map_contains(d.flags,"--verbose") { driver_note("argv: "+s) }
+    driver_arg(s)
+}
+fn front(d: Driver, mode: Text, output: Text) -> Int32 {
+    argument(d,d.home+"lanflow-front"+d.ext)
+    argument(d,d.flags["source"])
+    argument(d,mode)
+    argument(d,"--locations")
+    let status = driver_exec(output)
+    if status != 0 && output != "" && driver_kind(output) == 1 { driver_print(output,1) }
+    return status
+}
+fn generate(d: Driver, temp: Text) -> Int32 {
+    let ir = temp+"/app.ll"
+    let status = front(d,"--emit-llvm",ir)
+    if status != 0 { return status }
+    argument(d,d.home+"verify-ssa"+d.ext)
+    argument(d,ir)
+    let report = temp+"/verify.txt"
+    let result = driver_exec(report)
+    if result != 0 && driver_kind(report) == 1 { driver_print(report,1) }
+    return result
+}
+fn linkApp(d: Driver, temp: Text) -> Int32 {
+    let f = d.flags
+    argument(d,f["--clang"])
+    argument(d,"-O"+f["--opt"])
+    argument(d,"-Wno-override-module")
+    if d.ext == "" { argument(d,"-pthread") }
+    if map_contains(f,"--release") { argument(d,"-s") }
+    argument(d,temp+"/app.ll")
+    argument(d,d.home+"llvm_runtime.o")
+    argument(d,"-o")
+    argument(d,temp+"/program"+d.ext)
+    return driver_exec("")
+}
+fn publish(src: Text, dest: Text) -> Int32 {
+    if driver_kind(src) != 1 || driver_move(src,dest) != 0 {
+        driver_note("cannot install "+dest)
+        return 1
+    }
+    return 0
+}
+fn buildAndRun(d: Driver, temp: Text) -> Int32 {
+    let cmd = d.flags["cmd"]
+    let dest = d.flags["--output"]
+    if cmd == "check" {
+        let checked = front(d,"--borrow",temp+"/app.ll")
+        if checked != 0 { return checked }
+        return driver_print(temp+"/app.ll",0)
+    }
+    let rc = generate(d,temp)
+    if rc != 0 { return rc }
+    if cmd == "emit-llvm" {
+        if dest == "" { return driver_print(temp+"/app.ll",0) }
+        return publish(temp+"/app.ll",dest)
+    }
+    let linked = linkApp(d,temp)
+    if linked != 0 { return linked }
+    let exe = temp+"/program"+d.ext
+    if cmd == "build" { return publish(exe,dest) }
+    argument(d,exe)
+    for i in d.first..len(d.args) { argument(d,d.args[i]) }
+    return driver_exec("")
+}
+fn cleanTemp(path: Text) -> Unit {
+    if driver_kind(path) != 0 && driver_remove(path) != 0 { driver_note("cannot remove "+path) }
+}
+fn main() -> Int32 effects {io, ffi} {
+    let self = driver_self()
+    if self == "" { return usage("cannot locate native tools") }
+    var ext = ""
+    if ends(self,".exe") { ext = ".exe" }
+    let args = program_args()
+    var clang = "clang"
+    let defaultClang = read_file(file_cap(),parent(self)+"clang-path.txt")
+    if is_ok(defaultClang) { clang = unwrap(defaultClang) }
+    var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2"}
+    var d = Driver { flags:flags, args:args, home:parent(self), ext:ext, first:0 }
+    let first = parseDriver(d)
+    if first < 0 || flags["source"] == "" { return usage("invalid command") }
+    d.first = first
+    if flags["cmd"] == "" { flags["cmd"] = "check" }
+    let cmd = flags["cmd"]
+    if first < len(args) && cmd != "run" && cmd != "test" { return usage("arguments require run or test") }
+    if flags["--output"] != "" && cmd != "emit-llvm" && cmd != "build" { return usage("unexpected output") }
+    let opt = flags["--opt"]
+    if opt != "0" && opt != "1" && opt != "2" && opt != "3" { return usage("invalid optimization level") }
+    if map_contains(flags,"--release") { flags["--opt"] = "3" }
+    let source = driver_path(flags["source"])
+    if driver_kind(source) != 1 || !ends(source,".lf") { return usage("expected .lf file: "+flags["source"]) }
+    flags["source"] = source
+    if map_contains(flags,"--verbose") { driver_note("backend: selfhost SSA -> LLVM") }
+
+    if cmd == "build" && flags["--output"] == "" {
+        flags["--output"] = text_slice(source,0,text_len(source)-3)+".exe"
+    }
+    var dir = "."
+    if flags["--output"] != "" {
+        let dest = driver_path(flags["--output"])
+        if dest == "" || ends(dest,".lf") || driver_kind(dest) == 2 { return usage("invalid output path") }
+        flags["--output"] = dest
+        dir = parent(dest)
+    }
+    let temp = driver_temp(dir)
+    if temp == "" { driver_note("cannot create temporary directory in "+dir) return 1 }
+    let status = buildAndRun(d,temp)
+    cleanTemp(temp+"/app.ll")
+    cleanTemp(temp+"/verify.txt")
+    cleanTemp(temp+"/program"+ext)
+    cleanTemp(temp)
+    return status
+}
