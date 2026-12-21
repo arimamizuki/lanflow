@@ -4,63 +4,7 @@ import frontend.checker
 import frontend.borrow
 import frontend.specialize
 import frontend.c_backend
-// Resolve local modules using the parser's ImportDecl nodes. Parse each file
-// separately before joining declarations so malformed files cannot spill over.
-fn localPath(path: Text, name: Text) -> Text {
-    var cut = text_len(path)
-    while cut > 0 {
-        let ch = text_byte_at(path, cut-1)
-        if ch == 47 || ch == 92 { break }
-        cut = cut - 1
-    }
-    var result = text_slice(path, 0, cut)
-    var start = 0
-    for i in 0..text_len(name) {
-        if text_byte_at(name, i) == 46 {
-            result = result + text_slice(name, start, i) + "/"
-            start = i + 1
-        }
-    }
-    return result + text_slice(name, start, text_len(name)) + ".lf"
-}
-// Each file contributes its source followed by one LF. Record the origin
-// in the same post-order as the merge, including an empty trailing line.
-record Sources { seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool }
-fn recordSource(files: Sources, path: Text, lines: Int32) -> Unit {
-    var seen = files.seen
-    var origins = files.origins
-    let offset = seen[""]
-    for i in 0..lines { origins[offset+i+1] = path + " line=" + int_to_text(i+1) }
-    seen[""] = offset+lines
-}
-fn loadLocal(path: Text, parsedFile: State, src: Text, files: Sources, depth: Int32) -> Text effects {io} {
-    var seen = files.seen
-    seen[path] = 1
-    let c = indexTree(parsedFile.tree)
-    let imports = child(c, 1, 5)
-    var prefix = ""
-    for i in 0..arity(c, imports) {
-        let item = child(c, imports, i)
-        let file = localPath(path, atom(c, item, 1))
-        if depth >= 128 { print("err module nesting exceeds 128") return "" }
-        if map_contains(seen, file) {
-            if seen[file] == 1 { print("err cyclic module import: " + file) return "" }
-            continue
-        }
-        let data = read_file(file_cap(), file)
-        if !is_ok(data) { print("err cannot read module " + file) return "" }
-        let source = unwrap(data)
-        let parsed = parse(source)
-        if parsed.bad != 0 { print("err " + file + " line=" + int_to_text(parsed.bad)) return "" }
-        let contents = loadLocal(file, parsed, source, files, depth + 1)
-        if contents == "" { return "" }
-        prefix = prefix + contents
-    }
-    seen[path] = 2
-    if files.trace { recordSource(files, path, parsedFile.line) }
-    return prefix + src + "\n"
-}
-
+import frontend.modules
 // Direct scalar SSA backend. Blocks keep their last definition of each
 // binding. Reads before a local definition reserve a phi; incoming operands
 // are connected after the CFG is complete, including loop back edges.
