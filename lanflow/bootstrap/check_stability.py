@@ -13,7 +13,7 @@ import tempfile
 
 from bootstrap.check_direct import EXE, HERE, invoke, find_tool
 
-PROBES = ("tasks", "rendezvous", "shutdown", "features", "regressions", "runtime_values")
+PROBES = ("tasks", "rendezvous", "shutdown", "nested", "features", "regressions", "runtime_values")
 FLAGS = ["-std=c11", "-Wall", "-Werror", "-Wno-override-module"]
 THREADS = [] if EXE else ["-pthread"]
 SYSTEM = ["-lpsapi"] if EXE else ["-pthread"]

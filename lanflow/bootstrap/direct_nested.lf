@@ -1,0 +1,49 @@
+// A nested team and an awaited sender must make progress with one outer worker.
+async fn handoff(pipe: Channel<Int32>) -> Int32 {
+    send(pipe,7)
+    return 2
+}
+fn main() -> Int32 {
+    let sum = atomic(0)
+    for pass in 0..8 {
+        parallel(1) for k in 0..1 {
+            let pipe: Channel<Int32> = channel(0)
+            let waiter = handoff(pipe)
+            atomic_add(sum,recv(pipe))
+            atomic_add(sum,await waiter)
+            close(pipe)
+            parallel(3) for i in 0..11 { atomic_add(sum,i) }
+        }
+        parallel(4) for j in 0..4 {
+            parallel(2) for i in 1..4 { atomic_add(sum,i+j) }
+        }
+        parallel(8) for i in 0..2 { atomic_add(sum,1) }
+        parallel(2) for i in 0..0 { atomic_add(sum,99) }
+    }
+    if atomic_load(sum) != 864 { return 1 }
+    let q: Channel<Int32> = channel(0)
+    let token = cancel_token()
+    parallel(2) for i in 0..2 {
+        if i == 0 {
+            if is_some(recv_cancel(q,token)) { atomic_add(sum,99) }
+        } else {
+            cancel(token)
+        }
+    }
+    close(q)
+    if atomic_load(sum) != 864 { return 2 }
+    var caught = 0
+    try {
+        parallel(3) for lane in 0..3 {
+            if lane == 1 {
+                let noneHere: Option<Int32> = none()
+                atomic_add(sum,unwrap(noneHere))
+            }
+        }
+    } catch msg { caught = 1 }
+    if caught != 1 { return 3 }
+    parallel(3) for i in 0..3 { atomic_add(sum,1) }
+    if atomic_load(sum) != 867 { return 4 }
+    print(42)
+    return 0
+}
