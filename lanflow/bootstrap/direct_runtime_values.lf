@@ -1,0 +1,15 @@
+fn main() -> Int32 {
+    var xs: Array<Int32> = [3, 6]
+    let r = &mut xs[1]
+    *r = *r + 4
+    let scores: Map<Text, Int32> = Map{"ten": xs[1]}
+    let ch: Channel<Text> = channel(1)
+    send(ch,"ten")
+    let key = recv(ch)
+    close(ch)
+    if unwrap(map_get(scores,key)) != 10 { return 1 }
+    let cap = file_cap()
+    if !is_ok(write_file(cap,"roundtrip.txt",key)) { return 2 }
+    if unwrap(read_file(cap,"roundtrip.txt")) != key { return 3 }
+    return 42
+}
