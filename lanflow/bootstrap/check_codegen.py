@@ -103,7 +103,7 @@ def verify(fronts, cc="gcc", host_reference=False, *, install_dir=None):
              "cannot assign through immutable reference"),
             ("fn local() -> &Int32 { let x = 1 return &x } fn main() -> Int32 { return 0 }",
              "cannot return reference to local variable x"),
-            ("fn main() -> Int32 { print(1.5) return 0 }", "bootstrap backend does not support"),
+            ("fn main() -> Int32 { let x: UInt32 = 1 print(x) return 0 }", "bootstrap backend does not support"),
         ]:
             path.write_bytes(source.encode())
             for exe in fronts:
