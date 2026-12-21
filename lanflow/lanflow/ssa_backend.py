@@ -1737,7 +1737,9 @@ class _SSAC11Emitter:
                     lt = self._arg_type(args[0], reg_types)
                     rt = self._arg_type(args[1], reg_types)
                     le, re = self._fmt_arg(args[0]), self._fmt_arg(args[1])
-                    if op == "+" and (lt == TEXT or rt == TEXT):
+                    if lt.name == "UInt32" or rt.name == "UInt32":
+                        rhs = self.ce.uint32_binary(op, le, re)
+                    elif op == "+" and (lt == TEXT or rt == TEXT):
                         self.ce.uses_text_concat = True
                         arena = self.ce._arena_arg()
                         if lt == TEXT and rt == CHAR:

@@ -1196,6 +1196,12 @@ class _LLVMEmitter:
                     ty, lv = load_val(ins.args[0], val_types)
                     _, rv = load_val(ins.args[1], val_types)
                     llvm_op = _FLOAT_ARITH[op] if ty == "double" and op in _FLOAT_ARITH else _INT_ARITH[op]
+                    if raw_types.get(ins.result) == "UInt32":
+                        llvm_op = {"/": "udiv", "%": "urem", ">>": "lshr"}.get(op, llvm_op)
+                        if op in {"<<", ">>"}:
+                            amount = self._next_tmp()
+                            lines.append(f"  {amount} = and i32 {rv}, 31")
+                            rv = amount
                     lines.append(f"  {ins.result} = {llvm_op} {ty} {lv}, {rv}")
                 elif op in _INT_CMP and ins.result:
                     ty, lv = load_val(ins.args[0], val_types)
@@ -1213,7 +1219,10 @@ class _LLVMEmitter:
                     elif ty == "double":
                         lines.append(f"  {ins.result} = fcmp {_FLOAT_CMP[op]} double {lv}, {rv}")
                     else:
-                        lines.append(f"  {ins.result} = icmp {_INT_CMP[op]} {ty} {lv}, {rv}")
+                        pred = _INT_CMP[op]
+                        if pred.startswith("s") and any(raw_types.get(a) == "UInt32" for a in ins.args):
+                            pred = "u" + pred[1:]
+                        lines.append(f"  {ins.result} = icmp {pred} {ty} {lv}, {rv}")
                 elif op == "try.unwrap":
                     if is_task or not fn.return_type.startswith("Result<"):
                         raise LanFlowError("LLVM requires a Result-returning function for ?")
@@ -1275,6 +1284,8 @@ class _LLVMEmitter:
                         fmt_str = "%s\n" if ty == "ptr" else ("%g\n" if ty == "double" else "%d\n")
                         if raw_types.get(ins.args[0]) == "Char":
                             fmt_str = "%c\n"
+                        elif raw_types.get(ins.args[0]) == "UInt32":
+                            fmt_str = "%u\n"
                         if ty in {"i1", "i8", "i16"}:
                             wide = self._next_tmp()
                             lines.append(f"  {wide} = zext {ty} {av} to i32")

@@ -1856,6 +1856,12 @@ def optimize_ssa(module: IRModule, level: int = 1) -> IRModule:
                 for instruction in block.instructions:
                     args = tuple(replace_arg(arg) for arg in instruction.args)
                     instruction.args = args
+                    # Bare integer operands carry no signedness. Keep a typed
+                    # definition until a fold can preserve the UInt32 width.
+                    if (function.value_types.get(instruction.result) == "UInt32"
+                            and instruction.op in _PURE_OPS | {"move", "unary.-", "unary.+"}):
+                        new_instructions.append(instruction)
+                        continue
                     # A copy of address-taken storage snapshots its current value.
                     # Substituting the source after a later write would alias it.
                     if (instruction.op == "move" and instruction.result

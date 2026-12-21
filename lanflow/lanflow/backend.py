@@ -578,6 +578,15 @@ class _CEmitter:
             return f"{base} restrict"
         return base
 
+    @staticmethod
+    def uint32_binary(op: str, left: str, right: str) -> str:
+        # Large unsuffixed C literals can otherwise promote both operands
+        # to a signed long, and a shift by the word width is undefined in C.
+        right = f"(uint32_t)({right})"
+        if op in {"<<", ">>"}:
+            right = f"({right} & 31u)"
+        return f"((uint32_t)({left}) {op} {right})"
+
     def _expr_type(self, expression, span=None) -> Type:
         inferred = getattr(expression, "inferred_type", None)
         if inferred is None:
@@ -833,6 +842,9 @@ class _CEmitter:
         if isinstance(expression, BinaryExpr):
             left_type = getattr(expression.left, "inferred_type", None)
             right_type = getattr(expression.right, "inferred_type", None)
+            if any(t is not None and t.name == "UInt32" for t in (left_type, right_type)):
+                return self.uint32_binary(expression.operator, self.expr(expression.left, prelude),
+                                          self.expr(expression.right, prelude))
             if expression.operator == "+" and (left_type == TEXT or right_type == TEXT):
                 self.uses_text_concat = True
                 arena = self._arena_arg()
