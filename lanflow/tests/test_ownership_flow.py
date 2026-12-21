@@ -2,7 +2,9 @@
 import pytest
 
 from bootstrap.check_direct import HERE, cases
-from lanflow.compiler import run_source
+from lanflow.compiler import check_source, run_source
+from lanflow.errors import LanFlowError
+from lanflow.interpreter import Interpreter
 
 
 EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
@@ -18,3 +20,15 @@ def test_valid_loans(name, capsys):
     case = EDGES[name]
     assert run_source(case.source) == case.status
     assert capsys.readouterr().out == case.stdout
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_end_of_invocation_closes_listener(fail):
+    end = "let x: Option<Int32> = none() return unwrap(x)" if fail else "return 42"
+    vm = Interpreter(check_source('fn main() -> Int32 { let fd = unwrap(tcp_listen("127.0.0.1",0)) ' + end + " }"))
+    if fail:
+        with pytest.raises(LanFlowError, match="none"):
+            vm.run()
+    else:
+        assert vm.run() == 42
+    assert not vm._sockets

@@ -407,10 +407,19 @@ class Interpreter:
     def run(self) -> int:
         if "main" not in self.program:
             raise LanFlowError("program must define fn main()")
-        result = self._call("main", [])
-        for thread in self.threads:
-            thread.join()
-        return 0 if result is None else result
+        try:
+            result = self._call("main", [])
+            for thread in self.threads:
+                thread.join()
+            return 0 if result is None else result
+        finally:
+            with self._socket_lock:
+                sockets, self._sockets = self._sockets, {}
+            for sock in sockets.values():
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def _start_thread(self, target, args=()) -> threading.Thread:
         thread = threading.Thread(target=target, args=args, daemon=True)
