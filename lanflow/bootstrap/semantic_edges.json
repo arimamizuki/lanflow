@@ -172,5 +172,51 @@
     "source": "fn main() -> Int32 {\n    let q: Channel<Int32> = channel(0)\n    close(q)\n    try { send(q,1) } catch e { print(e) return 42 }\n    return 1\n}\n",
     "stdout": "send on closed channel\n",
     "status": 42
+  },
+  {
+    "name": "async_interface_snapshot",
+    "source": "record Box { value: Int32 }\ninterface Adder {\n    async fn add(self: Box, n: Int32, gate: Channel<Int32>) -> Int32\n}\nimpl Adder for Box {\n    async fn add(self: Box, n: Int32, gate: Channel<Int32>) -> Int32 {\n        return self.value + n + recv(gate)\n    }\n}\nfn main() -> Int32 {\n    var x = Box { value: 39 }\n    let gate: Channel<Int32> = channel(1)\n    let future = x.add(2,gate)\n    x.value = 100\n    send(gate,1)\n    print(await future)\n    close(gate)\n    return await future\n}\n",
+    "status": 42,
+    "stdout": "42\n"
+  },
+  {
+    "name": "async_interface_order",
+    "source": "record Base { value: Int32 }\ninterface Offset { async fn add(self: Base, by: Int32) -> Int32 }\nimpl Offset for Base {\n    async fn add(self: Base, by: Int32) -> Int32 { return self.value + by }\n}\nfn receiver() -> Base { print(1) return Base { value: 40 } }\nfn argument() -> Int32 { print(2) return 2 }\nfn main() -> Int32 { return await receiver().add(argument()) }\n",
+    "status": 42,
+    "stdout": "1\n2\n"
+  },
+  {
+    "name": "async_interface_error",
+    "source": "record Source { code: Int32 }\ninterface Read { async fn read(self: Source) -> Int32 }\nimpl Read for Source {\n    async fn read(self: Source) -> Int32 {\n        let bad: Result<Int32,Int32> = err(self.code)\n        return unwrap(bad)\n    }\n}\nfn main() -> Int32 {\n    let s = Source { code: 5 }\n    let future = s.read()\n    try { return await future } catch e { print(e) }\n    try { return await future } catch again { print(again) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: 5\nunwrap called on err: 5\n"
+  },
+  {
+    "name": "generic_module_recursion",
+    "source": "module app\nimport one\nimport two\nfn main() -> Int32 {\n    print(recurse(\"first\",42,2))\n    print(forward(\"next\",true))\n    return forward(42,\"last\")\n}\n",
+    "modules": [
+      [
+        "one",
+        "module one\nfn recurse<A,B>(x: A, y: B, n: Int32) -> A {\n    if n == 0 { return x }\n    return recurse(x,y,n-1)\n}\n"
+      ],
+      [
+        "two",
+        "module two\nimport one\nfn forward<X,Y>(x: X, y: Y) -> X { return recurse(x,y,3) }\n"
+      ]
+    ],
+    "status": 42,
+    "stdout": "first\nnext\n"
+  },
+  {
+    "name": "returned_generic_closure",
+    "source": "fn keep<T>(x: T) -> Fn<T> { return fn() -> T { return x } }\nfn main() -> Int32 {\n    let first = keep(\"text\")\n    let next = keep(42)\n    let other = keep(99)\n    print(first())\n    print(other())\n    return next()\n}\n",
+    "status": 42,
+    "stdout": "text\n99\n"
+  },
+  {
+    "name": "generic_key_collision",
+    "source": "record A_B { x: Int32 }\nrecord C { x: Int32 }\nrecord A { x: Int32 }\nrecord B_C { x: Int32 }\nfn first<X,Y>(x: X, y: Y) -> X { return x }\nfn main() -> Int32 {\n    let left = first(A_B { x: 21 },C { x: 0 })\n    let right = first(A { x: 21 },B_C { x: 0 })\n    return left.x + right.x\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

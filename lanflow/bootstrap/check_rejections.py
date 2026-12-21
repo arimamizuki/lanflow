@@ -6,10 +6,11 @@ import json
 from pathlib import Path
 import tempfile
 
-from bootstrap.check_direct import HERE, invoke
+from bootstrap.check_direct import Case, HERE, invoke, prepare
 from bootstrap.width_cases import rejected as width_rejections
-from lanflow.compiler import check_source
+from lanflow.compiler import check_file
 from lanflow.errors import LanFlowError
+from lanflow.monomorph import monomorphize_program
 
 
 def cases():
@@ -21,9 +22,15 @@ def cases():
                 yield row
 
 
-def host_diagnostic(source):
+def fixture(row, cwd):
+    return prepare(Case("negative", row["name"], 1, "", row["source"], row.get("modules", ())), cwd)
+
+
+def host_diagnostic(row, path):
     try:
-        check_source(source)
+        program = check_file(path)
+        if row.get("stage") == "specialize":
+            monomorphize_program(program)
     except LanFlowError as exc:
         return exc.message
     return None
@@ -43,11 +50,11 @@ def main(argv=None):
     compiler = args.compiler.resolve(strict=True)
     rows = []
     for row in cases():
-        host = host_diagnostic(row["source"])
         with tempfile.TemporaryDirectory(prefix="lf-reject-") as folder:
             cwd = Path(folder)
-            (cwd / "input.lf").write_bytes(row["source"].encode("utf-8"))
-            native = invoke([compiler, "input.lf", "--emit-llvm"], cwd, args.timeout)
+            src = fixture(row, cwd)
+            host = host_diagnostic(row, cwd / src)
+            native = invoke([compiler, src, "--emit-llvm"], cwd, args.timeout)
         passed = host == row["expected"] and rejected(native, row["expected"])
         rows.append(dict(**row, host=host, native=native, passed=passed))
         if not passed:

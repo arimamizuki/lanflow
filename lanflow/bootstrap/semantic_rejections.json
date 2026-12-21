@@ -58,5 +58,41 @@
     "name": "bad_divisor",
     "source": "fn main() -> Int32 { return 2 / false }",
     "expected": "arithmetic operands must have the same numeric type"
+  },
+  {
+    "name": "async_impl_for_sync",
+    "source": "record R { value: Int32 }\ninterface I { fn get(self: R) -> Int32 }\nimpl I for R { async fn get(self: R) -> Int32 { return self.value } }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "method async mismatch for get"
+  },
+  {
+    "name": "sync_impl_for_async",
+    "source": "record R { value: Int32 }\ninterface I { async fn get(self: R) -> Int32 }\nimpl I for R { fn get(self: R) -> Int32 { return self.value } }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "method async mismatch for get"
+  },
+  {
+    "name": "constraint_not_satisfied",
+    "source": "record R { value: Int32 }\ninterface I { fn get(self: R) -> Int32 }\nfn keep<T>(x: T) -> T where T: I { return x }\nfn main() -> Int32 { return keep(42) }\n",
+    "expected": "type Int32 does not implement I"
+  },
+  {
+    "name": "module_duplicate_function",
+    "source": "module app\nimport left\nimport right\nfn main() -> Int32 { return choose(42) }\n",
+    "modules": [
+      [
+        "left",
+        "module left\nfn choose<T>(x: T) -> T { return x }\n"
+      ],
+      [
+        "right",
+        "module right\nfn choose<T>(x: T) -> T { return x }\n"
+      ]
+    ],
+    "expected": "duplicate function declaration"
+  },
+  {
+    "name": "infinite_generic",
+    "source": "fn grow<T>(x: T) -> Int32 { return grow([x]) }\nfn main() -> Int32 { return grow(0) }\n",
+    "stage": "specialize",
+    "expected": "generic instantiation depth exceeds 32"
   }
 ]

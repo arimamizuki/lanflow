@@ -1,11 +1,13 @@
-from bootstrap.check_rejections import cases, host_diagnostic, rejected
+from bootstrap.check_rejections import cases, fixture, host_diagnostic, rejected
 
 
-def test_checked_diagnostics_match_their_specs():
+def test_checked_diagnostics_match_their_specs(tmp_path):
     rows = list(cases())
     assert rows and len({row["name"] for row in rows}) == len(rows)
-    for row in rows:
-        assert host_diagnostic(row["source"]) == row["expected"], row["name"]
+    for idx, row in enumerate(rows):
+        cwd = tmp_path / str(idx)
+        cwd.mkdir()
+        assert host_diagnostic(row, cwd / fixture(row, cwd)) == row["expected"], row["name"]
 
 
 def test_no_partial_output_or_abnormal_exit():
