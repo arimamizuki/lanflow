@@ -17,6 +17,14 @@ def peak_bytes():
         if not c.windll.psapi.GetProcessMemoryInfo(c.c_void_p(-1),c.byref(counters),counters.cb):
             raise c.WinError()
         return counters.peak
+    import sys
+    if sys.platform.startswith("linux"):
+        # Ignore a pre-exec parent high water mark inherited by getrusage.
+        with open("/proc/self/status", encoding="utf8") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])*1024
+        raise RuntimeError("Linux VmHWM unavailable")
     import resource
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
 

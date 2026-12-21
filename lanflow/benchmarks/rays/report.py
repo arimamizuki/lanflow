@@ -199,7 +199,7 @@ def main():
         (out/("build-"+name)).write_bytes((args.compilation/name).read_bytes())
     (out/"passes.json").write_bytes((json.dumps({k:proof[k] for k in ("source","observations")},indent=2)+"\n").encode())
     metadata={k:manifest[k] for k in ("revision","platform","processor","cpus","python","seed","runs","reference","executables")}
-    metadata["tools"]=list(manifest["versions"].values())
+    metadata["tools"]=[v.splitlines()[0] for v in manifest["versions"].values()]
     metadata["inputs"]=[dict(name=k.replace("\\","/").split("/")[-1],sha256=v) for k,v in manifest["inputs"].items()]
     metadata["compilation"]=[{k:cmd[k] for k in ("tag","elapsed_ns","status")} for cmd in manifest["commands"] if cmd["group"]=="build"]
     (out/"environment.json").write_bytes((json.dumps(metadata,indent=2)+"\n").encode())
