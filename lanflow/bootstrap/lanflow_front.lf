@@ -4601,6 +4601,65 @@ fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     return ""
 }
 
+// Fixed C prototypes share the scalar register representation. Text crosses
+// this boundary as a borrowed UTF-8 pointer, never as the internal BV box.
+fn llForeignType(c: Checker, name: Text, result: Bool) -> Text {
+    if name == "Char" || name == "PyValue" || !ffiType(name) {
+        return reject(c,"direct LLVM: unsupported C ABI type "+name)
+    }
+    let ty = llType(c,name)
+    if ty == "i1" || ty == "i8" || ty == "i16" {
+        if result { return "zeroext "+ty }
+        return ty+" zeroext"
+    }
+    return ty
+}
+fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
+    let c = g.c
+    var operands = ""
+    let params = child(c,decl,2)
+    for i in 0..arity(c,params) {
+        let ty = typeAt(c,child(c,params,i),2)
+        var v = llExpr(g,child(c,args,i))
+        if ty == "Text" {
+            let slot = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 2")
+            v = llReg(g,"load ptr, ptr "+slot)
+        }
+        operands = appendType(operands,llForeignType(c,ty,false)+" "+v)
+    }
+    let ret = typeAt(c,decl,3)
+    let call = "call "+llForeignType(c,ret,true)+" @"+atom(c,decl,1)+"("+operands+")"
+    if ret == "Unit" { llLine(g,"  "+call) return "" }
+    let raw = llReg(g,call)
+    if ret == "Text" { return llReg(g,"call ptr @lf_external_text(ptr "+raw+")") }
+    return raw
+}
+fn llForeignDeclarations(g: LL, externs: Int32) -> Unit {
+    let c = g.c
+    for i in 0..arity(c,externs) {
+        let decl = child(c,externs,i)
+        let name = atom(c,decl,1)
+        let params = child(c,decl,2)
+        var types = ""
+        for j in 0..arity(c,params) {
+            types = appendType(types,llForeignType(c,typeAt(c,child(c,params,j),2),false))
+        }
+        let ret = llForeignType(c,typeAt(c,decl,3),true)
+        let symbol = "@"+name
+        if name == "puts" && types == "ptr" && ret == "i32" { continue }
+        var conflict = intrinsic(name) != ""
+        for k in 0..number(c,"ll.size") {
+            let line = g.lines[k]
+            if text_contains(line,symbol+" = ") { conflict = true }
+            if text_contains(line," "+symbol+"(") && (text_slice(line,0,7) == "define " || text_slice(line,0,8) == "declare ") { conflict = true }
+        }
+        for k in 0..number(c,"ll.globals") {
+            if text_contains(g.lines[-1-k],symbol+" = ") { conflict = true }
+        }
+        if conflict { reject(c,"direct LLVM: conflicting C symbol "+name) return }
+        llLine(g,"declare "+ret+" "+symbol+"("+types+")")
+    }
+}
 fn llValue(g: LL, n: Int32) -> Text {
     let c = g.c
     if c.facts["!"] != "" { return "" }
@@ -4722,6 +4781,7 @@ fn llValue(g: LL, n: Int32) -> Text {
         } else if tag(c,callee) != "NameExpr" { return reject(c,"direct LLVM: indirect call") }
         var symbol = "@lf"+int_to_text(decl)
         if decl != 0 {
+            if tag(c,decl) == "ExternDecl" { return llForeignCall(g,decl,args) }
             if arity(c,child(c,decl,5)) != 0 { symbol = "@"+instanceName(g.work,decl,args) }
             if atom(c,decl,8) == "true" {
                 mark(c,"ll.runtime",1)
@@ -5231,6 +5291,15 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     llLine(g,"@ffmt = private constant [4 x i8] c\"%g\\0A\\00\"")
     llLine(g,"@yes = private constant [5 x i8] c\"true\\00\"")
     llLine(g,"@no = private constant [6 x i8] c\"false\\00\"")
+    let externs = child(c,1,11)
+    for i in 0..arity(c,externs) {
+        if typeAt(c,child(c,externs,i),3) == "Text" {
+            mark(c,"ll.runtime",1)
+            mark(c,"usesCatch",1)
+            llLine(g,"declare ptr @lf_external_text(ptr)")
+            break
+        }
+    }
     let stages = child(c,1,9)
     for i in 0..arity(c,stages) {
         let decl = child(c,stages,i)
@@ -5241,10 +5310,8 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
         let methods = child(c,child(c,impls,i),3)
         for j in 0..arity(c,methods) { llFunction(g,child(c,methods,j)) }
     }
-    for index in [11,12] {
-        let first = child(c,child(c,1,index),0)
-        if first != 0 { reject(c,"direct LLVM: unsupported declaration "+tag(c,first)) }
-    }
+    let pythonImport = child(c,child(c,1,12),0)
+    if pythonImport != 0 { reject(c,"direct LLVM: unsupported declaration "+tag(c,pythonImport)) }
     let funcs = child(c,1,1)
     for i in 0..arity(c,funcs) {
         if c.facts["!"] != "" { break }
@@ -5275,6 +5342,8 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     if number(c,"ll.runtime") != 0 { llLine(g,"  call void @lf_finish()") }
     llLine(g,"  ret i32 "+exitCode)
     llLine(g,"}")
+    llForeignDeclarations(g,externs)
+    if c.facts["!"] != "" { print("err "+c.facts["!"]) return 1 }
     for i in 0..number(c,"ll.globals") { print(g.lines[-1-i]) }
     for i in 0..number(c,"ll.size") { print(g.lines[i]) }
     return 0

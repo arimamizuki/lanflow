@@ -42,6 +42,20 @@ BV *lf_text_replace(BV *x, BV *old_s, BV *new_s) { return box(b_text_replace(*x,
 BV *lf_text_join(BV *parts, BV *sep) { return box(b_text_join(*parts, *sep)); }
 BV *lf_int_to_text(BV *x) { return box(b_int_to_text(*x)); }
 BV *lf_text_from_utf8(BV *v) { return box(b_text_from_utf8(*v)); }
+/* Foreign Text returns are borrowed NUL-terminated UTF-8. Validate and copy
+   immediately, including when the C implementation reuses a static buffer. */
+BV *lf_external_text(const char *s) {
+    if (!s) {
+        b_error = "null Text from C";
+        return box(bt(""));
+    }
+    BV result = b_text_from_utf8(bt(s));
+    if (result.kind != B_OK) {
+        b_error = result.items[0].s;
+        return box(bt(""));
+    }
+    return box(result.items[0]);
+}
 
 BV *lf_map(void) { return box(b_map()); }
 void lf_put(BV *v, BV *k, BV *x) { b_put(*v, *k, *x); }
