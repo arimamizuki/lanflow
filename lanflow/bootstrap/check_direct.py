@@ -29,6 +29,7 @@ class Case:
     stdout: str
     source: str | None = None
     modules: tuple[tuple[str, str], ...] = ()
+    binary_inputs: tuple[tuple[str, str], ...] = ()
 
 
 def cases(path: Path, suite: str):
@@ -77,6 +78,10 @@ def prepare(case, work):
                         ignore=shutil.ignore_patterns("*.exe", "*.o", "*.ll", ".lanflow-cache"))
         return Path("examples") / (case.name + ".lf")
     src = Path("input.lf")
+    for name, data in case.binary_inputs:
+        if not name.isidentifier():
+            raise ValueError(f"invalid fixture name: {name}")
+        (work / f"{name}.bin").write_bytes(bytes.fromhex(data))
     for name, contents in case.modules:
         if not name.isidentifier() or name == "input":
             raise ValueError(f"invalid module name: {name}")

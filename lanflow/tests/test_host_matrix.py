@@ -4,7 +4,7 @@ import subprocess
 
 import pytest
 
-from bootstrap.check_direct import HERE, ROOT, Case, cases
+from bootstrap.check_direct import HERE, ROOT, Case, cases, prepare
 from lanflow.compiler import build_llvm_native_source, build_native_source, run_file, run_source
 
 CASES = {case.name: case for case in cases(HERE / "codegen_cases.json", "codegen")}
@@ -42,9 +42,13 @@ def test_llvm_aggregate_cases(name, level, tmp_path):
     "enum_nested", "cancel_future", "generic_borrow_local", "rendezvous",
     "async_interface_order", "async_interface_snapshot", "generic_key_collision",
     "closure_capture_time", "async_capture_time", "async_propagate_error",
+    "tcp_stale_handle", "tcp_port_range", "tcp_binary_eof", "tcp_port_busy",
+    "tcp_text_eof", "files_capability", "files_utf8", "monotonic_environment",
+    "bytes_invalid_and_empty",
 ])
 def test_host_edges(mode, level, name, tmp_path):
     case = EDGES[name]
+    prepare(case, tmp_path)
     exe = tmp_path / "edge.exe"
     if mode == "llvm":
         if not (shutil.which("clang") or shutil.which("clang-20")):
@@ -54,5 +58,5 @@ def test_host_edges(mode, level, name, tmp_path):
         if not shutil.which("gcc"):
             pytest.skip("requires gcc")
         build_native_source(case.source, exe, via_ssa=mode == "ssa", opt_level=level)
-    done = subprocess.run([exe], capture_output=True, text=True, timeout=10)
+    done = subprocess.run([exe], cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert (done.returncode, done.stdout, done.stderr) == (case.status, case.stdout, "")
