@@ -41,6 +41,8 @@ class Borrowck:
     def check(self, program: Program) -> OwnershipFacts:
         self._aliases = {a.name: a.target for a in getattr(program, "type_aliases", [])}
         self._records = {r.name:r for r in program.records}
+        self._enums = {e.name:e for e in program.enums}
+        self._handlers = []
         facts = OwnershipFacts({}, [])
         for fn in program.functions:
             self._function(fn, facts)
@@ -74,6 +76,9 @@ class Borrowck:
             return False
         if name in self._aliases:
             return self._contains_reference(self._aliases[name],seen|{name})
+        if name in self._enums:
+            return any(self._contains_reference(t, seen | {name})
+                       for v in self._enums[name].variants for t in v.payload_types)
         rec = self._records.get(name)
         return bool(rec and any(self._contains_reference(f.type_name,seen|{name}) for f in rec.fields))
 
@@ -110,6 +115,34 @@ class Borrowck:
                     del active[ref]
             self._statement(stmt, active, records, facts, fn_name, return_name,
                             params or set(), after)
+            # If the next operation raises, the handler may observe this
+            # intermediate state even when a later assignment replaces it.
+            if self._handlers:
+                self._merge_loans(self._handlers[-1], [self._handlers[-1], active])
+
+    @staticmethod
+    def _merge_loans(dest, branches, live=None):
+        for name in list(dest):
+            if live is not None and name not in live:
+                continue
+            merged = []
+            for branch in branches:
+                for loan in branch.get(name, ()):
+                    if loan not in merged:
+                        merged.append(loan)
+            dest[name] = merged
+
+    def _arm_loans(self, node, index, active, params):
+        branch = {k: list(v) for k, v in active.items()}
+        if index < len(node.arm_bindings):
+            for binding in node.arm_bindings[index]:
+                if self._contains_reference(node.binding_types.get((index, binding))):
+                    branch[binding] = [
+                        _Borrow(binding, owner, mutable, local, span, path)
+                        for owner, path, mutable, local, span in
+                        self._extract_borrow_origins(node.subject, active, params)
+                    ]
+        return branch
 
     def _register_derived_borrows(self, ref_name: str, expr, params, active, records, facts, replace: bool = False) -> bool:
         origins = self._extract_borrow_origins(expr, active, params)
@@ -165,8 +198,9 @@ class Borrowck:
             )
         if isinstance(expr, MatchExpr):
             out: list[tuple[str, tuple[str, ...], bool, bool, object]] = []
-            for _, _, branch in expr.arms:
-                out.extend(self._extract_borrow_origins(branch, active, params))
+            for i, (_, _, branch) in enumerate(expr.arms):
+                arm = self._arm_loans(expr, i, active, params)
+                out.extend(self._extract_borrow_origins(branch, arm, params))
             return out
         if isinstance(expr, CallExpr):
             inf = getattr(expr, "inferred_type", None)
@@ -289,23 +323,38 @@ class Borrowck:
                 if isinstance(stmt, (WhileStmt, DoWhileStmt)):
                     for cond_expr in self._stmt_header_exprs(stmt):
                         self._check_expr(cond_expr, active, facts)
+        if isinstance(stmt, TryCatchStmt):
+            normal = {key:list(entries) for key,entries in active.items()}
+            handler = {key:list(entries) for key,entries in active.items()}
+            self._handlers.append(handler)
+            try:
+                self._block(stmt.try_block, normal, records, facts, fn_name, return_name, params,
+                            live_out | self._names(stmt.catch_block))
+            finally:
+                self._handlers.pop()
+            self._block(stmt.catch_block, handler, records, facts, fn_name, return_name, params, live_out)
+            self._merge_loans(active, [normal, handler], live_out)
+            return
+        if isinstance(stmt, SelectStmt):
+            for case in stmt.cases:
+                self._check_expr(case.operation, active, facts)
         exits = []
-        for child in self._child_blocks(stmt):
-            branch = {key: list(entries) for key, entries in active.items()}
+        for i, child in enumerate(self._child_blocks(stmt)):
+            branch = (self._arm_loans(stmt, i, active, params) if isinstance(stmt, MatchStmt)
+                      else {key: list(entries) for key, entries in active.items()})
             self._block(child, branch, records, facts, fn_name, return_name, params, live_out)
             exits.append(branch)
-        if isinstance(stmt, IfStmt):
-            if not stmt.else_block:
-                exits.append(dict(active))
-            for name in active.keys() & live_out:
-                merged = []
-                for branch in exits:
-                    for loan in branch.get(name, []):
-                        if loan not in merged:
-                            merged.append(loan)
-                active[name] = merged
+        if isinstance(stmt, IfStmt) and not stmt.else_block:
+            exits.append(active)
+        if exits and isinstance(stmt, (IfStmt, MatchStmt, SelectStmt)):
+            self._merge_loans(active, exits, live_out)
 
     def _check_return_escape(self, expr, active, params, return_name, facts):
+        if isinstance(expr, MatchExpr):
+            for i, (_, _, branch) in enumerate(expr.arms):
+                arm = self._arm_loans(expr, i, active, params)
+                self._check_return_escape(branch, arm, params, return_name, facts)
+            return
         if isinstance(expr, LambdaExpr):
             for _, borrow in self._captured_borrows(expr, active):
                 self._violate(facts, f"cannot return closure capturing borrowed binding {borrow.owner}", expr.span)
@@ -452,8 +501,8 @@ class Borrowck:
             return
         if isinstance(expr, MatchExpr):
             self._check_expr(expr.subject, active, facts)
-            for _, _, branch in expr.arms:
-                self._check_expr(branch, active, facts, allow_borrow=allow_borrow)
+            for i, (_, _, branch) in enumerate(expr.arms):
+                self._check_expr(branch, self._arm_loans(expr, i, active, set()), facts, allow_borrow=allow_borrow)
             return
         for child in self._direct_expr_children(expr):
             self._check_expr(child, active, facts)

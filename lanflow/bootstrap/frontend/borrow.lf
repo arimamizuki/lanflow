@@ -102,8 +102,20 @@ fn carriesLoan(c: Checker, ty: Text, seen: Text) -> Bool {
     for i in 0..typeCount(ty) {
         if carriesLoan(c,typeArg(ty,i),seen) { return true }
     }
+    if text_contains(seen," "+base+" ") { return false }
+    let enumId = number(c,"enum:"+base)
+    if enumId != 0 {
+        var variant = child(c,child(c,enumId,2),0)
+        while variant != 0 {
+            let payload = child(c,variant,2)
+            for i in 0..arity(c,payload) {
+                if carriesLoan(c,typeAt(c,payload,i),seen+base+" ") { return true }
+            }
+            variant = sibling(c,variant)
+        }
+    }
     let recordId = number(c,"record:"+base)
-    if recordId == 0 || text_contains(seen," "+base+" ") { return false }
+    if recordId == 0 { return false }
     var f = child(c,child(c,recordId,2),0)
     while f != 0 {
         if carriesLoan(c,typeAt(c,f,2),seen+base+" ") { return true }
@@ -140,6 +152,25 @@ fn captureLoans(c: Checker, l: Loans, n: Int32, initial: Loans, mode: Text) -> L
                 i = l.next[i]
             }
         }
+    }
+    return out
+}
+fn patternLoans(c: Checker, l: Loans, n: Int32, index: Int32) -> Loans {
+    let names = child(c,child(c,n,3),index)
+    var out = l
+    var id = child(c,names,0)
+    while id != 0 {
+        if number(c,"payloadRef:"+int_to_text(id)) != 0 {
+            var empty = l
+            empty.head = 0
+            let values = origins(c,l,child(c,n,1),empty,false)
+            var i = values.head
+            while i != 0 {
+                out = loanAdd(out,c.words[id],values.roots[i],values.paths[i],values.exclusive[i])
+                i = values.next[i]
+            }
+        }
+        id = sibling(c,id)
     }
     return out
 }
@@ -196,9 +227,11 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
         out = origins(c, l, child(c, n, 3), out, force)
     } else if kind == "MatchExpr" {
         var arm = child(c, b, 0)
+        var index = 0
         while arm != 0 {
-            out = origins(c, l, child(c, arm, 2), out, force)
+            out = origins(c,patternLoans(c,l,n,index),child(c,arm,2),out,force)
             arm = sibling(c, arm)
+            index = index + 1
         }
     } else if kind == "CallExpr" && loanCarrier(c,inferred(c,n)) {
         var arg = child(c, b, 0)
@@ -248,6 +281,13 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
     let kind = tag(c, n)
     let a = child(c, n, 1)
     let b = child(c, n, 2)
+    if kind == "MatchExpr" {
+        if !escape { loanExpr(c,l,a,false,false) }
+        for i in 0..arity(c,b) {
+            loanExpr(c,patternLoans(c,l,n,i),child(c,child(c,b,i),2),allow,escape)
+        }
+        return
+    }
     if escape {
         if kind == "LambdaExpr" { captureLoans(c,l,n,l,"return") return }
         if kind == "DerefExpr" {
@@ -336,18 +376,10 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
             }
             return
         }
-        if kind == "IfExpr" || kind == "MatchExpr" {
+        if kind == "IfExpr" {
             loanExpr(c, l, a, false, false)
-            if kind == "IfExpr" {
-                loanExpr(c, l, b, allow, false)
-                loanExpr(c, l, child(c, n, 3), allow, false)
-            } else {
-                var arm = child(c, b, 0)
-                while arm != 0 {
-                    loanExpr(c, l, child(c, arm, 2), allow, false)
-                    arm = sibling(c, arm)
-                }
-            }
+            loanExpr(c, l, b, allow, false)
+            loanExpr(c, l, child(c, n, 3), allow, false)
             return
         }
     }
@@ -467,11 +499,32 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
         var arms = b
         var index = 2
         if kind == "SelectStmt" { arms = a index = 3 }
-        var arm = child(c, arms, 0)
-        while arm != 0 {
-            loanBlock(c, l, child(c, arm, index),live,c.jump[n])
-            arm = sibling(c, arm)
+        var merged = l
+        merged.head = 0
+        for i in 0..arity(c,arms) {
+            let arm = child(c,arms,i)
+            var inputs = l
+            if kind == "MatchStmt" { inputs = patternLoans(c,l,n,i) }
+            else { loanExpr(c,l,child(c,arm,2),false,false) }
+            let exitLoans = loanBlock(c,inputs,child(c,arm,index),live,c.jump[n])
+            merged = joinLoans(l,merged,exitLoans)
         }
+        if kind == "SelectStmt" && tag(c,b) == "Block" {
+            merged = joinLoans(l,merged,loanBlock(c,l,b,live,c.jump[n]))
+        }
+        return merged
+    }
+    if kind == "TryCatchStmt" {
+        let outer = number(c,"activeHandler")
+        let key = "handlerLoans:"+int_to_text(n)
+        mark(c,"activeHandler",n)
+        mark(c,key,l.head)
+        let normal = loanBlock(c,l,a,live,n)
+        mark(c,"activeHandler",outer)
+        var interrupted = l
+        interrupted.head = number(c,key)
+        let recovered = loanBlock(c,interrupted,d,live,c.jump[n])
+        return joinLoans(l,normal,recovered)
     }
     if kind == "WhileStmt" || kind == "DoWhileStmt" || kind == "ForStmt" {
         var body = b
@@ -528,6 +581,15 @@ fn loanBlock(c: Checker, initial: Loans, body: Int32, parent: Text, after: Int32
             l = loanFilter(c, l, "", prefix, n)
         }
         l = loanStatement(c, l, n, prefix)
+        // An exception can transfer control before the next reassignment.
+        let handler = number(c,"activeHandler")
+        if handler != 0 {
+            let key = "handlerLoans:"+int_to_text(handler)
+            var captured = l
+            captured.head = number(c,key)
+            let combined = joinLoans(captured,captured,l)
+            mark(c,key,combined.head)
+        }
         n = sibling(c, n)
     }
     return l

@@ -1117,6 +1117,12 @@ fn checkMatch(c: Checker, n: Int32, expr: Bool) -> Text {
     let arms = child(c, n, 2)
     let bindings = child(c, n, 3)
     let prefix = "arm" + int_to_text(n) + ":"
+    // A loop back edge can revisit the same match node.
+    var clear = child(c,variants,0)
+    while clear != 0 {
+        mark(c,prefix+atom(c,clear,1),0)
+        clear = sibling(c,clear)
+    }
     var wildcard = false
     var duplicate = ""
     var missing = ""
@@ -1165,8 +1171,13 @@ fn checkMatch(c: Checker, n: Int32, expr: Bool) -> Text {
             for j in 0..arity(c, names) {
                 let key = atom(c, names, j)
                 if key != "_" {
-                    if lookup(inner, key) != "" { return reject(c, "duplicate binding " + key) }
-                    bind(inner, key, subst(typeAt(c, payload, j), mapping), false)
+                    let site = "pattern:"+localKey(arm,key)
+                    let id = child(c,names,j)
+                    if lookup(inner,key) != "" && number(c,site) != id { return reject(c,"duplicate binding "+key) }
+                    mark(c,site,id)
+                    let bindingType = subst(typeAt(c,payload,j),mapping)
+                    bind(inner,key,bindingType,false)
+                    if loanCarrier(c,bindingType) { mark(c,"payloadRef:"+int_to_text(id),1) }
                 }
             }
         }

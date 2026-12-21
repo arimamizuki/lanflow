@@ -681,6 +681,7 @@ class TypeChecker:
                 raise LanFlowError("match subject must have an enum type", statement.subject.span)
             pattern_enum = self._specialize_enum(enum, subject_type)
             PatternChecker().check(statement.arms, statement.arm_bindings, pattern_enum, statement.span)
+            statement.binding_types = {}
             branch_envs = []
             for index, (enum_name, variant, body) in enumerate(statement.arms):
                 if enum_name == "_" or variant == "_":
@@ -698,6 +699,7 @@ class TypeChecker:
                         if binding in branch_env:
                             raise LanFlowError(f"duplicate binding {binding}", statement.span)
                         branch_env[binding] = Symbol(self._convert_type(payload_type), mutable=False)
+                        statement.binding_types[index, binding] = branch_env[binding].type
                 self._block(body, branch_env)
                 branch_envs.append(branch_env)
             self._merge_moved(env, branch_envs)
@@ -856,6 +858,7 @@ class TypeChecker:
                 raise LanFlowError("match expression subject must have an enum type", expression.subject.span)
             pattern_enum = self._specialize_enum(enum, subject_type)
             PatternChecker().check(expression.arms, expression.arm_bindings, pattern_enum, expression.span)
+            expression.binding_types = {}
             branch_envs = []
             result_type = None
             for index, (enum_name, variant, branch) in enumerate(expression.arms):
@@ -875,6 +878,7 @@ class TypeChecker:
                         if binding in branch_env:
                             raise LanFlowError(f"duplicate binding {binding}", expression.span)
                         branch_env[binding] = Symbol(self._convert_type(payload_type), mutable=False)
+                        expression.binding_types[index, binding] = branch_env[binding].type
                 branch_type = self._expr(branch, branch_env)
                 branch_envs.append(branch_env)
                 if result_type is None:
