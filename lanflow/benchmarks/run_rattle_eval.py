@@ -1,6 +1,6 @@
-r"""Run from the repo root with D:\anaconda\python.exe (Windows)."""
+"""Replay the LanFlow project workloads in a new directory. No Rattle scores."""
 
-import hashlib, json, os, platform, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, platform, random, shutil, statistics, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,28 +9,36 @@ from lanflow.compiler import check_source, build_native_source
 from lanflow.ssa_backend import emit_c11_from_ssa
 from lanflow.audit import audit_source
 from benchmarks.run_benchmarks import _large_soa_source, W7_PIPELINE_SOURCE
+from benchmarks.bounded_run import bounded
 
-PY = Path(r"D:\anaconda\python.exe")
-GCC = Path(r"D:\c++\bin\gcc.exe")
+PY = Path(sys.executable)
+GCC = None
+LOG = None
 CLI = [PY, "-m", "lanflow.cli"]
 BOOT = ROOT / "bootstrap/lanflow_front.lf"
-os.environ.update(
-    PATH=str(GCC.parent) + os.pathsep + os.environ["PATH"],
-    PYTHONHASHSEED="0",
-    PYTHONUTF8="1",
-    LC_ALL="C",
-)
+EXE = ".exe" if os.name=="nt" else ""
 
 
-def run(*args, allowed=(0,)):
-    r = subprocess.run(
-        args,
-        cwd=ROOT,
-        capture_output=True,
-        encoding="utf8",
-        errors="replace",
-        timeout=300,
-    )
+def record(row):
+    if LOG is not None:
+        with LOG.open("a",encoding="utf8") as f:
+            f.write(json.dumps(row,allow_nan=False)+"\n")
+
+
+def run(*args, allowed=(0,), cwd=ROOT, timeout=300):
+    row = dict(command=list(map(str,args)),cwd=str(cwd))
+    start = time.perf_counter_ns()
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, encoding="utf8",
+                           errors="replace", timeout=timeout)
+        r.elapsed_ns = time.perf_counter_ns()-start
+        row.update(status=r.returncode,stdout=r.stdout,stderr=r.stderr,elapsed_ns=r.elapsed_ns)
+    except (OSError,subprocess.TimeoutExpired) as e:
+        row.update(status="timeout" if isinstance(e,subprocess.TimeoutExpired) else "error",
+                   reason=str(e),elapsed_ns=time.perf_counter_ns()-start)
+        raise
+    finally:
+        record(row)
     if r.returncode not in allowed:
         raise RuntimeError(args, r.returncode, r.stdout[:800], r.stderr[:1200])
     return r
@@ -49,15 +57,14 @@ def require(cond, detail):
 def elapsed(fn):
     start = time.perf_counter_ns()
     value = fn()
-    return (time.perf_counter_ns() - start) / 1e6, value
+    return getattr(value,"elapsed_ns",time.perf_counter_ns()-start) / 1e6, value
 
 
 def stats(times):
-    # Nearest-rank p95 is the maximum for 7 or 9 samples.
     return dict(
         median_ms=statistics.median(times),
         min_ms=min(times),
-        p95_ms=max(times),
+        max_ms=max(times),
         samples_ms=times,
     )
 
@@ -280,11 +287,8 @@ def speed(tmp):
         if py == SCAN_PY:
             trial, r = elapsed(lambda: run(*cmds["python"]))
             require(int(r.stdout) == 140800000, r)
-            passes = 128 if trial < 15000 else 32
+            passes = 128
             meta.update(python_trial_128_ms=trial, passes=passes, records=100000)
-            if passes != 128:
-                py, c, lf = [s.replace("128", "32") for s in (py, c, lf)]
-                write(base / "main.py", py)
             for mode in (True, False):
                 code = emit_c11_from_ssa(check_source(lf), optimize=3, auto_soa=mode)
                 require(("_soa_block_" in code) == mode, "layout mismatch")
@@ -458,6 +462,12 @@ def source(lf):
 def defects(tmp):
     rows = []
     for cat, key, desc, py, c, lf in CASES:
+        if os.name != "nt" and key == "async_effect_escape":
+            c = ('#include <pthread.h>\nvoid *log_task(void *p){(void)p;' + CW
+                 + 'return NULL;} int score(int x){pthread_t t;pthread_create(&t,NULL,log_task,NULL);return x;}')
+        if os.name != "nt" and key == "spawn_mut_capture":
+            c = ('#include <pthread.h>\nvoid *inc(void *p){++*(int*)p;return NULL;}'
+                 ' void work(void){int x=0;pthread_t t;pthread_create(&t,NULL,inc,&x);x++;pthread_join(t,NULL);}')
         p = tmp / key
         pr = run(
             PY, "-m", "py_compile", write(p.with_suffix(".py"), py), allowed=(0, 1)
@@ -493,7 +503,7 @@ def defects(tmp):
             ),
             "",
         )
-        require(not cr.returncode or "-Werror=" in reason, cr)
+        require(not cr.returncode or "-Werror=" in reason or "[-Werror,-W" in reason, cr)
         args = [write(p.with_suffix(".lf"), source(lf)), "--strict-effects", "--json"]
         check = run(*CLI, "check", *args, allowed=(0, 1))
         audit = run(*CLI, "audit", *args, allowed=(0, 1))
@@ -766,11 +776,161 @@ def latency(tmp):
     return results
 
 
+def kernels():
+    # Checksums are fixed before the replay, independent of execution order.
+    return dict(life=(LIFE_PY, LIFE_C, LIFE_LF, 983886),
+                scan=(SCAN_PY, SCAN_C, _large_soa_source(), 140800000),
+                sort=(SORT_PY, SORT_C, SORT_LF, 310277158))
+
+
+def direct_case(name, spec, base, args):
+    py, c, lf, answer = spec
+    base.mkdir()
+    cpp = (c.replace("malloc(100000*sizeof(Row))","new Row[100000]")
+           .replace("(Row){","Row{").replace("free(rows);","delete[] rows;"))
+    sources = {"main.py":py, "main.c":c, "main.cpp":cpp, "main.lf":lf,
+               "main.rs":(ROOT/"benchmarks"/"kernels"/(name+".rs")).read_text(encoding="utf8")}
+    for path, text in sources.items():
+        (base/path).write_bytes((text+"\n").encode())
+    manifest = dict(workload=name, expected=answer, seed=args.seed,
+                    sources={p:digest(base/p) for p in sources},
+                    backend="selfhost SSA -> LLVM",results={})
+    def save():
+        write(base/"results.json",json.dumps(manifest,indent=2,allow_nan=False)+"\n")
+    save()
+    programs={"python":[PY,base/"main.py"]}
+    ir=base/"main.ll"
+    system=[] if EXE else ["-pthread","-lm"]
+    rustflags=["-C","link-self-contained=yes","-C","linker="+args.clang] if EXE else []
+    output={k:base/(k+EXE) for k in ("c","cpp","rust","lanflow")}
+    builds={
+        "lanflow":[args.clang,"-O3","-Wno-override-module",ir,args.build/"llvm_runtime.o",
+                   *system,"-o",output["lanflow"]],
+        "c":[args.clang,"-std=c11","-O3",base/"main.c","-o",output["c"]],
+        "cpp":[args.clangxx,"-std=c++17","-O3",base/"main.cpp","-o",output["cpp"]],
+        "rust":[args.rustc,"--edition","2021","-C","opt-level=3",*rustflags,
+                base/"main.rs","-o",output["rust"]],
+    }
+    for variant,cmd in builds.items():
+        entry=manifest["results"][variant]={}
+        try:
+            if variant=="lanflow":
+                emit=bounded([args.build/("lanflow-native"+EXE),base/"main.lf","emit-llvm",
+                              "--verbose","-o",ir],base,args.mib,args.timeout)
+                record(emit)
+                entry.update(emit_status=emit["status"],emit_ns=emit["elapsed_ns"],
+                             memory_limit=emit["limit_bytes"],accounting=emit["accounting"],
+                             peak_job_bytes=emit.get("peak_job_bytes"))
+                if emit["status"]!=0:
+                    entry.update(status="timeout" if emit["status"]=="timeout" else "emit_failed",
+                                 reason=emit["stderr"][-512:])
+                    continue
+                require("backend: selfhost SSA -> LLVM" in emit["stderr"],"unconfirmed backend")
+                require(b"; LanFlow direct SSA" in ir.read_bytes(),"missing direct IR")
+                entry["ir_sha256"]=digest(ir)
+            compiled=run(*cmd,cwd=base,timeout=args.timeout)
+            entry.update(status="compiled",compile_ns=compiled.elapsed_ns,sha256=digest(output[variant]))
+            programs[variant]=[output[variant]]
+        except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+            entry.update(status="timeout" if isinstance(e,subprocess.TimeoutExpired) else "build_failed",
+                         reason=str(e)[:1024])
+        finally:
+            save()
+    manifest["results"]["python"]={"status":"ready"}
+    rng=random.Random(args.seed)
+    with (base/"samples.jsonl").open("x",encoding="utf8") as f:
+        for turn in range(args.runs+1):
+            order=list(programs)
+            rng.shuffle(order)
+            for key in order:
+                row=dict(iteration=turn,warmup=turn==0,variant=key)
+                entry=manifest["results"][key]
+                try:
+                    r=run(*programs[key],cwd=base,timeout=args.timeout)
+                    row.update(elapsed_ns=r.elapsed_ns,stdout=r.stdout,stderr=r.stderr)
+                    require(r.stdout.strip()==str(answer) and not r.stderr,"incorrect output")
+                    row["status"]="pass"
+                    entry["status"]="pass"
+                    if turn:
+                        entry.setdefault("samples_ms",[]).append(r.elapsed_ns/1e6)
+                except (OSError,RuntimeError,ValueError,subprocess.TimeoutExpired) as e:
+                    row.update(status="timeout" if isinstance(e,subprocess.TimeoutExpired)
+                               else "wrong_output" if isinstance(e,ValueError) else "run_failed",
+                               reason=str(e)[:1024])
+                    entry.update(status=row["status"],reason=row["reason"])
+                    del programs[key]
+                f.write(json.dumps(row)+"\n")
+                f.flush()
+                save()
+    for entry in manifest["results"].values():
+        if entry["status"]=="pass" and args.runs:
+            require(len(entry["samples_ms"])==args.runs,name)
+            entry.update(stats(entry["samples_ms"]))
+    save()
+    return manifest
+
+
+def tool(name):
+    found=shutil.which(name)
+    if not found:
+        raise argparse.ArgumentTypeError("tool not found: "+name)
+    # Preserve the clang++ argv[0] symlink.
+    return os.path.abspath(found)
+
+
 def main():
-    require(
-        PY.samefile(sys.executable) and GCC.samefile(shutil.which("gcc")),
-        sys.executable,
-    )
+    global PY,GCC,CLI,LOG
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output",type=Path,required=True,help="new result directory")
+    parser.add_argument("--group",choices=["direct","defects","latency","speed"],default="direct")
+    parser.add_argument("--build",type=Path,help="self-hosted tools and runtime for direct")
+    parser.add_argument("--python",default=sys.executable)
+    parser.add_argument("--gcc",default="gcc")
+    parser.add_argument("--clang",default="clang")
+    parser.add_argument("--clangxx",default="clang++")
+    parser.add_argument("--rustc",default="rustc")
+    parser.add_argument("--case",choices=["life","scan","sort"],action="append")
+    parser.add_argument("--runs",type=int,default=7)
+    parser.add_argument("--check-only",action="store_true",help="one correctness run per variant")
+    parser.add_argument("--seed",type=int,default=5901)
+    parser.add_argument("--timeout",type=int,default=90)
+    parser.add_argument("--mib",type=int,default=3072,help="direct frontend memory limit in MiB")
+    args=parser.parse_args()
+    if args.output.exists():
+        parser.error("output already exists, choose a fresh directory")
+    if args.timeout<1 or args.mib<1 or (args.runs<5 and not args.check_only):
+        parser.error("require positive limits and at least five timed runs")
+    if args.group!="direct" and (args.case or args.check_only or args.runs!=7):
+        parser.error("--case, --check-only and --runs are direct options")
+    if args.check_only:
+        args.runs=0
+    try:
+        PY=Path(tool(args.python))
+        if os.path.normcase(str(PY))!=os.path.normcase(os.path.abspath(sys.executable)):
+            return subprocess.call([PY,Path(__file__).resolve(),*sys.argv[1:],"--python",str(PY)])
+        CLI=[PY,"-m","lanflow.cli"]
+        if args.group=="direct":
+            if not args.build:
+                driver=tool("lanflow-native")
+                args.build=Path(driver).parent
+            args.build=args.build.resolve()
+            for fname in ("lanflow-native"+EXE,"lanflow-front"+EXE,"verify-ssa"+EXE,"llvm_runtime.o"):
+                if not (args.build/fname).is_file():
+                    parser.error(f"missing self-hosted component {fname}")
+            args.clang=tool(args.clang)
+            args.clangxx=tool(args.clangxx)
+            args.rustc=tool(args.rustc)
+        else:
+            GCC=Path(tool(args.gcc))
+            os.environ["PATH"]=str(GCC.parent)+os.pathsep+os.environ["PATH"]
+            if args.group in ("latency","speed") and not GCC.samefile(tool("gcc")):
+                parser.error("the legacy C backend requires the selected compiler to resolve as gcc")
+    except argparse.ArgumentTypeError as e:
+        parser.error(str(e))
+    os.environ.update(PYTHONHASHSEED="0",PYTHONUTF8="1",LC_ALL="C")
+    tmp=args.output.resolve()
+    tmp.mkdir(parents=True,exist_ok=False)
+    LOG=tmp/"commands.jsonl"
     files = [
         Path(__file__).resolve(),
         ROOT / "benchmarks/run_benchmarks.py",
@@ -780,24 +940,47 @@ def main():
     report = dict(
         python=sys.version,
         python_path=str(PY),
-        gcc=run(GCC, "--version").stdout.splitlines()[0],
-        gcc_path=str(GCC),
+        tools={str(t):run(t,"--version").stdout.splitlines()[0] for t in
+               ([GCC] if GCC else [args.clang,args.clangxx,args.rustc])},
+        group=args.group,
+        argv=sys.argv,
         platform=platform.platform(),
         cpu=platform.processor(),
         sha256={p.relative_to(ROOT).as_posix(): digest(p) for p in files},
-        protocol="perf_counter_ns wall time in ms. One discarded warmup per series. Nearest-rank p95. Full process time including startup and stdout capture except host audit_source. Cache pairs use fresh directories and identical source. Ratios are baseline median / implementation median. Hand-authored contract probes, not sampled AI incidence.",
+        protocol="Development replay. Full process wall time includes startup and captured output. Direct excludes compilation and discards one warmup. Historical host audit is in-process. No percentiles for short series.",
     )
-    with tempfile.TemporaryDirectory() as folder:
-        tmp = Path(folder)
-        report["experiment1"] = defects(tmp)
-        print(report["experiment1"]["totals"], flush=True)
-        report["experiment2"] = latency(tmp)
-        report["experiment3"] = speed(tmp)
-    out = Path(__file__).with_name("rattle_eval_results.json")
-    write(out, json.dumps(report, indent=2, allow_nan=False) + "\n")
+    out=tmp/"report.json"
+    report["status"]="started"
+    write(out,json.dumps(report,indent=2)+"\n")
+    ok=True
+    try:
+        if args.group=="direct":
+            report["phase"]="correctness" if args.check_only else "development timings"
+            report["build"]={p:digest(args.build/p) for p in
+                             ("lanflow-native"+EXE,"lanflow-front"+EXE,"verify-ssa"+EXE,"llvm_runtime.o")}
+            report["direct"]={}
+            for name,spec in kernels().items():
+                if args.case and name not in args.case:
+                    continue
+                result=direct_case(name,spec,tmp/name,args)
+                report["direct"][name]=result
+                statuses={k:v["status"] for k,v in result["results"].items()}
+                print(name,statuses,flush=True)
+                ok &= all(v=="pass" for v in statuses.values())
+        else:
+            group,fn={"defects":("experiment1",defects),"latency":("experiment2",latency),
+                      "speed":("experiment3",speed)}[args.group]
+            report[group]=fn(tmp)
+        report["status"]="pass" if ok else "failed"
+    except Exception as e:
+        report.update(status="error",reason=str(e)[:1500])
+        raise
+    finally:
+        write(out,json.dumps(report,indent=2,allow_nan=False)+"\n")
     require(json.loads(out.read_text(encoding="utf8")) == report, out)
     print(out)
+    return int(not ok)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
