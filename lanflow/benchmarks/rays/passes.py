@@ -70,8 +70,10 @@ def main():
                 "invariant_before_phi": bool(mul and phi and mul.start()<phi.start()),
                 "vector_i32": bool(re.search(r"<\d+ x i32>",loop)),
                 "static_proof": "call ptr @lf_proven_slot" in initial[1],
-                "dynamic_guard": ("call ptr @lf_array_slot" in initial[2] and
-                                  ("icmp ult i32" in dynamic or "@lf_array_slot" in dynamic)),
+                "guard_location": "runtime" if label=="before" else "direct_ir",
+                "dynamic_guard": (("@lf_at(" in dynamic) if label=="before" else
+                                  ("call ptr @lf_array_slot" in initial[2] and
+                                   ("icmp ult i32" in dynamic or "@lf_array_slot" in dynamic))),
                 "boxed_index": "call ptr @lf_int(" in initial[2],
                 "before_bytes":ir.stat().st_size,"optimized_bytes":target.stat().st_size,
             }
