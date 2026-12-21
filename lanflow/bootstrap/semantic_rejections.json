@@ -574,5 +574,65 @@
     "name": "edge_continue_back",
     "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { b=3 let n=*p if i==0 { p=&b continue } p=&c } return 42\n}\n",
     "expected": "cannot write borrowed binding b"
+  },
+  {
+    "name": "empty_direct",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty w=Wrap.Pick(&y) y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_if",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty if y==42 {w=Wrap.Pick(&y)} y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_loop",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty for i in 0..2 {w=Wrap.Pick(&y)} y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_continue",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty for i in 0..2 {if i==0 { w=Wrap.Pick(&y) continue } y=1} match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_catch",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty let e:Option<Int32> = none() try {w=Wrap.Pick(&y) let a=unwrap(e) w=Wrap.Empty} catch msg { y=1 } match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_let",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty if y==42 { w=Wrap.Pick(&y) } let q=w y=2 match q { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_option",
+    "source": "fn main()-> Int32 { var y=42 var p: Option<&Int32> = none() if y==42 { p=some(&y) } y=1 return *unwrap(p) }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_box",
+    "source": "record Box { p:Option<&Int32> }\nfn put(dst:&mut Box,src:&Int32)->Unit{dst.p=some(src)}\nfn main()->Int32 { var y=42 var b=Box {p:none()} if y==42 {put(&mut b,&y)} y=1 return *unwrap(b.p) }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_restore_after",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty w=Wrap.Pick(&y) w=Wrap.Empty y=1 if y==1 {w=Wrap.Pick(&y)} y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_match",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty match Wrap.Empty {Wrap.Pick(v)=>{w=Wrap.Empty} Wrap.Empty=>{w=Wrap.Pick(&y)}} y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_break",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty for i in 0..2 {if i==0 {w=Wrap.Pick(&y) break} w=Wrap.Empty} y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "empty_select",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty let q:Channel<Int32> = channel(1) select { case v=recv(q) => { w=Wrap.Empty } default => { w=Wrap.Pick(&y) } } close(q) y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "expected": "cannot write borrowed binding y"
   }
 ]

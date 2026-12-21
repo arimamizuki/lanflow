@@ -676,5 +676,41 @@
     "source": "fn main() -> Int32 {\n    var a=42 var b=3 var c=2 var p=&a\n    for i in 0..2 { if i==0 { p=&b break } p=&c } p=&a b=1 return *p\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "empty_pass",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty if y==42 { w=Wrap.Pick(&y) } match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "empty_overwrite",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty if y==42 { w=Wrap.Pick(&y) } w=Wrap.Empty y=3 return y+39 }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "empty_option_read",
+    "source": "fn main()-> Int32 { var y=42 var p: Option<&Int32> = none() if y==42 { p=some(&y) } let n=*unwrap(p) y=1 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "empty_box_read",
+    "source": "record Box { p:Option<&Int32> }\nfn put(dst:&mut Box,src:&Int32)->Unit{dst.p=some(src)}\nfn main()->Int32 { var y=42 var b=Box {p:none()} if y==42 {put(&mut b,&y)} let n=*unwrap(b.p) y=1 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "empty_loop_read",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty for i in 0..2 {w=Wrap.Pick(&y)} match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "empty_no_loan",
+    "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty let old=w y=0 match old { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 42} } }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]
