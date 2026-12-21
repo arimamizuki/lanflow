@@ -218,7 +218,8 @@ fn primary(input: State) -> State {
     return fail(input)
 }
 fn fieldsAhead(s: State) -> Bool {
-    let t = scan(s.source, s.pos, s.line)
+    var t = scan(s.source, s.pos, s.line)
+    while t.kind == 6 || t.text == ";" { t = scan(s.source, t.next, t.next_line) }
     if t.kind != 1 { return false }
     let u = scan(s.source, t.next, t.next_line)
     return u.text == ":"

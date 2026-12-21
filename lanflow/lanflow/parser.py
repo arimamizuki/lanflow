@@ -650,8 +650,7 @@ class Parser:
                   and expression.name == "Map"):
                 expression = self._map_literal(expression)
             elif (isinstance(expression, NameExpr) and self._at(TokenKind.LBRACE)
-                  and self._peek(1).kind == TokenKind.IDENT
-                  and self._peek(2).kind == TokenKind.COLON):
+                  and self._record_fields_ahead()):
                 expression = self._record_literal(expression)
             elif self._match(TokenKind.AS):
                 expression = CastExpr(expression.span, expression, self._type_name())
@@ -674,6 +673,13 @@ class Parser:
             self._terminators()
         self._expect(TokenKind.RBRACE, "expected } after map literal")
         return MapLiteral(name.span, entries)
+
+    def _record_fields_ahead(self) -> bool:
+        offset = 1
+        while self._peek(offset).kind in (TokenKind.NEWLINE, TokenKind.SEMICOLON):
+            offset += 1
+        return (self._peek(offset).kind == TokenKind.IDENT
+                and self._peek(offset + 1).kind == TokenKind.COLON)
 
     def _record_literal(self, name: NameExpr) -> RecordLiteral:
         self._expect(TokenKind.LBRACE, "expected { after record name")
