@@ -25,9 +25,10 @@ from .fastvm import CompiledFunction, try_compile_function
 
 class Channel:
     def __init__(self, capacity: int):
-        if capacity <= 0:
-            raise LanFlowError("channel capacity must be positive")
+        if capacity < 0:
+            raise LanFlowError("negative channel capacity")
         self._capacity = capacity
+        self._received = 0
         self._items: deque = deque()
         self._closed = False
         self._cond = threading.Condition()
@@ -43,16 +44,30 @@ class Channel:
 
     def send(self, value) -> None:
         with self._cond:
-            while len(self._items) >= self._capacity:
+            # A zero-capacity channel offers one value to receivers. The
+            # sender remains blocked until that particular offer is taken.
+            while len(self._items) >= (self._capacity or 1):
                 if self._closed:
                     raise LanFlowError("send on closed channel")
                 self._cond.wait()
             if self._closed:
                 raise LanFlowError("send on closed channel")
+            before = self._received
             self._items.append(value)
             self._cond.notify_all()
             for event in self._selectors:
                 event.set()
+            if not self._capacity:
+                while self._received == before and not self._closed:
+                    self._cond.wait()
+                if self._received == before:
+                    raise LanFlowError("send on closed channel")
+
+    def _take_locked(self):
+        value = self._items.popleft()
+        self._received += 1
+        self._cond.notify_all()
+        return value
 
     def recv(self):
         with self._cond:
@@ -60,29 +75,25 @@ class Channel:
                 if self._closed:
                     return None
                 self._cond.wait()
-            value = self._items.popleft()
-            self._cond.notify_all()
-            return value
+            return self._take_locked()
 
     def try_recv(self):
         with self._cond:
             if not self._items:
                 return False, None
-            value = self._items.popleft()
-            self._cond.notify_all()
-            return True, value
+            return True, self._take_locked()
 
     def close(self) -> None:
         with self._cond:
             self._closed = True
+            if not self._capacity:
+                self._items.clear()
             self._cond.notify_all()
 
     def recv_cancel(self, token: "CancelToken"):
         with self._cond:
             if self._items:
-                value = self._items.popleft()
-                self._cond.notify_all()
-                return OptionValue(True, value)
+                return OptionValue(True, self._take_locked())
             if token.event.is_set() or self._closed:
                 return OptionValue(False)
         token.register(self._cond)
@@ -92,9 +103,7 @@ class Channel:
                     if token.event.is_set() or self._closed:
                         return OptionValue(False)
                     self._cond.wait()
-                value = self._items.popleft()
-                self._cond.notify_all()
-                return OptionValue(True, value)
+                return OptionValue(True, self._take_locked())
         finally:
             token.unregister(self._cond)
 

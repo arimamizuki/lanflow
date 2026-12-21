@@ -232,19 +232,21 @@ if(DIRECT_LLVM)
       message(FATAL_ERROR "Features check failed at O${level}: ${rc} / ${actual}")
     endif()
   endforeach()
-  execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_regressions.lf" --emit-llvm
-    OUTPUT_FILE "${OUT}/regressions.ll" RESULT_VARIABLE rc TIMEOUT 30)
-  if(NOT rc STREQUAL "0")
-    message(FATAL_ERROR "Regression IR emission failed, see regressions.ll")
-  endif()
-  foreach(level IN ITEMS 0 3)
-    run("${LL_CLANG}" "-O${level}" ${threads} "${OUT}/regressions.ll" "${OUT}/llvm_runtime.o"
-        -o "${OUT}/regressions${level}${ext}")
-    execute_process(COMMAND "${OUT}/regressions${level}${ext}" RESULT_VARIABLE rc OUTPUT_VARIABLE actual
-      OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 10)
-    if(NOT rc STREQUAL "0" OR NOT actual STREQUAL "42")
-      message(FATAL_ERROR "Semantic regression at O${level}: ${rc} / ${actual}")
+  foreach(probe IN ITEMS regressions rendezvous)
+    execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_${probe}.lf" --emit-llvm
+      OUTPUT_FILE "${OUT}/${probe}.ll" RESULT_VARIABLE rc TIMEOUT 30)
+    if(NOT rc STREQUAL "0")
+      message(FATAL_ERROR "IR emission failed, see ${probe}.ll")
     endif()
+    foreach(level IN ITEMS 0 3)
+      run("${LL_CLANG}" "-O${level}" ${threads} "${OUT}/${probe}.ll" "${OUT}/llvm_runtime.o"
+          -o "${OUT}/${probe}${level}${ext}")
+      execute_process(COMMAND "${OUT}/${probe}${level}${ext}" RESULT_VARIABLE rc OUTPUT_VARIABLE actual
+        OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 10)
+      if(NOT rc STREQUAL "0" OR NOT actual STREQUAL "42")
+        message(FATAL_ERROR "${probe} at O${level}: ${rc} / ${actual}")
+      endif()
+    endforeach()
   endforeach()
   file(WRITE "${OUT}/tests/reject.lf" "fn main() -> Int32 { let x: UInt64 = 1 print(x) return 0 }\n")
   execute_process(COMMAND "${OUT}/stage3${ext}" "${OUT}/tests/reject.lf" --emit-llvm

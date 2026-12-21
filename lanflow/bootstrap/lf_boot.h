@@ -224,7 +224,7 @@ static inline int b_status(BV x){
     if(b_error)b_fail(b_error);
     return x.i;
 }
-typedef struct { BV *buf; int cap,read,write,count,closed,waiting; } BChannel;
+typedef struct { BV *buf; int cap,read,write,count,closed; uint64_t received; } BChannel;
 static inline BV b_channel(BV n){
     if(n.i<0)b_fail("negative channel capacity");
     BChannel *q=b_alloc(1,sizeof(*q));
@@ -233,34 +233,43 @@ static inline BV b_channel(BV n){
 }
 static inline BV b_send(BV handle,BV value){
     BChannel *q=handle.ptr;b_lock();
-    while(!q->closed && (q->cap?q->count==q->cap:q->count||!q->waiting))b_wait();
+    /* With zero capacity the slot is a pending offer, visible even to a poll.
+       Wait for our own receipt, not for a possibly refilled slot to be empty. */
+    while(!q->closed && q->count==(q->cap?q->cap:1))b_wait();
     if(q->closed)b_fail("send to closed channel");
+    uint64_t before=q->received;
     q->buf[q->write]=value;
     if(++q->write>=q->cap)q->write=0;
     q->count++;b_wake();
-    while(!q->cap&&q->count)b_wait();
+    if(!q->cap){
+        while(q->received==before&&!q->closed)b_wait();
+        if(q->received==before)b_fail("send to closed channel");
+    }
     b_unlock();return bi(0);
 }
-static inline BV b_recv(BV handle){
-    BChannel *q=handle.ptr;b_lock();q->waiting++;b_wake();
-    while(!q->count&&!q->closed)b_wait();
-    q->waiting--;
-    if(!q->count)b_fail("receive from closed channel");
+/* All receiving operations commit the handoff under the same lock. */
+static inline BV b_take_locked(BChannel *q){
     BV value=q->buf[q->read];
     if(++q->read>=q->cap)q->read=0;
-    q->count--;b_wake();b_unlock();return value;
+    q->count--;q->received++;b_wake();
+    return value;
+}
+static inline BV b_recv(BV handle){
+    BChannel *q=handle.ptr;b_lock();
+    while(!q->count&&!q->closed)b_wait();
+    if(!q->count)b_fail("receive from closed channel");
+    BV value=b_take_locked(q);
+    b_unlock();return value;
 }
 static inline BV b_close(BV handle){
-    BChannel *q=handle.ptr;b_lock();q->closed=1;b_wake();b_unlock();return bi(0);
+    BChannel *q=handle.ptr;b_lock();q->closed=1;
+    if(!q->cap)q->count=0;
+    b_wake();b_unlock();return bi(0);
 }
 static uint32_t b_sel_rr;
 static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
     if(n<=0)return -1;
     b_lock();
-    if(blocking){
-        for(int i=0;i<n;i++)((BChannel*)chs[i].ptr)->waiting++;
-        b_wake();
-    }
     int picked=-1;
     for(;;){
         uint32_t base=b_sel_rr++%(uint32_t)n;
@@ -269,9 +278,7 @@ static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
             int idx=(int)((base+(uint32_t)off)%(uint32_t)n);
             BChannel *q=chs[idx].ptr;
             if(q->count>0){
-                *out=q->buf[q->read];
-                if(++q->read>=q->cap)q->read=0;
-                q->count--;
+                *out=b_take_locked(q);
                 picked=idx;
                 break;
             }
@@ -280,10 +287,6 @@ static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
         if(picked>=0||!blocking||!open)break;
         b_wait();
     }
-    if(blocking){
-        for(int i=0;i<n;i++)((BChannel*)chs[i].ptr)->waiting--;
-    }
-    if(picked>=0)b_wake();
     b_unlock();
     return picked;
 }
@@ -297,13 +300,11 @@ static inline BV b_cancel_token(void){return (BV){B_CANCEL,0,.ptr=b_alloc(1,size
 static inline BV b_cancel(BV tok){BCancel *c=tok.ptr;b_lock();c->cancelled=1;b_wake();b_unlock();return bi(0);}
 static inline BV b_is_cancelled(BV tok){BCancel *c=tok.ptr;b_lock();int r=c->cancelled;b_unlock();return bb(r);}
 static inline BV b_recv_cancel(BV handle,BV tok){
-    BChannel *q=handle.ptr;BCancel *c=tok.ptr;b_lock();q->waiting++;b_wake();
+    BChannel *q=handle.ptr;BCancel *c=tok.ptr;b_lock();
     while(!q->count&&!q->closed&&!c->cancelled)b_wait();
-    q->waiting--;
     if(q->count){
-        BV value=q->buf[q->read];
-        if(++q->read>=q->cap)q->read=0;
-        q->count--;b_wake();b_unlock();return b_some(value);
+        BV value=b_take_locked(q);
+        b_unlock();return b_some(value);
     }
     b_unlock();return b_none();
 }
