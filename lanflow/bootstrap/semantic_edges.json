@@ -1,5 +1,17 @@
 [
   {
+    "name": "valid_loop_rebind",
+    "source": "fn main() -> Int32 { let x=4 var y=42 var p=&x for i in 0..2 { p=&y } let got=*p y=0 return got }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "valid_double_shared",
+    "source": "fn main() -> Int32 { let x=21 let a=[&x,&x] return *a[0]+*a[1] }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
     "name": "valid_derived",
     "source": "fn main() -> Int32 { var x = 42 let a = [&x] let n = *a[0] x = 1 return n }\n",
     "status": 42,

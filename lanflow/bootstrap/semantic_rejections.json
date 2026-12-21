@@ -1,5 +1,45 @@
 [
   {
+    "name": "borrow_mut_array_twice",
+    "source": "fn main() -> Int32 { var x = 42 let a = [&mut x,&mut x] return *a[0] }\n",
+    "expected": "cannot borrow already borrowed binding x"
+  },
+  {
+    "name": "borrow_record_arg",
+    "source": "record Holder { p: Ref<Int32> }\nfn give(q: Channel<Holder>, h: Holder) -> Unit { send(q,h) }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_array_arg",
+    "source": "fn give(q: Channel<Array<Ref<Int32>>>, a: Array<Ref<Int32>>) -> Unit { send(q,a) }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_record_field",
+    "source": "record Holder { p: Ref<Int32> }\nfn main() -> Int32 { let q: Channel<Ref<Int32>> = channel(1) let x = 42 let h = Holder { p: &x } send(q,h.p) return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "borrow_async_arg",
+    "source": "async fn take(a: Array<Ref<Int32>>) -> Int32 { return *a[0] }\nfn call(xs: Array<Ref<Int32>>) -> Int32 { let f = take(xs) return await f }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot pass borrowed value to async call"
+  },
+  {
+    "name": "borrow_some_arg",
+    "source": "fn build() -> Option<Ref<Int32>> { let x = 42 return some(&x) }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "borrow_record_param_escape",
+    "source": "record Holder { p: Ref<Int32> }\nfn store(p: Ref<Int32>) -> Holder { return Holder { p:p } }\nfn build() -> Holder { let x = 42 let h = store(&x) return h }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "borrow_container_capture",
+    "source": "fn main() -> Int32 { let x = 42 let a = [&x] let f = async { return *a[0] } return await f }\n",
+    "expected": "cannot capture borrowed binding a in async"
+  },
+  {
     "name": "borrow_record_channel",
     "source": "record Holder { p: Ref<Int32> }\nfn main() -> Int32 { let q: Channel<Holder> = channel(1) let x = 42 let h = Holder { p: &x } send(q,h) return 0 }\n",
     "expected": "cannot send borrowed value"
