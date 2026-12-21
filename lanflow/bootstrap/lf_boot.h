@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <shellapi.h>
 typedef HANDLE BThread;
 static SRWLOCK b_mu=SRWLOCK_INIT;
 static CONDITION_VARIABLE b_cv=CONDITION_VARIABLE_INIT;
@@ -532,7 +533,34 @@ static inline BV b_sleep_ms(BV ms){
     }
     return bi(0);
 }
+#ifdef _WIN32
+/* LanFlow Text is UTF-8 even when the process ANSI code page is not. */
+static inline wchar_t *b_wide(const char *s){
+    int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s,-1,NULL,0);
+    if(!n)return NULL;
+    wchar_t *out=b_alloc((size_t)n,sizeof *out);
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s,-1,out,n)?out:NULL;
+}
+static inline BV b_utf8(const wchar_t *s){
+    int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s,-1,NULL,0,NULL,NULL);
+    if(!n)b_fail("invalid UTF-16");
+    char *out=b_alloc((size_t)n,1);
+    if(!WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s,-1,out,n,NULL,NULL))b_fail("invalid UTF-16");
+    return (BV){B_TEXT,n-1,.s=out};
+}
+#endif
 static inline BV b_env_get(BV name){
+#ifdef _WIN32
+    wchar_t *key=b_wide(name.s);
+    if(!key)return b_none();
+    DWORD size=GetEnvironmentVariableW(key,NULL,0);
+    if(!size)return b_none();
+    wchar_t *buf=b_alloc(size,sizeof *buf);
+    SetLastError(ERROR_SUCCESS);
+    DWORD n=GetEnvironmentVariableW(key,buf,size);
+    if(n>=size||(!n&&GetLastError()!=ERROR_SUCCESS))return b_none();
+    return b_some(b_utf8(buf));
+#else
     const char *v=getenv(name.s);
     if(!v)return b_none();
     size_t n=strlen(v);
@@ -540,6 +568,7 @@ static inline BV b_env_get(BV name){
     char *copy=b_alloc(n+1,1);
     memcpy(copy,v,n);
     return b_some((BV){B_TEXT,(int)n,.s=copy});
+#endif
 }
 #ifdef _WIN32
 typedef struct { uint16_t sin_family, sin_port; uint32_t sin_addr; char sin_zero[8]; } BAddrIn;
@@ -888,8 +917,16 @@ static inline BV b_len(BV obj){return bi(obj.kind==B_MAP?(int)obj.dict->count:ob
 static BV b_args;
 static inline BV b_program_args(void){return b_args;}
 static inline BV b_file_cap(void){return bi(0);}
+static inline FILE *b_open_file(BV path,int writing){
+#ifdef _WIN32
+    wchar_t *wide=b_wide(path.s);
+    return wide?_wfopen(wide,writing?L"wb":L"rb"):NULL;
+#else
+    return fopen(path.s,writing?"wb":"rb");
+#endif
+}
 static inline BV b_read_file(BV cap,BV path){
-    (void)cap;FILE *f=fopen(path.s,"rb");if(!f)return b_err(bt("open failed"));
+    (void)cap;FILE *f=b_open_file(path,0);if(!f)return b_err(bt("open failed"));
     if(fseek(f,0,SEEK_END)){fclose(f);return b_err(bt("seek failed"));}
     long n=ftell(f);
     if(n<0||n>INT_MAX||fseek(f,0,SEEK_SET)){fclose(f);return b_err(bt("seek failed"));}
@@ -900,13 +937,22 @@ static inline BV b_read_file(BV cap,BV path){
     return b_ok(text);
 }
 static inline BV b_write_file(BV cap,BV path,BV value){
-    (void)cap;FILE *f=fopen(path.s,"wb");if(!f)return b_err(bt("open failed"));
+    (void)cap;FILE *f=b_open_file(path,1);if(!f)return b_err(bt("open failed"));
     size_t n=fwrite(value.s,1,value.len,f);int bad=fclose(f);
     return bad||n!=(size_t)value.len?b_err(bt("write failed")):b_ok(bi(0));
 }
 static inline void b_start(int argc,char **argv){
     if(atexit(b_finish))b_fail("cleanup failed");
+#ifdef _WIN32
+    (void)argv;
+    LPWSTR *args=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(!args||argc<1)b_fail("invalid command line");
+    b_args=b_group(B_ARRAY,argc-1);
+    for(int i=1;i<argc;i++)b_args.items[i-1]=b_utf8(args[i]);
+    LocalFree(args);
+#else
     b_args=b_group(B_ARRAY,argc-1);
     for(int i=1;i<argc;i++)b_args.items[i-1]=bt(argv[i]);
+#endif
 }
 #endif
