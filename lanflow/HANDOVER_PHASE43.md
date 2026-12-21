@@ -1,6 +1,6 @@
 # LanFlow 自举交接 · Phase 43
 
-**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)和[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)。Phase 55 已完成双端自动复验。另见[稳定性](docs/STABILITY_PHASE56.md)和[并发报告](docs/PARALLEL_PHASE57.md)。[Phase 58](docs/OPTIMIZATION_PHASE58.md) 已复核双端光追。[Phase 59 工程验证](docs/WORKFLOW_PHASE59.md)和[实验资产登记](docs/PHASE59_ASSETS.md)已更新。最新交接为 [Phase 60 双端本地预览](docs/PHASE60_PREVIEW.md)，包括 `a2e6871` 的借用和 LLVM 修复。完整语言覆盖、独立搭档复验、双人审查及最终对照实验仍待完成。下文保留 Phase 43 原始基线。
+**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)和[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)。Phase 55 已完成双端自动复验。另见[稳定性](docs/STABILITY_PHASE56.md)和[并发报告](docs/PARALLEL_PHASE57.md)。[Phase 58](docs/OPTIMIZATION_PHASE58.md) 已复核双端光追。[Phase 59 工程验证](docs/WORKFLOW_PHASE59.md)和[实验资产登记](docs/PHASE59_ASSETS.md)已更新。[Phase 60 双端本地预览](docs/PHASE60_PREVIEW.md)仍对应 `a2e6871`。预览后的本地进展见[所有权与 C 互操作复验](docs/OWNERSHIP_ABI_FOLLOWUP.md)及[当前交接](docs/SELFHOST_PROGRESS.md)。完整语言覆盖、独立搭档复验、双人审查及最终对照实验仍待完成。下文保留 Phase 43 原始基线。
 
 [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
 

@@ -1,0 +1,72 @@
+symbol,group,declared,exported,implementation,definition,helpers,stdlib,callers
+lf_alloc,process,ptr(i64),True,C,ptr(i64),b_alloc,,stage3 verify-ssa values tasks language features regressions rendezvous errors ffi_text ffi_bytes direct_runtime_values
+lf_at,containers,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_at box,lfcore_key_text lfcore_key_wide lfcore_key_word,stage3 verify-ssa values tasks language features regressions rendezvous ffi_text ffi_bytes direct_runtime_values
+lf_atomic,synchronization,ptr(ptr),True,C,ptr(ptr),b_atomic box,,tasks rendezvous
+lf_atomic_add,synchronization,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_atomic_add box,,tasks
+lf_atomic_load,synchronization,ptr(ptr),True,C,ptr(ptr),b_atomic_load box,,tasks rendezvous
+lf_atomic_store,synchronization,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_atomic_store,,rendezvous
+lf_await,tasks,ptr(ptr),True,C,ptr(ptr),b_await box,,tasks language
+lf_cancel,channels,ptr(ptr),True,C,ptr(ptr),b_cancel,,features rendezvous
+lf_cancel_token,channels,ptr(),True,C,ptr(),b_cancel_token box,,features rendezvous
+lf_catch,errors,ptr(),True,C,ptr(),b_error box bt,,language regressions ffi_text
+lf_channel,channels,ptr(ptr),True,C,ptr(ptr),b_channel box,,tasks language features rendezvous direct_runtime_values
+lf_close,channels,ptr(ptr),True,LanFlow + C,ptr(ptr),b_close,lfcore_close_count,tasks rendezvous direct_runtime_values
+lf_closure,tasks,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_alloc b_closure bi box lf_dispatch,,tasks language features rendezvous
+lf_compare,text,"i32(ptr, ptr)",True,C,"i32(ptr, ptr)",b_cmp,,stage3 verify-ssa values tasks features regressions ffi_text direct_runtime_values
+lf_concat,text,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_concat box,,stage3 verify-ssa values features errors
+lf_env_get,platform,ptr(ptr),True,C,ptr(ptr),b_env_get box,,features
+lf_external_bytes,text,"ptr(ptr, i32)",True,LanFlow + C,"ptr(ptr, i32)",b_alloc b_bytes_from_text b_error box bt lfcore_buffer_status,lfcore_buffer_status,ffi_bytes
+lf_external_text,text,ptr(ptr),True,LanFlow + C,ptr(ptr),b_err b_error b_ok b_text_slice bi box bt checked_text lfcore_utf8_error,lfcore_slice_bound lfcore_utf8_error,ffi_text
+lf_finish,process,void(),True,C,void(),b_status bi,,stage3 verify-ssa values tasks language features regressions rendezvous ffi_text ffi_bytes direct_runtime_values
+lf_index_ref,containers,"ptr(ptr, ptr, i32)",True,LanFlow + C,"ptr(ptr, ptr, i32)",b_index_ref box,lfcore_key_text lfcore_key_wide lfcore_key_word,direct_runtime_values
+lf_int_to_text,text,ptr(ptr),True,C,ptr(ptr),b_int_to_text box,,stage3 verify-ssa values
+lf_invoke,tasks,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_invoke box,,tasks
+lf_is_cancelled,channels,ptr(ptr),True,C,ptr(ptr),b_is_cancelled box,,features
+lf_launch,tasks,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_closure b_launch bi box lf_task,,tasks features rendezvous
+lf_load,containers,ptr(ptr),True,LanFlow + C,ptr(ptr),b_load box,lfcore_key_text lfcore_key_wide lfcore_key_word,language features regressions direct_runtime_values
+lf_lock,synchronization,ptr(ptr),True,C,ptr(ptr),b_mutex_lock,,features
+lf_map,containers,ptr(),True,C,ptr(),b_map box,,stage3 verify-ssa values features direct_runtime_values
+lf_map_contains,containers,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_map_contains box,lfcore_key_text lfcore_key_wide lfcore_key_word,stage3 verify-ssa values features
+lf_map_get,containers,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_map_get box,lfcore_key_text lfcore_key_wide lfcore_key_word,direct_runtime_values
+lf_mutex,synchronization,ptr(ptr),True,C,ptr(ptr),b_mutex box,,tasks features
+lf_mutex_get,synchronization,ptr(ptr),True,C,ptr(ptr),b_mutex_get box,,tasks features
+lf_mutex_set,synchronization,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_mutex_set,,tasks features
+lf_now_ms,platform,ptr(),True,C,ptr(),b_now_ms box,,features
+lf_parallel,tasks,"void(ptr, i32, i32, i32)",True,LanFlow + C,"void(ptr, i32, i32, i32)",b_await b_fail b_group bi lf_launch lf_partition,lfcore_partition,tasks
+lf_pending,errors,i32(),True,C,i32(),b_error,,language regressions ffi_text ffi_bytes
+lf_program_args,process,ptr(),True,C,ptr(),b_args,,stage3 verify-ssa
+lf_put,containers,"void(ptr, ptr, ptr)",True,LanFlow + C,"void(ptr, ptr, ptr)",b_put,lfcore_key_text lfcore_key_wide lfcore_key_word lfcore_map_capacity,stage3 verify-ssa values features regressions direct_runtime_values
+lf_read_file,platform,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_read_file box,,stage3 verify-ssa direct_runtime_values
+lf_recv,channels,ptr(ptr),True,LanFlow + C,ptr(ptr),b_recv box,lfcore_next_slot lfcore_receive,direct_runtime_values
+lf_recv_cancel,channels,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_recv_cancel box,lfcore_next_slot lfcore_receive,features rendezvous
+lf_recv_i32,channels,ptr(ptr),True,LanFlow + C,ptr(ptr),b_recv_i32 box,lfcore_next_slot lfcore_receive,tasks language rendezvous
+lf_restore_error,errors,void(ptr),True,C,void(ptr),b_error,,regressions
+lf_select,channels,ptr(ptr),True,LanFlow + C,ptr(ptr),b_select box,lfcore_next_slot lfcore_receive lfcore_select_index,features rendezvous
+lf_select_case,channels,"ptr(ptr, i32)",True,LanFlow + C,"ptr(ptr, i32)",b_group b_select_case bi box,lfcore_next_slot lfcore_receive lfcore_select_index,features rendezvous
+lf_send,channels,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_send,lfcore_ack_state lfcore_next_slot lfcore_send_state,tasks features rendezvous direct_runtime_values
+lf_sleep_ms,platform,ptr(ptr),True,C,ptr(ptr),b_sleep_ms,,features rendezvous
+lf_stage,tasks,"ptr(ptr, ptr, i32, i32)",True,C,"ptr(ptr, ptr, i32, i32)",b_closure b_launch bi box lf_stage_task,,language
+lf_start,process,"void(i32, ptr)",True,C,"void(i32, ptr)",b_start,,stage3 verify-ssa values tasks language features regressions rendezvous ffi_text ffi_bytes direct_runtime_values
+lf_store,containers,"void(ptr, ptr)",True,LanFlow + C,"void(ptr, ptr)",b_store,lfcore_key_text lfcore_key_wide lfcore_key_word lfcore_map_capacity,language features direct_runtime_values
+lf_tcp_accept,sockets,ptr(ptr),True,C,ptr(ptr),b_tcp_accept box,,features
+lf_tcp_close,sockets,ptr(ptr),True,C,ptr(ptr),b_tcp_close,,features
+lf_tcp_connect,sockets,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_tcp_connect box,,features
+lf_tcp_listen,sockets,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_tcp_listen box,,features
+lf_tcp_listener_port,sockets,ptr(ptr),True,C,ptr(ptr),b_tcp_listener_port box,,features
+lf_tcp_read,sockets,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_tcp_read box,lfcore_slice_bound,features
+lf_tcp_read_bytes,sockets,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_tcp_read_bytes box,,features
+lf_tcp_write,sockets,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_tcp_write box,,features
+lf_tcp_write_bytes,sockets,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_tcp_write_bytes box,,features
+lf_text_contains,text,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",bb box lfcore_contains,lfcore_contains,stage3 verify-ssa
+lf_text_from_utf8,text,ptr(ptr),True,LanFlow + C,ptr(ptr),b_err b_ok b_text_slice bi box bt checked_text lfcore_utf8_error,lfcore_slice_bound lfcore_utf8_error,stage3 features
+lf_text_join,text,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_text_join box,,features
+lf_text_replace,text,"ptr(ptr, ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr, ptr)",b_text_replace box,lfcore_slice_bound,verify-ssa features
+lf_text_slice,text,"ptr(ptr, ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr, ptr)",b_text_slice box,lfcore_slice_bound,stage3 verify-ssa errors
+lf_text_split,text,"ptr(ptr, ptr)",True,C,"ptr(ptr, ptr)",b_text_split box,,verify-ssa features
+lf_try_send,channels,"ptr(ptr, ptr)",True,LanFlow + C,"ptr(ptr, ptr)",b_try_send,lfcore_ack_state lfcore_next_slot lfcore_send_state,language
+lf_try_unwrap,errors,ptr(ptr),True,C,ptr(ptr),b_unwrap box,,language regressions
+lf_try_unwrap_result,errors,ptr(ptr),True,LanFlow + C,ptr(ptr),b_error bi box bt lfcore_result_message runtime_result,lfcore_result_message,regressions
+lf_unlock,synchronization,ptr(ptr),True,C,ptr(ptr),b_mutex_unlock,,features
+lf_unwrap,errors,ptr(ptr),True,C,ptr(ptr),b_must box,,features regressions rendezvous direct_runtime_values
+lf_unwrap_result,errors,ptr(ptr),True,LanFlow + C,ptr(ptr),b_error b_fail bi box bt lfcore_result_message runtime_result,lfcore_result_message,stage3 verify-ssa features direct_runtime_values
+lf_write_file,platform,"ptr(ptr, ptr, ptr)",True,C,"ptr(ptr, ptr, ptr)",b_write_file box,,direct_runtime_values
