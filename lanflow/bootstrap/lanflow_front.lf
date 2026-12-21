@@ -2893,6 +2893,7 @@ fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
     }
     let name = atom(c, callee, 1)
     var target = "f_" + name
+    if number(c,"pipeline:"+name) != 0 { return unsupported(e,"pipeline call "+name) }
     if intrinsic(name) != "" {
         if !text_contains(" channel close send recv recv_cancel select cancel_token cancel is_cancelled atomic atomic_load atomic_store atomic_add mutex lock unlock mutex_get mutex_set print len some none ok err is_ok is_some unwrap file_cap read_file write_file program_args int_to_text text_len text_byte_at text_contains text_slice text_split text_replace text_join bytes_from_text bytes_at bytes_len bytes_slice text_from_utf8 map_get map_contains now_ms sleep_ms env_get tcp_listen tcp_listener_port tcp_accept tcp_connect tcp_read tcp_write tcp_read_bytes tcp_write_bytes tcp_close ", " " + name + " ") {
             return unsupported(e, "builtin " + name)

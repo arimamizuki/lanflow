@@ -404,7 +404,7 @@ class _Compiler:
                     slot = self._lookup(expr.callee.name, expr.span)
                     self._emit("CALL_LOCAL", slot, expr.callee.name, len(expr.arguments), expr.span)
                 else:
-                    self._emit("CALL_NAME", expr.callee.name, len(expr.arguments), expr.span)
+                    self._emit("CALL_NAME", expr.callee.name, len(expr.arguments), expr.span, expr.inferred_type)
             else:
                 self._expr(expr.callee)
                 for arg in expr.arguments:

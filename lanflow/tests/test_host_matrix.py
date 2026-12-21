@@ -4,11 +4,17 @@ import subprocess
 
 import pytest
 
-from bootstrap.check_direct import HERE, ROOT, cases
-from lanflow.compiler import build_llvm_native_source, build_native_source, run_file
+from bootstrap.check_direct import HERE, ROOT, Case, cases
+from lanflow.compiler import build_llvm_native_source, build_native_source, run_file, run_source
 
 CASES = {case.name: case for case in cases(HERE / "codegen_cases.json", "codegen")}
 EDGES = {case.name: case for case in cases(HERE / "semantic_edges.json", "codegen")}
+EDGES["rendezvous"] = Case("edge", "rendezvous", 0, "42\n",
+                           (HERE / "direct_rendezvous.lf").read_text(encoding="utf-8"))
+
+
+def test_closed_int_channel_in_fastvm():
+    assert run_source(EDGES["closed_int"].source) == 42
 
 
 def test_print_float_uses_native_precision(capsys):
@@ -32,9 +38,10 @@ def test_llvm_aggregate_cases(name, level, tmp_path):
 
 @pytest.mark.parametrize("mode", ["ast", "ssa", "llvm"])
 @pytest.mark.parametrize("level", [0, 3])
-def test_nested_enum_equality(mode, level, tmp_path):
-    case = EDGES["enum_nested"]
-    exe = tmp_path / "enum.exe"
+@pytest.mark.parametrize("name", ["enum_nested", "cancel_future", "generic_borrow_local", "rendezvous"])
+def test_host_edges(mode, level, name, tmp_path):
+    case = EDGES[name]
+    exe = tmp_path / "edge.exe"
     if mode == "llvm":
         if not (shutil.which("clang") or shutil.which("clang-20")):
             pytest.skip("requires clang")

@@ -839,7 +839,7 @@ class Interpreter:
             elif op == "CALL_NAME":
                 argc = instr[2]
                 args = [pop() for _ in range(argc)][::-1] if argc else []
-                append(self._call(instr[1], args))
+                append(self._call(instr[1], args, result_type=instr[4]))
             elif op == "CALL_LOCAL":
                 slot, name, argc, span = instr[1], instr[2], instr[3], instr[4]
                 args = [pop() for _ in range(argc)][::-1] if argc else []

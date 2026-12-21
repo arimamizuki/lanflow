@@ -314,11 +314,14 @@ typedef struct { LFMu mu; LFCv cv; bool notified; } LFSelect;
 typedef struct LFLink { LFSelect *waiter; struct LFLink *next, **prev; } LFLink;
 typedef struct {
     LFMu mu; LFCv cv; size_t width, cap, head, size;
-    bool closed; unsigned char *data; LFLink *subscribers;
+    bool closed, rendezvous; uint64_t receipts;
+    unsigned char *data; LFLink *subscribers;
 } LFChan;
 void *lf_llvm_chan_new(int32_t cap, int32_t elem_bytes) {
+    if (cap < 0) abort();
     LFChan *c = (LFChan *)lf_alloc(sizeof(*c));
     lf_mu_init(&c->mu); lf_cv_init(&c->cv);
+    c->rendezvous = cap == 0;
     c->cap = cap > 0 ? (size_t)cap : 1; c->width = elem_bytes > 0 ? (size_t)elem_bytes : 1;
     if (c->cap > SIZE_MAX / c->width) abort();
     c->data = (unsigned char *)lf_alloc(c->cap * c->width);
@@ -329,6 +332,7 @@ void lf_llvm_chan_send(void *ch, const void *value) {
     lf_mu_lock(&c->mu);
     while (c->size == c->cap && !c->closed) lf_job_wait(&c->cv, &c->mu);
     if (c->closed) { lf_mu_unlock(&c->mu); fputs("send on closed channel\n", stderr); abort(); }
+    uint64_t before = c->receipts;
     memcpy(c->data + ((c->head + c->size) % c->cap) * c->width, value, c->width);
     // Only the empty -> nonempty transition can unblock receivers.
     // Broadcast wakes all current waiters. Select registrations are separate.
@@ -341,9 +345,14 @@ void lf_llvm_chan_send(void *ch, const void *value) {
         if (!w->notified) { w->notified = true; lf_cv_wake(&w->cv); }
         lf_mu_unlock(&w->mu);
     }
+    if (c->rendezvous) {
+        while (!c->closed && c->receipts == before) lf_job_wait(&c->cv, &c->mu);
+        if (c->receipts == before) { lf_mu_unlock(&c->mu); abort(); }
+    }
     lf_mu_unlock(&c->mu);
 }
 static void lf_take_locked(LFChan *c, void *out) {
+    if (c->rendezvous) ++c->receipts;
     if (out) memcpy(out, c->data + c->head * c->width, c->width);
     c->head = (c->head + 1) % c->cap;
     // Only the first dequeue from a full ring can unblock senders.
@@ -360,7 +369,72 @@ void lf_llvm_chan_recv(void *ch, void *out) {
 }
 void lf_llvm_chan_close(void *ch) {
     LFChan *c = (LFChan *)ch;
-    lf_mu_lock(&c->mu); c->closed = true; lf_cv_wake(&c->cv); lf_mu_unlock(&c->mu);
+    lf_mu_lock(&c->mu);
+    c->closed = true;
+    if (c->rendezvous) c->size = 0;
+    lf_cv_wake(&c->cv);
+    lf_mu_unlock(&c->mu);
+}
+// A waiter is linked under the token lock and sleeps under the channel
+// lock. Cancellation takes the locks in that order. Unlink only after
+// releasing the channel, so a concurrent cancel cannot race stack reuse.
+typedef struct LFCancelWait {
+    LFChan *ch;
+    bool stopped;
+    struct LFCancelWait *next;
+} LFCancelWait;
+typedef struct { LFMu mu; bool cancelled; LFCancelWait *head; } LFCancel;
+void *lf_llvm_cancel_token(void) {
+    LFCancel *t = lf_alloc(sizeof *t);
+    lf_mu_init(&t->mu);
+    return t;
+}
+bool lf_llvm_is_cancelled(void *token) {
+    LFCancel *t = token;
+    lf_mu_lock(&t->mu);
+    bool stopped = t->cancelled;
+    lf_mu_unlock(&t->mu);
+    return stopped;
+}
+void lf_llvm_cancel_token_free(void *token) {
+    LFCancel *t = token;
+#if defined(_WIN32)
+    DeleteCriticalSection(&t->mu);
+#elif !defined(__wasi__)
+    pthread_mutex_destroy(&t->mu);
+#endif
+    free(t);
+}
+void lf_llvm_cancel(void *token) {
+    LFCancel *t = token;
+    lf_mu_lock(&t->mu);
+    t->cancelled = true;
+    for (LFCancelWait *w = t->head; w; w = w->next) {
+        lf_mu_lock(&w->ch->mu);
+        w->stopped = true;
+        lf_cv_wake(&w->ch->cv);
+        lf_mu_unlock(&w->ch->mu);
+    }
+    lf_mu_unlock(&t->mu);
+}
+bool lf_llvm_recv_cancel(void *ch, void *token, void *out) {
+    LFChan *c = ch;
+    LFCancel *t = token;
+    lf_mu_lock(&t->mu);
+    LFCancelWait waiter = {c, t->cancelled, t->head};
+    t->head = &waiter;
+    lf_mu_unlock(&t->mu);
+    lf_mu_lock(&c->mu);
+    while (!c->size && !c->closed && !waiter.stopped) lf_job_wait(&c->cv, &c->mu);
+    bool got = c->size != 0;
+    if (got) lf_take_locked(c, out);
+    lf_mu_unlock(&c->mu);
+    lf_mu_lock(&t->mu);
+    LFCancelWait **p = &t->head;
+    while (*p != &waiter) p = &(*p)->next;
+    *p = waiter.next;
+    lf_mu_unlock(&t->mu);
+    return got;
 }
 // Probe and dequeue under the same lock, including unbound cases.
 // Installing a subscription under that lock closes the scan-to-wait gap.

@@ -159,6 +159,8 @@ def _llvm_ty(name: str, record_names: set[str] | None = None, payload_enums: set
         return "{ i32, ptr }"
     if clean.startswith(("Map<", "Channel<", "Future<", "Atomic<", "Mutex<")):
         return "ptr"
+    if clean == "CancelToken":
+        return "ptr"
     if clean.startswith("Result<") and clean.endswith(">"):
         fields = [_llvm_ty(t, record_names, payload_enums) for t in _split_top_args(clean[7:-1])]
         return "{ i1, " + ", ".join("i8" if t == "void" else t for t in fields) + " }"
@@ -231,12 +233,13 @@ def _reference_attributes(fn: IRFunction) -> dict[str, str]:
 def _local_releases(fn):
     """Plan cleanup for private handles. A move aliases the same allocation."""
     kinds = {"map.make": "map", "conc.async": "future", "call atomic": "atomic",
-             "call channel": "channel", "call mutex": "mutex"}
+             "call channel": "channel", "call mutex": "mutex", "call cancel_token": "cancel_token"}
     allowed = {
         "map": {"index.get", "index.set", "call map_get", "call map_contains", "call len"},
         "future": {"conc.await"},
         "atomic": {"call atomic_add", "call atomic_load", "call atomic_store"},
-        "channel": {"call send", "call recv", "call close"},
+        "channel": {"call send", "call recv", "call recv_cancel", "call close"},
+        "cancel_token": {"call cancel", "call is_cancelled", "call recv_cancel"},
         "mutex": {"call mutex_get", "call mutex_set"},
     }
     roots = []
@@ -276,6 +279,8 @@ def _local_releases(fn):
                     last = max(last, pos)
                 if use.op == "move" and use.result:
                     pending.append(use.result)
+                elif kind == "cancel_token" and use.op == "call recv_cancel" and index == 1:
+                    continue
                 elif index or use.op not in allowed[kind]:
                     # Includes captures, return, phi, borrow, explicit release,
                     # unknown calls and storing a handle inside another object.
@@ -705,7 +710,7 @@ class _LLVMEmitter:
                     continue
                 if ins.op in {"field.set", "borrow.field", "borrow.var"}:
                     place = ins.args[0]
-                    if place.startswith("%") and val_types.get(place) != "ptr":
+                    if place.startswith("%") and (ins.op == "borrow.var" or val_types.get(place) != "ptr"):
                         addressable.add(place)
         storage_slots: dict[str, str] = {}
         slot_types: dict[str, str] = {}
@@ -1192,13 +1197,11 @@ class _LLVMEmitter:
                     lines.append(f"  {ins.result} = extractvalue {sty} {sv}, {slot_idx}")
                 elif op in {"borrow.var", "borrow.val"} and ins.result:
                     source = ins.args[0]
-                    if op == "borrow.var" and source in storage_slots and val_types.get(source) != "ptr":
+                    if op == "borrow.var" and source in storage_slots:
                         slot = storage_slots[source]
                     else:
                         vty, vv = load_val(source, val_types)
-                        if vty == "ptr":
-                            slot = vv
-                        elif op == "borrow.var":
+                        if op == "borrow.var":
                             slot = storage_slots.get(source) or ensure_slot(source, vty, vv, lines)
                         else:
                             slot = self._next_tmp()
@@ -1477,6 +1480,29 @@ class _LLVMEmitter:
                         _, ch = load_val(ins.args[0], val_types)
                         val = value_slot(ins.args[1])
                         lines.append(f"  call void @lf_llvm_chan_send(ptr {ch}, ptr {val})")
+                    elif callee == "cancel_token":
+                        self.rt_symbols.add("cancel_token")
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_cancel_token()")
+                    elif callee in {"cancel", "is_cancelled"}:
+                        self.rt_symbols.add(callee)
+                        _, token = load_val(ins.args[0])
+                        if callee == "cancel":
+                            lines.append(f"  call void @lf_llvm_cancel(ptr {token})")
+                        else:
+                            lines.append(f"  {ins.result} = call i1 @lf_llvm_is_cancelled(ptr {token})")
+                    elif callee == "recv_cancel":
+                        self.rt_symbols.add("recv_cancel")
+                        _, ch = load_val(ins.args[0])
+                        _, token = load_val(ins.args[1])
+                        opt = val_types[ins.result]
+                        elem = _llvm_ty(raw_types[ins.result][7:-1], self.record_names, self.payload_enums)
+                        slot = scratch_slot(elem)
+                        has, val, result = self._next_tmp(), self._next_tmp(), self._next_tmp()
+                        lines.append(f"  store {elem} zeroinitializer, ptr {slot}")
+                        lines.append(f"  {has} = call i1 @lf_llvm_recv_cancel(ptr {ch}, ptr {token}, ptr {slot})")
+                        lines.append(f"  {val} = load {elem}, ptr {slot}")
+                        lines.append(f"  {result} = insertvalue {opt} zeroinitializer, i1 {has}, 0")
+                        lines.append(f"  {ins.result} = insertvalue {opt} {result}, {elem} {val}, 1")
                     elif callee == "recv":
                         self.rt_symbols.add("chan_recv")
                         _, ch = load_val(ins.args[0], val_types)
@@ -1781,7 +1807,7 @@ class _LLVMEmitter:
             ])
         rt_decls = {
             **{f"{kind}_free": f"void @lf_llvm_{kind}_free(ptr)"
-               for kind in ("map", "future", "atomic", "channel", "mutex")},
+               for kind in ("map", "future", "atomic", "channel", "mutex", "cancel_token")},
             "text_join_len": "i32 @lf_llvm_text_join_len(ptr, ptr)",
             "text_join_eq": "i32 @lf_llvm_text_join_eq(ptr, ptr, ptr)",
             "text_from_utf8": "ptr @lf_llvm_text_from_utf8(ptr, i32, ptr)",
@@ -1801,6 +1827,9 @@ class _LLVMEmitter:
             "map_get": "i1 @lf_llvm_map_get(ptr, ptr, ptr)", "map_len": "i32 @lf_llvm_map_len(ptr)",
             "chan_new": "ptr @lf_llvm_chan_new(i32, i32)", "chan_send": "void @lf_llvm_chan_send(ptr, ptr)",
             "chan_recv": "void @lf_llvm_chan_recv(ptr, ptr)", "chan_close": "void @lf_llvm_chan_close(ptr)",
+            "cancel_token": "ptr @lf_llvm_cancel_token()", "cancel": "void @lf_llvm_cancel(ptr)",
+            "is_cancelled": "i1 @lf_llvm_is_cancelled(ptr)",
+            "recv_cancel": "i1 @lf_llvm_recv_cancel(ptr, ptr, ptr)",
             "future_new": "ptr @lf_llvm_future_new(i32)", "future_complete": "void @lf_llvm_future_complete(ptr, ptr)",
             "future_await": "void @lf_llvm_future_await(ptr, ptr)",
             "select_pick": "i32 @lf_llvm_select_pick(ptr, i32, i32, ptr)",
