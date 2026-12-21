@@ -65,6 +65,39 @@ def run(compiler, runtime, clang, work):
         result = row["run"] = invoke([exe], folder, 10)
         row["passed"] = (result["status"], result["stdout"], result["stderr"]) == (42, "", "")
     rows.append(dict(name="determinism", hashes=hashes, passed=len(hashes) == 2 and hashes[0] == hashes[1]))
+    folder = work / "多模块 äΩ"
+    folder.mkdir()
+    entry = folder / "参数.lf"
+    entry.write_text('''import utility
+fn main() -> Int32 effects {io} {
+    let args = program_args()
+    if len(args) != 4 { return 1 }
+    let cap = file_cap()
+    if !is_ok(write_file(cap,args[0],args[1])) { return 2 }
+    if unwrap(read_file(cap,args[0])) != args[1] { return 3 }
+    print(unwrap(env_get("LANFLOW_UTF8_TEST")))
+    print(args[2])
+    print(args[3])
+    return answer()
+}
+''', encoding="utf8")
+    (folder / "utility.lf").write_bytes(b"fn answer() -> Int32 { return 37 }\n")
+    ir = work / "unicode.ll"
+    emit = invoke([compiler, entry, "--emit-llvm", "--locations"], folder, 15, ir=ir)
+    row = dict(name="unicode_args_and_files", emit=emit, passed=False)
+    rows.append(row)
+    if ir.is_file():
+        exe = work / ("args" + EXE)
+        cmd = [clang, "-O2", ir, runtime, "-o", exe] + ([] if EXE else ["-pthread"])
+        link = row["link"] = invoke(cmd, work, 30)
+        if link["status"] == 0:
+            from unittest.mock import patch
+            path = folder / "文件 Ωä.txt"
+            with patch.dict("os.environ", LANFLOW_UTF8_TEST="目录 Ωä"):
+                proc = row["run"] = invoke([exe, path, "字符 Ωä", "", '1"2\\'], folder, 10)
+            row["passed"] = ((proc["status"], proc["stdout"], proc["stderr"]) ==
+                             (37, '目录 Ωä\n\n1"2\\\n', "") and path.is_file() and
+                             path.read_bytes() == "字符 Ωä".encode())
     for title, (changes, expected) in NEGATIVE.items():
         folder = work / title
         for name, src in {**GRAPH, **changes}.items():
