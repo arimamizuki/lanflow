@@ -377,6 +377,7 @@ class _LLVMEmitter:
         self.str_index: dict[str, tuple[str, int]] = {}
         self.needs_printf = False
         self.bytes_helpers: set[str] = set()
+        self.equality_helpers: dict[str, tuple[str, str]] = {}
         self.needs_malloc = False
         self.size_ty = "i32" if target.startswith("wasm32") else "i64"
         self.needs_abort = False
@@ -407,6 +408,81 @@ class _LLVMEmitter:
                 _llvm_ty(fn.return_type, self.record_names, self.payload_enums),
                 [_llvm_ty(t, self.record_names, self.payload_enums) for _, t in fn.params],
             )
+
+    def _equality_helper(self, raw: str) -> str:
+        """Build one typed comparison per reachable payload, including nested arrays."""
+        if raw in self.equality_helpers:
+            return self.equality_helpers[raw][0]
+        name = f"@lf.equal.{len(self.equality_helpers)}"
+        self.equality_helpers[raw] = (name, "")
+        ty = _llvm_ty(raw, self.record_names, self.payload_enums)
+        lines = [f"define internal i1 {name}({ty} %a, {ty} %b) {{", "entry:"]
+
+        def value(expr):
+            tmp = self._next_tmp()
+            lines.append(f"  {tmp} = {expr}")
+            return tmp
+
+        def fields(slots):
+            result = "true"
+            for i, field in slots:
+                fty = _llvm_ty(field, self.record_names, self.payload_enums)
+                a = value(f"extractvalue {ty} %a, {i}")
+                b = value(f"extractvalue {ty} %b, {i}")
+                helper = self._equality_helper(field)
+                same = value(f"call i1 {helper}({fty} {a}, {fty} {b})")
+                result = value(f"and i1 {result}, {same}")
+            lines.append(f"  ret i1 {result}")
+
+        if raw in self.payload_enums:
+            _, tags, slots = self.enum_layouts[raw]
+            lines.extend([f"  %left = extractvalue {ty} %a, 0",
+                          f"  %right = extractvalue {ty} %b, 0",
+                          "  %same = icmp eq i32 %left, %right",
+                          "  br i1 %same, label %active, label %different",
+                          "different:", "  ret i1 false", "active:",
+                          "  switch i32 %left, label %different ["])
+            lines.extend(f"    i32 {i}, label %case{i}" for i in tags.values())
+            lines.append("  ]")
+            for v in self.enums[raw].variants:
+                lines.append(f"case{tags[v.name]}:")
+                fields((slots[v.name, i], _raw_tn(t)) for i, t in enumerate(v.payload_types))
+        elif raw in self.records:
+            fields((i, _raw_tn(f.type_name)) for i, f in enumerate(self.records[raw].fields))
+        elif raw.startswith("Tuple<"):
+            fields(enumerate(_split_top_args(raw[6:-1])))
+        elif raw.startswith("Array<"):
+            elem = raw[6:-1].strip()
+            ety = _llvm_ty(elem, self.record_names, self.payload_enums)
+            compare = self._equality_helper(elem)
+            lines.extend([
+                f"  %n = extractvalue {ty} %a, 0", f"  %m = extractvalue {ty} %b, 0",
+                f"  %p = extractvalue {ty} %a, 1", f"  %q = extractvalue {ty} %b, 1",
+                "  %same = icmp eq i32 %n, %m", "  br i1 %same, label %loop, label %different",
+                "loop:", "  %i = phi i32 [ 0, %entry ], [ %next, %element ]",
+                "  %done = icmp eq i32 %i, %n", "  br i1 %done, label %equal, label %element",
+                "element:", f"  %pa = getelementptr inbounds {ety}, ptr %p, i32 %i",
+                f"  %pb = getelementptr inbounds {ety}, ptr %q, i32 %i",
+                f"  %x = load {ety}, ptr %pa", f"  %y = load {ety}, ptr %pb",
+                f"  %ok = call i1 {compare}({ety} %x, {ety} %y)",
+                "  %next = add i32 %i, 1", "  br i1 %ok, label %loop, label %different",
+                "equal:", "  ret i1 true", "different:", "  ret i1 false",
+            ])
+        elif raw in {"Text", "Bytes"}:
+            if raw == "Text":
+                self.rt_symbols.add("text_cmp")
+                cmp = value("call i32 @lf_llvm_text_cmp(ptr %a, ptr %b)")
+            else:
+                self.bytes_helpers.add("bytes_cmp")
+                cmp = value("call i32 @lf.bytes_cmp(%lf.bytes %a, %lf.bytes %b)")
+            lines.extend([f"  %ok = icmp eq i32 {cmp}, 0", "  ret i1 %ok"])
+        elif ty == "double" or ty.startswith("i") and "<" not in raw:
+            op = "fcmp oeq" if ty == "double" else "icmp eq"
+            lines.extend([f"  %ok = {op} {ty} %a, %b", "  ret i1 %ok"])
+        else:
+            raise LanFlowError(f"LLVM equality not implemented for {raw}")
+        self.equality_helpers[raw] = (name, "\n".join([*lines, "}", ""]))
+        return name
 
     def _intern_str(self, raw_text: str) -> tuple[str, int]:
         if raw_text in self.str_index:
@@ -1215,7 +1291,15 @@ class _LLVMEmitter:
                 elif op in _INT_CMP and ins.result:
                     ty, lv = load_val(ins.args[0], val_types)
                     _, rv = load_val(ins.args[1], val_types)
-                    if raw_types.get(ins.args[0]) == "Text":
+                    raw = raw_types.get(ins.args[0], "")
+                    if op in {"==", "!="} and (raw in self.payload_enums or raw in self.records
+                                               or raw.startswith(("Array<", "Tuple<"))):
+                        helper = self._equality_helper(raw)
+                        result = ins.result if op == "==" else self._next_tmp()
+                        lines.append(f"  {result} = call i1 {helper}({ty} {lv}, {ty} {rv})")
+                        if op == "!=":
+                            lines.append(f"  {ins.result} = xor i1 {result}, true")
+                    elif raw == "Text":
                         self.rt_symbols.add("text_cmp")
                         cmp = self._next_tmp()
                         lines.append(f"  {cmp} = call i32 @lf_llvm_text_cmp(ptr {lv}, ptr {rv})")
@@ -1744,7 +1828,8 @@ class _LLVMEmitter:
         if any("%lf.bytes" in line for line in header + fn_blocks):
             header.append("%lf.bytes = type { i32, ptr }")
             header.extend(_BYTES_HELPERS[name] for name in sorted(self.bytes_helpers))
-        ir = "\n".join(header + fn_blocks + self.loop_metadata).rstrip() + "\n"
+        comparisons = [body for _, body in self.equality_helpers.values()]
+        ir = "\n".join(header + comparisons + fn_blocks + self.loop_metadata).rstrip() + "\n"
         return LLVMModule(self.target, ir, [fn.name for fn in self.module.functions])
 
 

@@ -105,6 +105,7 @@ class _CEmitter:
         self._collect_used_pipelines(getattr(program, "functions", []))
         self.records = {r.name: r for r in program.records}
         self.enums = {e.name: e for e in program.enums}
+        self.equality_helpers: dict[Type, tuple[str, str, str]] = {}
         self.aliases = {a.name: a.target for a in program.type_aliases}
         self.tmp_counter = 0
         self.current_return: Type = UNIT
@@ -460,6 +461,58 @@ class _CEmitter:
         if t == UNIT:
             return "int32_t"
         return self.ctype(t)
+
+    def _equal(self, t: Type, a: str, b: str) -> str:
+        """Compare values without reading padding or inactive union fields."""
+        t = self._resolve_type(t)
+        if t == TEXT:
+            return f"(strcmp({a}, {b}) == 0)"
+        if t == BYTES:
+            self.uses_bytes = True
+            return f"(lf_bytes_cmp({a}, {b}) == 0)"
+        if t.name in self.enums and not any(v.payload_types for v in self.enums[t.name].variants):
+            return f"({a} == {b})"
+        if t.name not in self.enums and t.name not in self.records and t.name not in {"Tuple", "Array"}:
+            if t.args:
+                raise LanFlowError(f"C11 equality not implemented for {t}")
+            return f"({a} == {b})"
+        if t not in self.equality_helpers:
+            # Register before descending. A nested array can refer back to its parent.
+            name = f"lf_equal_{len(self.equality_helpers)}"
+            ty = self._field_ctype(t)
+            proto = f"static inline bool {name}({ty} a, {ty} b)"
+            self.equality_helpers[t] = (name, proto, "")
+
+            def fields(items):
+                return " && ".join(self._equal(typ, "a." + field, "b." + field)
+                                    for field, typ in items) or "true"
+
+            if t.name == "Array":
+                eq = self._equal(t.args[0], "a.data[i]", "b.data[i]")
+                body = ["if (a.len != b.len) return false;",
+                        f"for (int32_t i = 0; i < a.len; ++i) if (!{eq}) return false;",
+                        "return true;"]
+            elif t.name in self.enums:
+                body = ["if (a.tag != b.tag) return false;", "switch (a.tag) {"]
+                for v in self.enums[t.name].variants:
+                    eq = fields((f"as.{v.name}._{i}", pt) for i, pt in enumerate(v.payload_types))
+                    body.append(f"case {t.name}_TAG_{v.name}: return {eq};")
+                body.append("default: return false; }")
+            else:
+                items = ([(f"_{i}", pt) for i, pt in enumerate(t.args)] if t.name == "Tuple" else
+                         [(f.name, f.type_name) for f in self.records[t.name].fields])
+                body = [f"return {fields(items)};"]
+            self.equality_helpers[t] = (name, proto, proto + " {\n    " + "\n    ".join(body) + "\n}")
+        return f"{self.equality_helpers[t][0]}({a}, {b})"
+
+    def aggregate_comparison(self, op: str, t: Type | None, a: str, b: str) -> str | None:
+        if op not in {"==", "!="} or t is None:
+            return None
+        t = self._resolve_type(t)
+        if t.name not in self.enums and t.name not in self.records and t.name not in {"Tuple", "Array"}:
+            return None
+        equal = self._equal(t, a, b)
+        return equal if op == "==" else f"(!{equal})"
 
     def ctype(self, type_name, seen: set[str] | None = None) -> str:
         obj = self._resolve_type(type_name, seen)
@@ -842,6 +895,12 @@ class _CEmitter:
         if isinstance(expression, BinaryExpr):
             left_type = getattr(expression.left, "inferred_type", None)
             right_type = getattr(expression.right, "inferred_type", None)
+            if (expression.operator in {"==", "!="} and left_type is not None
+                    and (left_type.name in self.enums or left_type.name in self.records
+                         or left_type.name in {"Tuple", "Array"})):
+                return self.aggregate_comparison(expression.operator, left_type,
+                                                 self.expr(expression.left, prelude),
+                                                 self.expr(expression.right, prelude))
             if any(t is not None and t.name == "UInt32" for t in (left_type, right_type)):
                 return self.uint32_binary(expression.operator, self.expr(expression.left, prelude),
                                           self.expr(expression.right, prelude))
@@ -3615,6 +3674,8 @@ class _CEmitter:
             header
             + enum_lines
             + helper_lines
+            + [proto + ";" for _, proto, _ in self.equality_helpers.values()]
+            + [body for _, _, body in self.equality_helpers.values()]
             + extern_lines
             + ([""] if extern_lines else [])
             + proto_lines
