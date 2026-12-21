@@ -275,9 +275,14 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
         }
     } else if kind == "CallExpr" && loanCarrier(c,inferred(c,n)) {
         var arg = child(c, b, 0)
+        var argIndex = 0
+        let single = arity(c,b) < 2
         while arg != 0 {
-            out = origins(c, l, arg, out, force || baseType(inferred(c, n)) == "MutRef")
+            if single || mayFlow(c,a,-1,argIndex) {
+                out = origins(c, l, arg, out, force || baseType(inferred(c, n)) == "MutRef")
+            }
             arg = sibling(c, arg)
+            argIndex = argIndex + 1
         }
     }
     return out
@@ -470,26 +475,71 @@ fn storageArg(c: Checker, arg: Int32) -> Bool {
     if baseType(ty) != "MutRef" { return false }
     return loanCarrier(c,typeArg(ty,0))
 }
-fn mayStore(c: Checker, callee: Int32) -> Bool {
+// A parameter itself or an immutable copy is unambiguous. Retain possible
+// inputs for computed values, mutable aliases and names from inner scopes.
+fn possibleFormal(c: Checker, decl: Int32, expr: Int32, index: Int32) -> Bool {
+    if tag(c,expr) != "NameExpr" { return true }
+    let params = child(c,decl,2)
+    let statements = child(c,child(c,decl,4),1)
+    var name = atom(c,expr,1)
+    var limit = expr
+    while limit != 0 {
+        if findItem(c,params,name) != 0 { return name == atom(c,child(c,params,index),1) }
+        var stmt = child(c,statements,0)
+        var found = 0
+        while stmt != 0 && stmt < limit {
+            if tag(c,stmt) == "LetStmt" && atom(c,stmt,1) == name {
+                if atom(c,stmt,4) == "true" || tag(c,child(c,stmt,3)) != "NameExpr" { return true }
+                found = stmt
+                break
+            }
+            stmt = sibling(c,stmt)
+        }
+        if found == 0 { return true }
+        name = atom(c,child(c,found,3),1)
+        limit = found
+    }
+    return true
+}
+// Destination -1 denotes the return value. During recursion an unfinished
+// query is conservatively treated as a possible flow.
+fn mayFlow(c: Checker, callee: Int32, dst: Int32, src: Int32) -> Bool {
     if tag(c,callee) != "NameExpr" { return true }
     let decl = number(c,"fn:"+atom(c,callee,1))
     if decl == 0 { return true }
-    let key = "stores:"+int_to_text(decl)
+    let key = "flow:"+int_to_text(decl)+":"+int_to_text(dst)+":"+int_to_text(src)
     if number(c,key) != 0 { return number(c,key) == 1 }
-    // A store or a forwarded destination can extend an input loan.
-    // Read-only calls do not change the destination's possible contents.
+    mark(c,key,1)
+    let count = arity(c,child(c,decl,2))
+    if dst >= count || src >= count { return true }
     let body = child(c,decl,4)
     for i in body..c.jump[body] {
         if c.words[i] == "(" {
             let kind = tag(c,i)
-            if kind == "FieldAssignStmt" || kind == "IndexAssignStmt" || kind == "DerefAssignStmt" {
-                if loanCarrier(c,inferred(c,child(c,i,2))) { mark(c,key,1) return true }
-            }
-            if kind == "CallExpr" {
-                var arg = child(c,child(c,i,2),0)
-                while arg != 0 {
-                    if storageArg(c,arg) { mark(c,key,1) return true }
-                    arg = sibling(c,arg)
+            if dst == -1 {
+                if kind == "ReturnStmt" && possibleFormal(c,decl,child(c,i,1),src) { return true }
+            } else if kind == "FieldAssignStmt" || kind == "IndexAssignStmt" || kind == "DerefAssignStmt" {
+                let value = child(c,i,2)
+                if loanCarrier(c,inferred(c,value)) && possibleFormal(c,decl,value,src) {
+                    var target = child(c,i,1)
+                    while tag(c,target) == "FieldExpr" || tag(c,target) == "IndexExpr" || tag(c,target) == "DerefExpr" {
+                        target = child(c,target,1)
+                    }
+                    if possibleFormal(c,decl,target,dst) { return true }
+                }
+            } else if kind == "CallExpr" {
+                let args = child(c,i,2)
+                let size = arity(c,args)
+                for x in 0..size {
+                    let target = child(c,args,x)
+                    if storageArg(c,target) && possibleFormal(c,decl,target,dst) {
+                        for y in 0..size {
+                            let value = child(c,args,y)
+                            if x != y && loanCarrier(c,inferred(c,value)) && possibleFormal(c,decl,value,src) {
+                                if mayFlow(c,child(c,i,1),x,y) { return true }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -513,7 +563,7 @@ fn callStores(c: Checker, initial: Loans, n: Int32) -> Loans {
     empty.head = 0
     for i in 0..arity(c,args) {
         let dst = child(c,args,i)
-        if storageArg(c,dst) && mayStore(c,child(c,n,1)) {
+        if storageArg(c,dst) {
             let targets = origins(c,l,dst,empty,false)
             let id = targets.head
             var place = Place { owner:"",path:"" }
@@ -526,7 +576,7 @@ fn callStores(c: Checker, initial: Loans, n: Int32) -> Loans {
             let resolved = place.owner != "" && !map_contains(c.ids,prefix+place.owner)
             for j in 0..arity(c,args) {
                 let src = child(c,args,j)
-                if i != j && loanCarrier(c,inferred(c,src)) {
+                if i != j && loanCarrier(c,inferred(c,src)) && mayFlow(c,child(c,n,1),i,j) {
                     let list = origins(c,l,src,empty,false)
                     var k = list.head
                     while k != 0 {

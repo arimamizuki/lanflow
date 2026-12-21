@@ -496,6 +496,56 @@
     "expected": "cannot write borrowed binding y"
   },
   {
+    "name": "source_saved",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { let n=*other dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_arm_one",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32,flag:Bool)->Unit { if flag { dst.p=src } else { dst.p=other } }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z,true) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_arm_two",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32,flag:Bool)->Unit { if flag { dst.p=src } else { dst.p=other } }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z,false) z=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding z"
+  },
+  {
+    "name": "source_relay_kept",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { let n=*other dst.p=src }\nfn relay(dst:&mut Box,left:&Int32,right:&Int32)->Unit { put(dst,right,left) }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } relay(&mut box,&z,&y) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_alias_kept",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { let alias=src dst.p=alias }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_ret_kept",
+    "source": "fn pick(left:&Int32,right:&Int32)->&Int32 {return right}\nfn main()->Int32 {var a=0 var b=42 let p=pick(&a,&b) b=9 return *p }\n",
+    "expected": "cannot write borrowed binding b"
+  },
+  {
+    "name": "source_two_kept",
+    "source": "record Box { p: &Int32 }\nfn separate(a:&mut Box,b:&mut Box,u:&Int32,v:&Int32)->Unit {a.p=u b.p=v}\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } var other=Box{p:&x} separate(&mut box,&mut other,&y,&z) y=5 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_mut_local",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { var local=other local=src dst.p=local }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_scope",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { if *other==4 {let copy=src dst.p=copy} let copy=other }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "source_recurse",
+    "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box,src:&Int32,other:&Int32)->Unit { if *other==9 { put(dst,src,other) } else {dst.p=src} }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var box=Box { p:&x } put(&mut box,&y,&z) y=8 return *box.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
     "name": "call_store_map",
     "source": "fn put(dst:&mut Map<Int32,&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=Map{0:&x} put(&mut a,&y) y=4 return *a[0] }\n",
     "expected": "cannot write borrowed binding y"

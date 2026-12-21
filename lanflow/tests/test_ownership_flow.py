@@ -23,6 +23,7 @@ EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
     "flow_match_released", "flow_select_released", "flow_catch_released", "flow_enum_read",
     "flow_enum_scalar", "flow_enum_unwrap",
     "call_store_live", "call_read_only", "call_store_map_read", "call_store_array_read",
+    "source_read_only", "source_relay", "source_alias_spare", "source_ret_read", "source_two_target",
     "map_ref_write", "map_ref_read", "map_ref_entry",
     "call_store_alias_read", "call_store_forward_read", "call_store_later_read", "call_write_released",
     "call_reborrow_shared", "call_rebind_read", "call_conditional_read",

@@ -51,7 +51,7 @@ class Borrowck:
         self._records = {r.name:r for r in program.records}
         self._enums = {e.name:e for e in program.enums}
         self._functions = {fn.name: fn for fn in program.functions}
-        self._writes_references = {}
+        self._loan_flows = {}
         self._handlers = []
         self._loop_loans = []
         facts = OwnershipFacts({}, [])
@@ -221,7 +221,9 @@ class Borrowck:
             inf = getattr(expr, "inferred_type", None)
             if self._contains_reference(inf):
                 out = []
-                for arg in expr.arguments:
+                for i, arg in enumerate(expr.arguments):
+                    if len(expr.arguments) > 1 and not self._may_flow(expr.callee, -1, i):
+                        continue
                     for owner, path, is_mut, origin_local, span in self._extract_borrow_origins(arg, active, params):
                         out.append((owner, path, is_mut or (inf.name == "MutRef"), origin_local, span))
                 return out
@@ -275,20 +277,60 @@ class Borrowck:
         return (getattr(ty, "name", None) == "MutRef" and ty.args
                 and self._contains_reference(ty.args[0]))
 
-    def _may_store(self, callee):
-        # Unknown calls and forwarding functions may retain a loan. Prove
-        # simple readers free of stores so their other arguments can expire.
+    @staticmethod
+    def _formal(fn, expr):
+        """Resolve a parameter or a chain of immutable copies. Unknowns may alias."""
+        if not isinstance(expr, NameExpr):
+            return None
+        for stmt in reversed(fn.body.statements):
+            if (isinstance(stmt, LetStmt) and stmt.name == expr.name
+                    and (stmt.span.line, stmt.span.column) < (expr.span.line, expr.span.column)):
+                if stmt.mutable or not isinstance(stmt.initializer, NameExpr):
+                    return None
+                expr = stmt.initializer
+        return next((i for i, p in enumerate(fn.params) if p.name == expr.name), None)
+
+    def _may_flow(self, callee, dst, src):
+        """Could source parameter src reach storage dst, or the result (-1)?"""
         if not isinstance(callee, NameExpr) or callee.name not in self._functions:
             return True
-        if callee.name not in self._writes_references:
-            body = self._functions[callee.name].body
-            self._writes_references[callee.name] = any(
-                (isinstance(item, (FieldAssignStmt, IndexAssignStmt, DerefAssignStmt))
-                 and self._contains_reference(getattr(item.value, "inferred_type", None)))
-                or (isinstance(item, CallExpr) and any(self._storage_arg(a) for a in item.arguments))
-                for item in self._walk(body)
-            )
-        return self._writes_references[callee.name]
+        fn = self._functions[callee.name]
+        key = (fn.name, dst, src)
+        if key in self._loan_flows:
+            return self._loan_flows[key]
+        # Recursive calls keep the loan unless we can exclude the edge.
+        self._loan_flows[key] = True
+        if max(dst, src) >= len(fn.params):
+            return True
+        for item in self._walk(fn.body):
+            if dst == -1:
+                if isinstance(item, ReturnStmt) and self._formal(fn, item.value) in (None, src):
+                    return True
+            elif isinstance(item, (FieldAssignStmt, IndexAssignStmt, DerefAssignStmt)):
+                if not self._contains_reference(getattr(item.value, "inferred_type", None)):
+                    continue
+                target = item.target
+                while isinstance(target, (FieldExpr, IndexExpr, DerefExpr)):
+                    if isinstance(target, FieldExpr):
+                        target = target.target
+                    elif isinstance(target, IndexExpr):
+                        target = target.collection
+                    else:
+                        target = target.operand
+                if (self._formal(fn, target) in (None, dst)
+                        and self._formal(fn, item.value) in (None, src)):
+                    return True
+            elif isinstance(item, CallExpr):
+                for i, target in enumerate(item.arguments):
+                    if not self._storage_arg(target) or self._formal(fn, target) not in (None, dst):
+                        continue
+                    for j, value in enumerate(item.arguments):
+                        if (i != j and self._contains_reference(getattr(value, "inferred_type", None))
+                                and self._formal(fn, value) in (None, src)
+                                and self._may_flow(item.callee, i, j)):
+                            return True
+        self._loan_flows[key] = False
+        return False
 
     def _call_stores(self, node, active, params, records, facts):
         # Child blocks receive their own live sets and branch merges.
@@ -298,14 +340,15 @@ class Borrowck:
             self._call_stores(child, active, params, records, facts)
         if not isinstance(node, CallExpr):
             return
-        for dst in node.arguments:
-            if not self._storage_arg(dst) or not self._may_store(node.callee):
+        for i, dst in enumerate(node.arguments):
+            if not self._storage_arg(dst):
                 continue
             targets = self._extract_borrow_origins(dst, active, params)
             place = (self._storage_place(active, targets[0][0], targets[0][1])
                      if len(targets) == 1 and targets[0][2] else None)
-            for src in node.arguments:
-                if src is dst or not self._contains_reference(getattr(src, "inferred_type", None)):
+            for j, src in enumerate(node.arguments):
+                if (i == j or not self._contains_reference(getattr(src, "inferred_type", None))
+                        or not self._may_flow(node.callee, i, j)):
                     continue
                 origins = self._extract_borrow_origins(src, active, params)
                 if not origins:
