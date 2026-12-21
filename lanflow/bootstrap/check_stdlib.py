@@ -66,7 +66,7 @@ def run(build, clang, nm, work, level):
         return row
     proc = row["policy"] = invoke([policy], work, 45)
     if (results != [EXPECTED, EXPECTED] or proc["status"] != 0 or
-            proc["stdout"] != "policy_checks=87301\n" or proc["stderr"]):
+            proc["stdout"] != "policy_checks=93799\n" or proc["stderr"]):
         return row
     errors = work / f"errors-{level}.o"
     cc = row["errors_cc"] = invoke([*options, "-c", build / "errors.ll", "-o", errors], work, 45)

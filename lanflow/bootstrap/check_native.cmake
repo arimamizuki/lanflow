@@ -78,6 +78,13 @@ foreach(tag IN ITEMS first second)
   regenerate("${tag}" driver lanflow-native stage3-driver --c-src "${src}/driver/platform.c")
   set(previous "${next}")
   probe("${tag}-validate" 0 "ok\n" "^$" "${next}/lanflow-native${ext}" "${src}/lanflow_front.lf" check)
+  foreach(opt IN ITEMS 0 3)
+    foreach(abi IN ITEMS records bytes)
+      probe("${tag}-ffi-${abi}-O${opt}" 42 "" "backend: selfhost SSA -> LLVM"
+            "${next}/lanflow-native${ext}" "${src}/ffi_${abi}.lf" run --opt "${opt}"
+            --c-src "${src}/ffi_probe.c" --verbose)
+    endforeach()
+  endforeach()
 endforeach()
 set(driver "${previous}/lanflow-native${ext}")
 foreach(opt IN ITEMS 0 3)

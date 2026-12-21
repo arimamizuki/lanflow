@@ -27,7 +27,8 @@ GROUPS = {
 POLICY = {"lf_" + name: group for group, members in GROUPS.items() for name in members.split()}
 CORE = sorted("lfcore_" + name for name in (
     "contains", "utf8_error", "key_text", "key_wide", "key_word", "map_capacity",
-    "partition", "receive", "next_slot", "select_index"))
+    "partition", "receive", "next_slot", "select_index", "send_state",
+    "ack_state", "close_count", "slice_bound", "buffer_status"))
 MESSAGES = ["lfcore_result_message"]
 STDLIB = sorted(CORE + MESSAGES)
 DIRECT = ("stage3", "verify-ssa", "direct", "values", "tasks", "language", "scalar_float",

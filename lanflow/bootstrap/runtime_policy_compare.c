@@ -9,6 +9,11 @@ extern uint32_t lfcore_key_wide(uint64_t);
 extern uint32_t lfcore_map_capacity(uint32_t, uint32_t);
 extern int32_t lfcore_partition(int32_t, int32_t, int32_t, int32_t);
 extern int32_t lfcore_receive(int32_t, int32_t, int32_t);
+extern int32_t lfcore_send_state(int32_t, int32_t, int32_t);
+extern int32_t lfcore_ack_state(int32_t, int32_t);
+extern int32_t lfcore_close_count(int32_t, int32_t);
+extern int32_t lfcore_slice_bound(int32_t, int32_t);
+extern int32_t lfcore_buffer_status(int32_t, int32_t);
 extern int32_t lfcore_next_slot(int32_t, int32_t);
 extern uint32_t lfcore_select_index(uint32_t, uint32_t, uint32_t);
 
@@ -60,6 +65,11 @@ int main(void) {
         }
     }
     for (int n=0;n<=64;n++) {
+        for (int used=0;used<=(n?n:1);used++) {
+            CHECK(lfcore_send_state(used,n,0)==(used<(n?n:1)));
+            CHECK(lfcore_send_state(used,n,1)==-1);
+            CHECK(lfcore_close_count(used,n)==(n?used:0));
+        }
         for (int i=0;i<(n?n:1);i++) {
             CHECK(lfcore_next_slot(i,n)==(i+1>=n ? 0 : i+1));
             if (!n) continue;
@@ -71,6 +81,17 @@ int main(void) {
     }
     for (int c=0;c<=2;c++) for(int closed=0;closed<=1;closed++) for (int cancel=0;cancel<=1;cancel++)
         CHECK(lfcore_receive(c,closed,cancel)==(c?1:(closed||cancel?-1:0)));
+    for (int done=0;done<=1;done++) for (int closed=0;closed<=1;closed++)
+        CHECK(lfcore_ack_state(done,closed)==(done?1:(closed?-1:0)));
+    for (int i=0;i<8;i++) {
+        int k=endpoints[i];
+        for (int j=3;j<8;j++) {
+            int n=endpoints[j];
+            CHECK(lfcore_slice_bound(k,n)==(k<0?0:k>n?n:k));
+        }
+        for (int present=0;present<=1;present++)
+            CHECK(lfcore_buffer_status(k,present)==(k<0?-1:(!present&&k?-2:0)));
+    }
     printf("policy_checks=%u\n",checks);
     return 0;
 }

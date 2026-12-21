@@ -97,3 +97,17 @@ fn utf8_error(data: Bytes) -> Int32 {
     }
     return 0
 }
+
+// Clamp both endpoints independently to avoid signed overflow on subtraction.
+fn slice_bound(index: Int32, length: Int32) -> Int32 {
+    if index < 0 { return 0 }
+    if index > length { return length }
+    return index
+}
+
+// A foreign length must be written even when returning an empty result.
+fn buffer_status(length: Int32, present: Int32) -> Int32 {
+    if length < 0 { return -1 }
+    if length > 0 && present == 0 { return -2 }
+    return 0
+}

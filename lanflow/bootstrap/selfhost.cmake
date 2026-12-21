@@ -167,7 +167,7 @@ if(DIRECT_LLVM)
   verify_direct(stdlib)
   verify_direct(errors)
   foreach(level IN ITEMS 0 3)
-    foreach(probe IN ITEMS text error)
+    foreach(probe IN ITEMS text error policy)
       run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
           "${src}/runtime_${probe}_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/${probe}-${level}${ext}")
       run("${OUT}/${probe}-${level}${ext}")

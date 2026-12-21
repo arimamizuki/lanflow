@@ -98,6 +98,11 @@ extern uint32_t lfcore_key_wide(uint64_t);
 extern uint32_t lfcore_map_capacity(uint32_t, uint32_t);
 extern int32_t lfcore_partition(int32_t, int32_t, int32_t, int32_t);
 extern int32_t lfcore_receive(int32_t, int32_t, int32_t);
+extern int32_t lfcore_send_state(int32_t, int32_t, int32_t);
+extern int32_t lfcore_ack_state(int32_t, int32_t);
+extern int32_t lfcore_close_count(int32_t, int32_t);
+extern int32_t lfcore_slice_bound(int32_t, int32_t);
+extern int32_t lfcore_buffer_status(int32_t, int32_t);
 extern int32_t lfcore_next_slot(int32_t, int32_t);
 extern uint32_t lfcore_select_index(uint32_t, uint32_t, uint32_t);
 #endif
@@ -131,7 +136,11 @@ static inline BV b_text_len(BV x){return bi(x.len);}
 static inline BV b_text_byte_at(BV x,BV i){return bi(i.i>=0&&i.i<x.len?(unsigned char)x.s[i.i]:-1);}
 static inline BV b_text_contains(BV x,BV y){return bb(strstr(x.s,y.s)!=NULL);}
 static inline BV b_text_slice(BV x,BV lo,BV hi){
+#ifdef LF_STDLIB
+    int a=lfcore_slice_bound(lo.i,x.len),z=lfcore_slice_bound(hi.i,x.len);
+#else
     int a=lo.i<0?0:lo.i, z=hi.i>x.len?x.len:hi.i;
+#endif
     if(z<=a)return bt("");
     char *s=b_alloc((size_t)(z-a)+1,1);memcpy(s,x.s+a,z-a);return bt(s);
 }
@@ -145,7 +154,11 @@ static inline BV b_bytes_from_text(BV x){x.kind=B_BYTES;return x;}
 static inline BV b_bytes_len(BV x){return bi(x.len);}
 static inline BV b_bytes_at(BV x,BV i){return b_text_byte_at(x,i);}
 static inline BV b_bytes_slice(BV x,BV lo,BV hi){
+#ifdef LF_STDLIB
+    int a=lfcore_slice_bound(lo.i,x.len),z=lfcore_slice_bound(hi.i,x.len);
+#else
     int a=lo.i<0?0:lo.i,z=hi.i>x.len?x.len:hi.i;
+#endif
     if(z<=a)return b_bytes_from_text(bt(""));
     return (BV){B_BYTES,z-a,.s=x.s+a};
 }
@@ -361,15 +374,26 @@ static inline BV b_try_send(BV handle,BV value){
     BChannel *q=handle.ptr;b_lock();
     /* With zero capacity the slot is a pending offer, visible even to a poll.
        Wait for our own receipt, not for a possibly refilled slot to be empty. */
+#ifdef LF_STDLIB
+    int state;
+    while((state=lfcore_send_state(q->count,q->cap,q->closed))==0)b_wait();
+    if(state<0)return b_send_closed(q);
+#else
     while(!q->closed && q->count==(q->cap?q->cap:1))b_wait();
     if(q->closed)return b_send_closed(q);
+#endif
     uint64_t before=q->received;
     q->buf[q->write]=value;
     q->write=b_advance_slot(q->write,q->cap);
     q->count++;b_wake();
     if(!q->cap){
+#ifdef LF_STDLIB
+        while((state=lfcore_ack_state(q->received!=before,q->closed))==0)b_wait();
+        if(state<0)return b_send_closed(q);
+#else
         while(q->received==before&&!q->closed)b_wait();
         if(q->received==before)return b_send_closed(q);
+#endif
     }
     b_unlock();return bi(0);
 }
@@ -402,7 +426,11 @@ static inline BV b_recv_i32(BV handle){return b_recv_impl(handle,1);}
 static inline BV b_close_with_error(BV handle,const char *cause){
     BChannel *q=handle.ptr;b_lock();q->closed=1;
     if(!q->stage_error)q->stage_error=cause;
+#ifdef LF_STDLIB
+    q->count=lfcore_close_count(q->count,q->cap);
+#else
     if(!q->cap)q->count=0;
+#endif
     b_wake();b_unlock();return bi(0);
 }
 static inline BV b_close(BV handle){return b_close_with_error(handle,NULL);}
@@ -421,12 +449,13 @@ static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
             int idx=(int)((turn%(uint32_t)n+(uint32_t)off)%(uint32_t)n);
 #endif
             BChannel *q=chs[idx].ptr;
-            if(q->count>0){
+            int state=b_receive_state(q,0);
+            if(state>0){
                 *out=b_take_locked(q);
                 picked=idx;
                 break;
             }
-            if(!q->closed)open=1;
+            if(!state)open=1;
         }
         if(picked>=0||!blocking||!open)break;
         b_wait();

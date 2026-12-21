@@ -14,6 +14,31 @@ fn receive(count: Int32, closed: Int32, cancelled: Int32) -> Int32 {
     return 0
 }
 
+// A zero-capacity queue holds exactly one pending rendezvous offer.
+// The platform keeps the lock across this decision and the queue update.
+fn send_state(count: Int32, cap: Int32, closed: Int32) -> Int32 {
+    if closed != 0 { return -1 }
+    if cap == 0 {
+        if count == 0 { return 1 }
+        return 0
+    }
+    if count < cap { return 1 }
+    return 0
+}
+
+// A receipt wins even if another thread closed or refilled the channel
+// before this sender got the lock back.
+fn ack_state(received: Int32, closed: Int32) -> Int32 {
+    if received != 0 { return 1 }
+    if closed != 0 { return -1 }
+    return 0
+}
+
+fn close_count(count: Int32, cap: Int32) -> Int32 {
+    if cap == 0 { return 0 }
+    return count
+}
+
 fn next_slot(slot: Int32, cap: Int32) -> Int32 {
     if slot+1 >= cap { return 0 }
     return slot+1

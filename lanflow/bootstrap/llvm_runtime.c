@@ -84,8 +84,13 @@ BV *lf_external_text(const char *s) {
 
 /* Borrow C's data only until copied. A zero-size result may have no data. */
 BV *lf_external_bytes(const unsigned char *data, int32_t n) {
-    if (n < 0 || (n && !data)) {
-        b_error = n < 0 ? "invalid Bytes length from C" : "null Bytes from C";
+#ifdef LF_STDLIB
+    int status = lfcore_buffer_status(n, data != NULL);
+#else
+    int status = n < 0 ? -1 : (n && !data ? -2 : 0);
+#endif
+    if (status) {
+        b_error = status == -1 ? "invalid Bytes length from C" : "null Bytes from C";
         n = 0;
     }
     if (!n) return box(b_bytes_from_text(bt("")));
