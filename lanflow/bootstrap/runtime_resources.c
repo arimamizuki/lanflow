@@ -1,50 +1,21 @@
 /* Exercise the actual C runtime used by both bootstrap backends.
    Run only in the temporary directory created by check_resources.py. */
+#define LF_ARENA_STATS
 #include "lf_boot.h"
-#ifdef _WIN32
-#include <psapi.h>
-static long handles(void) {
-    DWORD n;
-    return GetProcessHandleCount(GetCurrentProcess(), &n) ? (long)n : -1;
-}
-static long long resident(void) {
-    PROCESS_MEMORY_COUNTERS m;
-    return GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? (long long)m.WorkingSetSize : -1;
-}
-#else
-#include <dirent.h>
-static long handles(void) {
-    DIR *d = opendir("/proc/self/fd");
-    if (!d) return -1;
-    long n = 0;
-    struct dirent *entry;
-    while ((entry = readdir(d))) if (entry->d_name[0] != '.') ++n;
-    closedir(d);
-    return n - 1; /* Exclude the measurement's own directory descriptor. */
-}
-static long long resident(void) {
-    FILE *f = fopen("/proc/self/statm", "r");
-    if (!f) return -1;
-    long long total, pages;
-    int ok = fscanf(f, "%lld %lld", &total, &pages);
-    fclose(f);
-    return ok == 2 ? pages * sysconf(_SC_PAGESIZE) : -1;
-}
-#endif
+#include "measure_process.h"
 
 static void sample(int rounds, const char *phase) {
     size_t blocks = 0, tasks = 0, used = 0;
     b_lock();
     for (BTask *t = b_tasks; t; t = t->next) ++tasks;
-    /* No single allocation in this probe exceeds the 64 KiB block size. */
     for (BBlock *p = b_blocks; p; p = p->prev) {
         ++blocks;
-        used += 65536 - p->left;
+        used += p->capacity - p->left;
     }
     b_unlock();
     printf("{\"phase\":\"%s\",\"rounds\":%d,\"handles\":%ld,\"rss_bytes\":%lld,"
-           "\"blocks\":%zu,\"arena_used_bytes\":%zu,\"registered_tasks\":%zu}\n",
-           phase, rounds, handles(), resident(), blocks, used, tasks);
+           "\"peak_rss_bytes\":%lld,\"blocks\":%zu,\"arena_used_bytes\":%zu,\"registered_tasks\":%zu}\n",
+           phase, rounds, handles(), resident(), peak_rss(), blocks, used, tasks);
     fflush(stdout);
 }
 

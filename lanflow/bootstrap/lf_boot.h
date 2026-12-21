@@ -40,7 +40,15 @@ static inline void b_unlock(void){pthread_mutex_unlock(&b_mu);}
 static inline void b_wait(void){pthread_cond_wait(&b_cv,&b_mu);}
 static inline void b_wake(void){pthread_cond_broadcast(&b_cv);}
 #endif
-typedef struct BBlock { struct BBlock *prev, *idle; size_t left; max_align_t align; unsigned char data[]; } BBlock;
+typedef struct BBlock {
+    struct BBlock *prev, *idle;
+    size_t left;
+#ifdef LF_ARENA_STATS
+    size_t capacity, requested;
+#endif
+    max_align_t align;
+    unsigned char data[];
+} BBlock;
 static BBlock *b_blocks, *b_idle;
 static _Thread_local BBlock *b_heap;
 static inline void b_sock_drain(void);
@@ -59,9 +67,15 @@ static inline void *b_alloc(size_t count, size_t size){
         size_t cap=n>65536?n:65536;
         BBlock *p=calloc(1,sizeof(BBlock)+cap);
         if(!p) b_fail("out of memory");
+#ifdef LF_ARENA_STATS
+        p->capacity=cap;
+#endif
         b_lock();p->prev=b_blocks;b_blocks=p;b_unlock();
         p->left=cap;b_heap=p;
     }
+#ifdef LF_ARENA_STATS
+    b_heap->requested+=count*size;
+#endif
     b_heap->left-=n;
     return b_heap->data+b_heap->left;
 }
