@@ -9,7 +9,8 @@ from .ast import (BorrowExpr, DerefExpr, DerefAssignStmt, NameExpr, FieldExpr,
                   IndexExpr, LetStmt, AssignStmt, FieldAssignStmt,
                   IndexAssignStmt, ReturnStmt, ExprStmt, CallExpr, Block,
                   IfStmt, IfExpr, WhileStmt, DoWhileStmt, ForStmt, MatchStmt,
-                  MatchExpr, DeferStmt, TryCatchStmt, SelectStmt, SpawnStmt, Program)
+                  MatchExpr, DeferStmt, TryCatchStmt, SelectStmt, SpawnStmt, Program,
+                  LambdaExpr, AsyncExpr)
 from .errors import LanFlowError
 
 
@@ -95,6 +96,11 @@ class Borrowck:
         return True
 
     def _extract_borrow_origins(self, expr, active, params) -> list[tuple[str, tuple[str, ...], bool, bool, object]]:
+        if isinstance(expr, LambdaExpr):
+            # The borrow now lives until the closure's last use, even if the
+            # original local reference is never mentioned again.
+            return [(b.owner, b.path, b.mutable, b.origin_local, expr.span)
+                    for _, b in self._captured_borrows(expr, active)]
         if isinstance(expr, BorrowExpr):
             owner, path = self._place(expr.operand, active)
             eff_owner = owner or f"<temp@{expr.span.line}:{expr.span.column}>"
@@ -121,7 +127,24 @@ class Borrowck:
                 return out
         return []
 
+    def _captured_borrows(self, node, active):
+        if not active:
+            return
+        seen = {p.name for p in getattr(node, "params", [])}
+        for use in self._walk(node.body):
+            if isinstance(use, NameExpr) and use.name in active and use.name not in seen:
+                seen.add(use.name)
+                for borrow in active[use.name]:
+                    yield use.name, borrow
+
+    def _check_thread_captures(self, node, active, facts, kind):
+        for ref, _ in self._captured_borrows(node, active):
+            self._violate(facts, f"cannot capture borrowed binding {ref} in {kind}", node.span)
+            break
+
     def _statement(self, stmt, active, records, facts, fn_name, return_name, params):
+        if isinstance(stmt, SpawnStmt):
+            self._check_thread_captures(stmt, active, facts, "spawn")
         if isinstance(stmt, LetStmt):
             self._check_expr(stmt.initializer, active, facts, allow_borrow=True)
             self._register_derived_borrows(stmt.name, stmt.initializer, params, active, records, facts)
@@ -180,6 +203,10 @@ class Borrowck:
             active.clear(); active.update(snapshot)
 
     def _check_return_escape(self, expr, active, params, return_name, facts):
+        if isinstance(expr, LambdaExpr):
+            for _, borrow in self._captured_borrows(expr, active):
+                self._violate(facts, f"cannot return closure capturing borrowed binding {borrow.owner}", expr.span)
+            return
         if isinstance(expr, DerefExpr):
             return
         if isinstance(expr, CallExpr) and return_name not in {"Ref", "MutRef"}:
@@ -198,7 +225,9 @@ class Borrowck:
         if isinstance(expr, NameExpr):
             if expr.name in active:
                 for borrow in active[expr.name]:
-                    if borrow.origin_local:
+                    if getattr(getattr(expr, "inferred_type", None), "name", None) == "Fn":
+                        self._violate(facts, f"cannot return closure capturing borrowed binding {borrow.owner}", expr.span)
+                    elif borrow.origin_local:
                         msg = (
                             "cannot return reference to temporary value"
                             if borrow.owner.startswith("<temp")
@@ -246,6 +275,8 @@ class Borrowck:
         self._check_direct_place(owner, (), active, span, facts, action)
 
     def _check_expr(self, expr, active, facts, allow_borrow=False):
+        if isinstance(expr, AsyncExpr):
+            self._check_thread_captures(expr, active, facts, "async")
         if isinstance(expr, NameExpr):
             for old in self._iter_active(active):
                 if old.owner == expr.name and old.mutable:
