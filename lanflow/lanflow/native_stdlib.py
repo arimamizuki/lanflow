@@ -47,8 +47,6 @@ def native_runtime(builtins: set[str], uses_concurrency: bool, uses_reactor: boo
     if "env_get" in builtins:
         sections.append(ENV_RUNTIME)
     uses_net = any(name.startswith("tcp_") for name in builtins)
-    if "text_from_utf8" in builtins or uses_net:
-        sections.append(UTF8_RUNTIME)
     if "text_from_utf8" in builtins:
         sections.append(DECODE_RUNTIME)
     if uses_net:
@@ -388,7 +386,9 @@ static inline LFResult_Int32_Text lf_tcp_listen(const char *host, int32_t port) 
         if (fd == LF_BAD_SOCKET) continue;
         int reuse = 1;
 #ifdef _WIN32
-        (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+        if (setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&reuse, sizeof(reuse))) {
+            LF_CLOSE_SOCKET(fd); fd = LF_BAD_SOCKET; continue;
+        }
 #else
         (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif

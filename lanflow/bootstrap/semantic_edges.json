@@ -361,7 +361,7 @@
         "eda080"
       ]
     ],
-    "source": "fn main() -> Int32 {\n    let cap = file_cap()\n    if is_ok(read_file(cap,\"broken.bin\")) { return 1 }\n    if is_ok(read_file(cap,\"nul.bin\")) { return 2 }\n    let valid = unwrap(read_file(cap,\"crlf.bin\"))\n    if text_len(valid) != 5 || text_byte_at(valid,2) != 13 { return 3 }\n    return 42\n}\n",
+    "source": "fn main() -> Int32 {\n    let cap = file_cap()\n    if is_ok(read_file(cap,\"fixture_broken.bin\")) { return 1 }\n    if is_ok(read_file(cap,\"fixture_nul.bin\")) { return 2 }\n    let valid = unwrap(read_file(cap,\"fixture_crlf.bin\"))\n    if text_len(valid) != 5 || text_byte_at(valid,2) != 13 { return 3 }\n    if !is_ok(write_file(cap,\"copied.txt\",valid)) { return 4 }\n    if unwrap(read_file(cap,\"copied.txt\")) != valid { return 5 }\n    return 42\n}\n",
     "status": 42,
     "stdout": ""
   }

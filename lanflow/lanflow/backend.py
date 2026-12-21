@@ -14,7 +14,7 @@ from .ast import (
 )
 from .errors import LanFlowError
 from .monomorph import monomorphize_program
-from .native_stdlib import BYTES_BUILTINS, BYTES_RUNTIME, NATIVE_BUILTINS, SUSPENDING_TCP, native_headers, native_runtime
+from .native_stdlib import BYTES_BUILTINS, BYTES_RUNTIME, NATIVE_BUILTINS, SUSPENDING_TCP, UTF8_RUNTIME, native_headers, native_runtime
 from .typesys import ANY, BOOL, BYTES, CANCEL_TOKEN, CHAR, FLOAT, INT, PY_VALUE, TEXT, UNIT, Type, TypeChecker, convert_type
 
 
@@ -3473,6 +3473,10 @@ class _CEmitter:
                 ])
             lines.append("")
         lines.extend(self._emit_cpython_boxers())
+        if ((self.uses_stdlib_file and "LFResult_Text_Text" in self.results)
+                or "text_from_utf8" in self.native_builtins
+                or any(name.startswith("tcp_") for name in self.native_builtins)):
+            lines.extend(UTF8_RUNTIME.splitlines())
         lines.extend(self._emit_stdlib_helpers())
         lines.extend(native_runtime(self.native_builtins, self.uses_concurrency, self.uses_reactor))
         return lines
@@ -3534,12 +3538,13 @@ class _CEmitter:
                     "    }",
                     "    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return lf_err_Text_Text(\"fseek failed\"); }",
                     "    long sz = ftell(f);",
-                    "    if (sz < 0) sz = 0;",
-                    "    rewind(f);",
+                    "    if (sz < 0 || sz > INT32_MAX || fseek(f, 0, SEEK_SET)) { fclose(f); return lf_err_Text_Text(\"seek failed\"); }",
                     "    char *buf = (char *)lf_arena_alloc(arena, (size_t)sz + 1u);",
                     "    size_t n = sz > 0 ? fread(buf, 1u, (size_t)sz, f) : 0u;",
                     "    buf[n] = '\\0';",
-                    "    fclose(f);",
+                    "    int failed = ferror(f);",
+                    "    if (fclose(f) || failed || n != (size_t)sz || !lf_text_utf8_valid((const unsigned char *)buf, n))",
+                    "        return lf_err_Text_Text(\"read failed\");",
                     "    return lf_ok_Text_Text(buf);",
                     "}",
                 ])

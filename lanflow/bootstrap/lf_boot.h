@@ -16,6 +16,7 @@
 #include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 typedef HANDLE BThread;
 static SRWLOCK b_mu=SRWLOCK_INIT;
@@ -621,7 +622,10 @@ static inline BV b_tcp_listen(BV host,BV port){
     if(port.i<0||port.i>65535||!b_net_load())return b_err(bt("tcp_listen failed"));
     uintptr_t s=b_net.fn_socket(2,1,0);
     if(s==~(uintptr_t)0)return b_err(bt("tcp_listen failed"));
-    int opt=1;b_net.fn_setsockopt(s,0xffff,4,(const char*)&opt,(int)sizeof(opt));
+    int opt=1;
+    if(b_net.fn_setsockopt(s,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,(const char*)&opt,(int)sizeof(opt))){
+        b_net.fn_close(s);return b_err(bt("tcp_listen failed"));
+    }
     BAddrIn addr;memset(&addr,0,sizeof(addr));
     addr.sin_family=2;addr.sin_port=b_net.fn_htons((uint16_t)port.i);addr.sin_addr=b_parse_ipv4(host.s);
     if(addr.sin_addr==0xffffffffu&&strcmp(host.s,"255.255.255.255")!=0){b_net.fn_close(s);return b_err(bt("tcp_listen failed"));}
@@ -731,16 +735,21 @@ static inline BV b_tcp_write_bytes(BV fd,BV data){
 }
 #endif
 static inline BV b_tcp_write(BV fd,BV text){return b_tcp_write_bytes(fd,text);}
-static inline BV b_text_from_utf8(BV x){
+static inline const char *b_utf8_error(BV x){
     for(int i=0;i<x.len;){
         unsigned c=(unsigned char)x.s[i++];
-        if(c<128){if(!c)return b_err(bt("NUL byte"));continue;}
+        if(c<128){if(!c)return "NUL byte";continue;}
         int n=c>=194&&c<=223?1:c>=224&&c<=239?2:c>=240&&c<=244?3:0;
-        if(!n||n>x.len-i)return b_err(bt("invalid UTF-8"));
+        if(!n||n>x.len-i)return "invalid UTF-8";
         unsigned first=(unsigned char)x.s[i];
-        if((c==224&&first<160)||(c==237&&first>=160)||(c==240&&first<144)||(c==244&&first>=144))return b_err(bt("invalid UTF-8"));
-        while(n--)if(((unsigned char)x.s[i++]&192)!=128)return b_err(bt("invalid UTF-8"));
+        if((c==224&&first<160)||(c==237&&first>=160)||(c==240&&first<144)||(c==244&&first>=144))return "invalid UTF-8";
+        while(n--)if(((unsigned char)x.s[i++]&192)!=128)return "invalid UTF-8";
     }
+    return NULL;
+}
+static inline BV b_text_from_utf8(BV x){
+    const char *error=b_utf8_error(x);
+    if(error)return b_err(bt(error));
     return b_ok(b_text_slice(x,bi(0),bi(x.len)));
 }
 static inline BV b_tcp_read(BV fd,BV maxb){
@@ -839,9 +848,10 @@ static inline BV b_read_file(BV cap,BV path){
     long n=ftell(f);
     if(n<0||n>INT_MAX||fseek(f,0,SEEK_SET)){fclose(f);return b_err(bt("seek failed"));}
     char *s=b_alloc((size_t)n+1,1);size_t got=fread(s,1,(size_t)n,f);
-    int bad=ferror(f);fclose(f);
-    if(bad||got!=(size_t)n||memchr(s,0,got))return b_err(bt("read failed"));
-    return b_ok(bt(s));
+    int bad=ferror(f);
+    BV text=(BV){B_TEXT,(int)got,.s=s};
+    if(fclose(f)||bad||got!=(size_t)n||b_utf8_error(text))return b_err(bt("read failed"));
+    return b_ok(text);
 }
 static inline BV b_write_file(BV cap,BV path,BV value){
     (void)cap;FILE *f=fopen(path.s,"wb");if(!f)return b_err(bt("open failed"));

@@ -103,6 +103,9 @@ void *lf_llvm_soa_pack_i32(const void *src, int32_t length, int32_t stride, uint
 }
 void lf_llvm_soa_free(void *ptr) { free(ptr); }
 int32_t lf_llvm_text_len(const char *s) { return (int32_t)strlen(s ? s : ""); }
+int32_t lf_llvm_text_byte_at(const char *s, int32_t index) {
+    return s && index >= 0 && (size_t)index < strlen(s) ? (unsigned char)s[index] : -1;
+}
 int32_t lf_llvm_text_cmp(const char *a, const char *b) {
     return strcmp(a ? a : "", b ? b : "");
 }

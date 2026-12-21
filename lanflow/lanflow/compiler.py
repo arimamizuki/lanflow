@@ -247,9 +247,10 @@ def _build_llvm_native(source, output_path, opt_level, target, strict_effects,
     flags = ["-std=c11", f"-O{max(0, min(3, opt_level))}", "-Wall", "-Werror"]
     runtime = []
     if "@lf_llvm_" in ir:
+        from .llvm_io import with_io_runtime
         from .llvm_rt import LLVM_RUNTIME_C
         c_path = work / "runtime.c" if file_build else out.with_name(out.stem + "_llvm_rt.c")
-        c_path.write_text(LLVM_RUNTIME_C, encoding="utf-8")
+        c_path.write_text(with_io_runtime(ir, LLVM_RUNTIME_C), encoding="utf-8")
         runtime.append(str(c_path))
         if "windows" not in target and "mingw" not in target:
             flags.append("-pthread")
@@ -287,6 +288,8 @@ def _build_llvm_native(source, output_path, opt_level, target, strict_effects,
     if lto:
         cmd.append("-flto")
     cmd.extend(map(str, extras))
+    if "@lf_llvm_tcp_" in ir and ("windows" in target or "mingw" in target):
+        cmd.append("-lws2_32")
     cmd.extend(f"-l{lib}" for lib in link_libs or [])
     cmd.extend(["-o", str(out)])
     result = subprocess.run(cmd, capture_output=True, text=True)

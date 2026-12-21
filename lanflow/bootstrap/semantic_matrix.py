@@ -57,6 +57,7 @@ def child(mode: str, path: Path, target: str) -> int:
 
 
 def compare(case, args):
+    from lanflow.llvm_io import with_io_runtime
     from lanflow.llvm_rt import LLVM_RUNTIME_C
 
     results = {}
@@ -97,11 +98,11 @@ def compare(case, args):
                 if mode == "self-c":
                     cmd.extend(["-std=c11", "-I", direct.HERE])
                 if llvm and "@lf_llvm_" in code:
-                    (work / "rt.c").write_bytes(LLVM_RUNTIME_C.encode("utf-8"))
+                    (work / "rt.c").write_bytes(with_io_runtime(code, LLVM_RUNTIME_C).encode("utf-8"))
                     cmd.append("rt.c")
                 if os.name != "nt":
                     cmd.extend(["-pthread", "-lm"])
-                elif "<winsock2.h>" in code:
+                elif "<winsock2.h>" in code or "@lf_llvm_tcp_" in code:
                     cmd.append("-lws2_32")
                 link = row["link"] = direct.invoke(cmd, work, args.timeout)
                 if link["status"] != 0 or not exe.is_file():

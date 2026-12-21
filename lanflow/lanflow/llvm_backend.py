@@ -8,6 +8,7 @@ from .ast import Program
 from .monomorph import monomorphize_program
 from .errors import LanFlowError
 from .numeric import UINT_BITS
+from .llvm_io import IO_DECLS, emit_io
 from .ir import IRInstruction, IRFunction, IRModule, lower_to_ssa, optimize_ssa
 
 _LLVM_TYPES = {
@@ -21,6 +22,7 @@ _LLVM_TYPES = {
     "Char": "i8",
     "Text": "ptr",
     "Bytes": "%lf.bytes",
+    "FileCap": "i32",
     "Unit": "void",
 }
 
@@ -1375,10 +1377,18 @@ class _LLVMEmitter:
                     ])
                 elif op.startswith("call "):
                     callee = op[5:]
-                    if callee in {"tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect",
-                                  "tcp_read", "tcp_write", "tcp_read_bytes", "tcp_write_bytes", "tcp_close"}:
-                        raise LanFlowError(f"LLVM does not support {callee} yet; use the C11 backend")
-                    if callee == "text_from_utf8":
+                    if callee == "file_cap":
+                        lines.append(f"  {ins.result} = add i32 0, 0")
+                        initialize_result(ins.result, lines)
+                    elif callee in IO_DECLS:
+                        if self.target.startswith("wasm"):
+                            raise LanFlowError(f"WASM does not support {callee} yet")
+                        self.rt_symbols.add(callee)
+                        emit_io(lines, callee, ins.result, val_types.get(ins.result),
+                                [load_val(a) for a in ins.args], self._next_tmp, scratch_slot)
+                        if callee != "tcp_close":
+                            initialize_result(ins.result, lines)
+                    elif callee == "text_from_utf8":
                         self.rt_symbols.add(callee)
                         _, view = load_val(ins.args[0])
                         ty = val_types[ins.result]
@@ -1405,10 +1415,11 @@ class _LLVMEmitter:
                             operands = ", ".join(f"{ty} {v}" for ty, v in args)
                             lines.append(f"  {ins.result} = call {ret} @lf.{callee}({operands})")
                         initialize_result(ins.result, lines)
-                    elif callee == "text_len":
-                        self.rt_symbols.add("text_len")
-                        _, value = load_val(ins.args[0])
-                        lines.append(f"  {ins.result} = call i32 @lf_llvm_text_len(ptr {value})")
+                    elif callee in {"text_len", "text_byte_at"}:
+                        self.rt_symbols.add(callee)
+                        args = [load_val(a) for a in ins.args]
+                        operands = ", ".join(f"{ty} {v}" for ty, v in args)
+                        lines.append(f"  {ins.result} = call i32 @lf_llvm_{callee}({operands})")
                     elif callee == "text_split":
                         self.rt_symbols.add("text_split")
                         _, text = load_val(ins.args[0])
@@ -1853,12 +1864,14 @@ class _LLVMEmitter:
                 "}",
             ])
         rt_decls = {
+            **IO_DECLS,
             **{f"{kind}_free": f"void @lf_llvm_{kind}_free(ptr)"
                for kind in ("map", "future", "atomic", "channel", "mutex", "cancel_token")},
             "text_join_len": "i32 @lf_llvm_text_join_len(ptr, ptr)",
             "text_join_eq": "i32 @lf_llvm_text_join_eq(ptr, ptr, ptr)",
             "text_from_utf8": "ptr @lf_llvm_text_from_utf8(ptr, i32, ptr)",
             "text_len": "i32 @lf_llvm_text_len(ptr)",
+            "text_byte_at": "i32 @lf_llvm_text_byte_at(ptr, i32)",
             "text_split": "ptr @lf_llvm_text_split(ptr, ptr, ptr)",
             "text_join": "ptr @lf_llvm_text_join(i32, ptr, ptr)",
             "text_concat": "ptr @lf_llvm_text_concat(ptr, ptr)",

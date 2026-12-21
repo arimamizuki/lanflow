@@ -81,7 +81,8 @@ def prepare(case, work):
     for name, data in case.binary_inputs:
         if not name.isidentifier():
             raise ValueError(f"invalid fixture name: {name}")
-        (work / f"{name}.bin").write_bytes(bytes.fromhex(data))
+        # Prefix names to avoid Windows device aliases such as NUL.bin.
+        (work / f"fixture_{name}.bin").write_bytes(bytes.fromhex(data))
     for name, contents in case.modules:
         if not name.isidentifier() or name == "input":
             raise ValueError(f"invalid module name: {name}")

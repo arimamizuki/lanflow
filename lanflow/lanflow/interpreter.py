@@ -325,7 +325,8 @@ class Interpreter:
                     return ResultValue(False, f"{name} failed")
                 owned = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 if name == "tcp_listen":
-                    owned.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    option = socket.SO_EXCLUSIVEADDRUSE if os.name == "nt" else socket.SO_REUSEADDR
+                    owned.setsockopt(socket.SOL_SOCKET, option, 1)
                     owned.bind((host, port))
                     owned.listen(socket.SOMAXCONN)
                 else:
@@ -642,15 +643,24 @@ class Interpreter:
             if not isinstance(arguments[0], CapabilityValue) or arguments[0].name != "FileCap":
                 raise LanFlowError("read_file requires FileCap")
             try:
-                return ResultValue(True, Path(str(arguments[1])).read_text(encoding="utf-8"))
+                raw = Path(str(arguments[1])).read_bytes()
+                if b"\0" in raw:
+                    return ResultValue(False, "read failed")
+                return ResultValue(True, raw.decode("utf-8"))
+            except UnicodeDecodeError:
+                return ResultValue(False, "read failed")
             except OSError as error:
                 return ResultValue(False, str(error))
         if name == "write_file":
             if not isinstance(arguments[0], CapabilityValue) or arguments[0].name != "FileCap":
                 raise LanFlowError("write_file requires FileCap")
             try:
-                Path(str(arguments[1])).write_text(str(arguments[2]), encoding="utf-8")
+                raw = str(arguments[2]).encode("utf-8")
+                if Path(str(arguments[1])).write_bytes(raw) != len(raw):
+                    return ResultValue(False, "write failed")
                 return ResultValue(True, None)
+            except UnicodeEncodeError:
+                return ResultValue(False, "write failed")
             except OSError as error:
                 return ResultValue(False, str(error))
         if name == "text_contains":
