@@ -477,12 +477,26 @@ fn indexType(c: Checker, n: Int32) -> Text {
     return reject(c, "indexing expects Array<T>, Tuple<...>, or Map<K,V>")
 }
 // Projected moves participate in the same branch snapshots as whole moves.
-fn movedFields(c: Checker, key: Text, clear: Bool) -> Bool {
+fn fieldSuffix(c: Checker, n: Int32) -> Text {
+    var cur = n
+    var suffix = ""
+    while tag(c,cur) == "FieldExpr" {
+        suffix = "." + atom(c,cur,2) + suffix
+        cur = child(c,cur,1)
+    }
+    if tag(c,cur) != "NameExpr" { return "" }
+    return suffix
+}
+fn movedFields(c: Checker, key: Text, suffix: Text, clear: Bool) -> Bool {
     let prefix = "parts:" + key + ":"
+    let subtree = key + suffix + "."
     for i in 0..number(c,prefix) {
-        let moved = "moved" + fact(c,prefix+int_to_text(i))
-        if clear { mark(c,moved,0) }
-        else if number(c,moved) != 0 { return true }
+        let part = fact(c,prefix+int_to_text(i))
+        // The delimiter separates a field from a sibling with the same prefix.
+        if part == key+suffix || (text_len(part) > text_len(subtree) && text_slice(part,0,text_len(subtree)) == subtree) {
+            if clear { mark(c,"moved"+part,0) }
+            else if number(c,"moved"+part) != 0 { return true }
+        }
     }
     return false
 }
@@ -492,11 +506,20 @@ fn memberType(c: Checker, n: Int32) -> Text {
     if tag(c, obj) == "NameExpr" && number(c, "enum:" + atom(c, obj, 1)) != 0 {
         return variantType(c, atom(c, obj, 1), field, 0)
     }
-    if tag(c,obj) == "NameExpr" {
-        let name = atom(c,obj,1)
+    if tag(c,obj) == "NameExpr" || tag(c,obj) == "FieldExpr" {
         mark(c,"projection:"+int_to_text(obj),1)
-        if number(c,"moved"+lookup(c,name)+"."+field) != 0 && number(c,"store:"+int_to_text(n)) == 0 {
-            return reject(c,"use of moved field "+name+"."+field)
+        if number(c,"moves") != 0 && number(c,"store:"+int_to_text(n)) == 0 {
+            let name = atom(c,rootNode(c,n),1)
+            let key = lookup(c,name)
+            if number(c,"parts:"+key+":") != 0 {
+                let suffix = fieldSuffix(c,n)
+                if suffix != "" {
+                    if number(c,"moved"+key+suffix) != 0 { return reject(c,"use of moved field "+name+suffix) }
+                    if number(c,"projection:"+int_to_text(n)) == 0 && movedFields(c,key,suffix,false) {
+                        return reject(c,"use of partially moved binding "+name+suffix)
+                    }
+                }
+            }
         }
     }
     let ty = targetType(inferNode(c, obj, ""))
@@ -630,7 +653,7 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
         if key == "" { return reject(c, "unknown binding " + word) }
         mark(c, "use:" + int_to_text(n), number(c, "scope:" + key))
         if number(c, "moved" + key) != 0 { return reject(c, "use of moved binding " + word) }
-        if number(c,"parts:"+key+":") != 0 && number(c,"projection:"+int_to_text(n)) == 0 && movedFields(c,key,false) {
+        if number(c,"parts:"+key+":") != 0 && number(c,"projection:"+int_to_text(n)) == 0 && movedFields(c,key,"",false) {
             return reject(c,"use of partially moved binding "+word)
         }
         return fact(c, key)
@@ -822,10 +845,11 @@ fn simpleCall(c: Checker, name: Text, sig: Text, args: Int32) -> Text {
         let key = lookup(c, atom(c, sent, 1))
         moveKey(c, key)
     }
-    if name == "send" && tag(c,sent) == "FieldExpr" && tag(c,child(c,sent,1)) == "NameExpr" {
-        let key = lookup(c,atom(c,child(c,sent,1),1))
-        if key != "" {
-            let part = key + "." + atom(c,sent,2)
+    if name == "send" && tag(c,sent) == "FieldExpr" {
+        let suffix = fieldSuffix(c,sent)
+        let key = lookup(c,atom(c,rootNode(c,sent),1))
+        if key != "" && suffix != "" {
+            let part = key + suffix
             if number(c,"tracked"+part) == 0 {
                 let prefix = "parts:"+key+":"
                 let partCount = number(c,prefix)
@@ -1137,7 +1161,7 @@ fn captures(c: Checker, n: Int32, prefix: Text, collect: Bool) -> Unit {
 }
 fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
     let obj = child(c, target, 1)
-    if field && tag(c,obj) == "NameExpr" {
+    if field && (tag(c,obj) == "NameExpr" || tag(c,obj) == "FieldExpr") {
         mark(c,"projection:"+int_to_text(obj),1)
         mark(c,"store:"+int_to_text(target),1)
     }
@@ -1181,8 +1205,9 @@ fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
     }
     let want = inferNode(c, target, "")
     var got = inferNode(c, value, want)
-    if field && tag(c,obj) == "NameExpr" {
-        mark(c,"moved"+lookup(c,atom(c,obj,1))+"."+atom(c,target,2),0)
+    if field && number(c,"moves") != 0 {
+        let suffix = fieldSuffix(c,target)
+        if suffix != "" { movedFields(c,lookup(c,atom(c,rootNode(c,target),1)),suffix,true) }
     }
     if unsignedType(want) && got == "Int32" {
         if tag(c, value) == "IntLiteral" && !fitsUnsigned(atom(c, value, 1), want) { reject(c, "integer literal out of range for " + want) }
@@ -1263,7 +1288,7 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
         if number(c, "var" + key) == 0 { reject(c, "cannot assign to immutable binding " + name) }
         requireType(c, fact(c, key), inferNode(c, b, fact(c,key)))
         mark(c, "moved" + key, 0)
-        movedFields(c,key,true)
+        movedFields(c,key,"",true)
     } else if kind == "DerefAssignStmt" {
         let raw = inferNode(c, a, "")
         if baseType(raw) == "Ref" { reject(c, "cannot assign through immutable reference") }
@@ -1294,7 +1319,7 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
             if kind == "TryCatchStmt" { bind(other, c.words[b], "Text", false) }
             checkBlock(other, d)
             parkMoves(c, start)
-        }
+        } else { parkMoves(c,start) }
         joinMoves(c, start)
     } else if kind == "ForStmt" || kind == "WhileStmt" || kind == "DoWhileStmt" {
         var inner = enter(c, n)
@@ -1303,10 +1328,18 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
             let ty = inferNode(c, b, "")
             if (baseType(ty) != "Range" && baseType(ty) != "Array") || typeCount(ty) != 1 { reject(c, "for-in expects Array<T> or Range<Int32>") }
             bind(inner, name, typeArg(ty, 0), false)
+            let start = snapshotMoves(c)
             checkBlock(inner, d)
+            parkMoves(c,start)
+            parkMoves(c,start)
+            joinMoves(c,start)
         } else if kind == "WhileStmt" {
             requireType(c, "Bool", inferNode(c, a, ""))
+            let start = snapshotMoves(c)
             checkBlock(inner, b)
+            parkMoves(c,start)
+            parkMoves(c,start)
+            joinMoves(c,start)
         } else {
             checkBlock(inner, a)
             requireType(c, "Bool", inferNode(inner, b, ""))

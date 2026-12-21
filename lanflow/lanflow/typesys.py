@@ -434,6 +434,32 @@ class TypeChecker:
         }
 
     @staticmethod
+    def _field_place(expr, env):
+        """Only dotted record paths have statically distinct subfields."""
+        fields = []
+        while isinstance(expr, FieldExpr):
+            fields.append(expr.field_name)
+            expr = expr.target
+        if isinstance(expr, NameExpr) and expr.name in env:
+            return expr.name, ".".join(reversed(fields))
+        return None, ""
+
+    def _check_field_move(self, expr, env, *, restore=False):
+        owner, path = self._field_place(expr, env)
+        if owner is None:
+            return
+        symbol = env[owner]
+        for old in sorted(symbol.moved_fields):
+            if path.startswith(old + ".") or (path == old and not restore):
+                raise LanFlowError(f"use of moved field {owner}.{old}", expr.span)
+        if restore:
+            # Replacing a parent restores the entire subtree, not its siblings.
+            symbol.moved_fields = frozenset(old for old in symbol.moved_fields
+                                            if old != path and not old.startswith(path + "."))
+        elif any(old.startswith(path + ".") for old in symbol.moved_fields):
+            raise LanFlowError(f"use of partially moved binding {owner}.{path}", expr.span)
+
+    @staticmethod
     def _merge_moved(env: dict[str, Symbol], branch_envs: list[dict[str, Symbol]]) -> None:
         for name, symbol in env.items():
             symbol.moved = any(branch.get(name, symbol).moved for branch in branch_envs)
@@ -505,7 +531,7 @@ class TypeChecker:
             cur = target_expr
             via_mut_ref = target_type.name == "MutRef"
             while not via_mut_ref and isinstance(cur, (FieldExpr, IndexExpr)):
-                cur_type = self._expr(cur, env)
+                cur_type = self._expr(cur, env, projection=True)
                 if cur_type.name == "Ref":
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
                 if cur_type.name == "MutRef":
@@ -535,8 +561,7 @@ class TypeChecker:
                 val_type = field_type
             self._require_same(field_type, val_type, statement.span)
             self._refine_expr_type(statement.value, field_type)
-            if isinstance(target_expr, NameExpr):
-                env[target_expr.name].moved_fields -= {statement.target.field_name}
+            self._check_field_move(statement.target, env, restore=True)
         elif isinstance(statement, IndexAssignStmt):
             collection_type = self._expr(statement.target.collection, env)
             if collection_type == PY_VALUE:
@@ -600,6 +625,8 @@ class TypeChecker:
                 else_env = self._clone_env(env)
                 self._block(statement.else_block, else_env)
                 branch_envs.append(else_env)
+            else:
+                branch_envs.append(env)
             self._merge_moved(env, branch_envs)
         elif isinstance(statement, WhileStmt):
             self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
@@ -609,7 +636,7 @@ class TypeChecker:
                 self._block(statement.body, body_env)
             finally:
                 self.loop_depth -= 1
-            self._merge_moved(env, [body_env])
+            self._merge_moved(env, [env, body_env])
         elif isinstance(statement, DoWhileStmt):
             body_env = self._clone_env(env)
             self.loop_depth += 1
@@ -681,7 +708,7 @@ class TypeChecker:
                 self._block(statement.body, loop_env)
             finally:
                 self.loop_depth -= 1
-            self._merge_moved(env, [loop_env])
+            self._merge_moved(env, [env, loop_env])
         elif isinstance(statement, SpawnStmt):
             self._require_effect("concurrency", statement.span)
             captured: list[tuple[str, Type]] = []
@@ -956,10 +983,8 @@ class TypeChecker:
                     raise LanFlowError(f"enum variant {enum.name}.{variant.name} requires constructor arguments", expression.span)
                 return Type(enum.name, tuple(ANY for _ in enum.type_params)) if enum.type_params else Type(enum.name)
             record_type = self._expr(expression.target, env, projection=True)
-            if not projection and isinstance(expression.target, NameExpr):
-                owner = expression.target.name
-                if expression.field_name in env[owner].moved_fields:
-                    raise LanFlowError(f"use of moved field {owner}.{expression.field_name}", expression.span)
+            if not projection:
+                self._check_field_move(expression, env)
             if record_type.name in {"Ref", "MutRef"} and len(record_type.args) == 1:
                 record_type = record_type.args[0]
             if record_type == PY_VALUE:
@@ -1306,8 +1331,10 @@ class TypeChecker:
                 sent = expression.arguments[1]
                 if isinstance(sent, NameExpr):
                     self._symbol(sent.name, env, sent.span).moved = True
-                elif isinstance(sent, FieldExpr) and isinstance(sent.target, NameExpr) and sent.target.name in env:
-                    env[sent.target.name].moved_fields |= {sent.field_name}
+                elif isinstance(sent, FieldExpr):
+                    owner, path = self._field_place(sent, env)
+                    if owner is not None:
+                        env[owner].moved_fields |= {path}
             return signature.result
         fn = self.functions.get(name)
         if fn is None and name in env:
