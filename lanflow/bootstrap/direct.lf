@@ -1,0 +1,25 @@
+fn fib(n: Int32) -> Int32 {
+    if n < 2 { return n }
+    return fib(n-1) + fib(n-2)
+}
+fn safe(x: Int32) -> Bool { return x == 0 || 20 / x > 0 }
+fn main() -> Int32 {
+    var total = 0
+    for i in 0..10 {
+        if i == 2 { continue }
+        if i == 6 { break }
+        if i % 2 == 0 { total = total + i }
+        else { total = total + 1 }
+    }
+    print(total)
+    var n = 0
+    while n < 4 { n = n + 1 }
+    do { n = n - 1 continue } while n > 1
+    print(n)
+    print(safe(0) && safe(2))
+    print(fib(10))
+    print(-7 % 3)
+    let selected = if n == 1 { 42 } else { 0 }
+    print(selected)
+    return total + n
+}
