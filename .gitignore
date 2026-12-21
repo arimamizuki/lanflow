@@ -6,6 +6,7 @@ __pycache__/
 .lanflow-cache/
 
 # Build & native temporary outputs
+/lanflow/build/
 *.exe
 *.o
 *.obj

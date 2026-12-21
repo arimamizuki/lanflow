@@ -1,0 +1,89 @@
+name: Self-hosted direct LLVM
+on:
+  pull_request:
+    branches: [v2-dev]
+  push:
+    branches: [v2-dev]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: lanflow
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'schedule' && 'v2-dev' || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "pytest>=8,<9"
+      - name: Install LLVM on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 llvm-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+      - name: Install verified LLVM-MinGW on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "llvm-mingw-20261215-ucrt-x86_64"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$name.zip" -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797') {
+            throw "LLVM-MinGW checksum mismatch"
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          Join-Path $env:RUNNER_TEMP "$name/bin" >> $env:GITHUB_PATH
+      - name: Build and verify three generations
+        run: |
+          set -eo pipefail
+          mkdir -p build/proof
+          cc=gcc
+          if [[ "$RUNNER_OS" == Windows ]]; then cc=clang; fi
+          {
+            git rev-parse HEAD
+            cmake --version
+            clang --version
+            gcc --version
+            python --version
+            cmake -DCC="$cc" -DLL_CLANG=clang -DDIRECT_LLVM=ON -P bootstrap/selfhost.cmake
+            sha256sum build/selfhost/{stage2,stage3,reproduced}.ll
+          } 2>&1 | tee build/proof/bootstrap.log
+      - name: Check semantics and runner failure paths
+        run: |
+          set -eo pipefail
+          python -m pytest -q tests/test_selfhost_semantics.py tests/test_phase43_selfhost.py \
+            tests/test_integer_divrem.py tests/test_check_direct.py | tee build/proof/short.log
+      - name: Full direct matrix
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          ext=""
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
+          python -m bootstrap.check_direct --compiler "build/selfhost/stage3$ext" \
+            --runtime build/selfhost/llvm_runtime.o --opt 0 3 --output build/proof/direct.json
+      - name: Full test suite
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          set -eo pipefail
+          python -m pytest -q -ra | tee build/proof/pytest.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: direct-${{ runner.os }}-${{ github.run_attempt }}
+          path: lanflow/build/proof
