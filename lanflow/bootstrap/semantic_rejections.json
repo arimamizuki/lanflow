@@ -634,5 +634,60 @@
     "name": "empty_select",
     "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty let q:Channel<Int32> = channel(1) select { case v=recv(q) => { w=Wrap.Empty } default => { w=Wrap.Pick(&y) } } close(q) y=2 match w { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 0} } }\n",
     "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_record",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 r1.p=&y y=7 return *a.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_read",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 r1.p=&y let ref=r1.p y=7 return *ref }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_call",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn put(dst:&mut Box, src:&Int32)->Unit {dst.p=src}\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 put(r2,&y) y=7 return *a.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_array",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=[&x] let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 r2[0]=&y y=7 return *a[0] }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_map",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=Map{0:&x} let r0=&mut a let r1=&mut *r0 r1[0]=&y y=7 return *a[0] }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_whole",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=&x let r0=&mut a let r1=&mut *r0 \n*r1=&y x=9 y=7 return *a }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_deep",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 let r3=&mut *r2 let r4=&mut *r3 let r5=&mut *r4 let r6=&mut *r5 let r7=&mut *r6 let r8=&mut *r7 r8.p=&y y=7 return *a.p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "chain_keep_sibling",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 r1.p=&y z=7 return *a.other }\n",
+    "expected": "cannot write borrowed binding z"
+  },
+  {
+    "name": "chain_read_exclusive",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 let temp=r1.p r2.p=&y return *temp }\n",
+    "expected": "cannot read borrowed binding r1"
+  },
+  {
+    "name": "chain_move_deep",
+    "source": "record Base { n:Int32, next:Int32 }\nrecord L0 { child:Base, flag:Int32 }\nrecord L1 { child:L0, flag:Int32 }\nrecord L2 { child:L1, flag:Int32 }\nrecord L3 { child:L2, flag:Int32 }\nrecord L4 { child:L3, flag:Int32 }\nrecord L5 { child:L4, flag:Int32 }\nrecord L6 { child:L5, flag:Int32 }\nrecord L7 { child:L6, flag:Int32 }\nfn main() -> Int32 {\n    var r=L7 { child:L6 { child:L5 { child:L4 { child:L3 { child:L2 { child:L1 { child:L0 { child:Base { n:40, next:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }\n    let q:Channel<Int32> = channel(1) send(q,r.child.child.child.child.child.child.child.child.n)\n    return r.child.child.child.child.child.child.child.child.n }\n",
+    "expected": "use of moved field r.child.child.child.child.child.child.child.child.n"
+  },
+  {
+    "name": "chain_move_ancestor",
+    "source": "record Base { n:Int32, next:Int32 }\nrecord L0 { child:Base, flag:Int32 }\nrecord L1 { child:L0, flag:Int32 }\nrecord L2 { child:L1, flag:Int32 }\nrecord L3 { child:L2, flag:Int32 }\nrecord L4 { child:L3, flag:Int32 }\nrecord L5 { child:L4, flag:Int32 }\nrecord L6 { child:L5, flag:Int32 }\nrecord L7 { child:L6, flag:Int32 }\nfn main() -> Int32 {\n    var r=L7 { child:L6 { child:L5 { child:L4 { child:L3 { child:L2 { child:L1 { child:L0 { child:Base { n:40, next:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }\n    let q:Channel<Int32> = channel(1) send(q,r.child.child.child.child.child.child.child.child.n)\n    let temp=r.child.child return temp.flag }\n",
+    "expected": "use of partially moved binding r.child.child"
   }
 ]

@@ -30,6 +30,9 @@ EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
     "exit_catch_loan", "edge_break_released", "edge_break_rebind",
     "empty_pass", "empty_overwrite", "empty_option_read", "empty_box_read",
     "empty_loop_read", "empty_no_loan",
+    "chain_record_ok", "chain_read_ok", "chain_call_ok", "chain_array_ok", "chain_map_ok",
+    "chain_whole_ok", "chain_deep_ok", "chain_rebind_clears", "chain_normal_pointer",
+    "chain_read_through_parent", "chain_move_restore", "chain_move_sibling",
 ])
 def test_valid_loans(name, capsys):
     case = EDGES[name]

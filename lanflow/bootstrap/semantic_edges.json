@@ -712,5 +712,77 @@
     "source": "enum Wrap { Pick(&Int32), Empty }\nfn main()-> Int32 { var y=42 var w=Wrap.Empty let old=w y=0 match old { Wrap.Pick(v) => {return *v} Wrap.Empty => {return 42} } }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "chain_record_ok",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 r1.p=&y let n=*a.p y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_read_ok",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 r1.p=&y let ref=r1.p let n=*ref y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_call_ok",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn put(dst:&mut Box, src:&Int32)->Unit {dst.p=src}\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 put(r2,&y) let n=*a.p y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_array_ok",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=[&x] let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 r2[0]=&y let n=*a[0] y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_map_ok",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=Map{0:&x} let r0=&mut a let r1=&mut *r0 r1[0]=&y let n=*a[0] y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_whole_ok",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a=&x let r0=&mut a let r1=&mut *r0 \n*r1=&y x=9 let n=*a y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_deep_ok",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 let r3=&mut *r2 let r4=&mut *r3 let r5=&mut *r4 let r6=&mut *r5 let r7=&mut *r6 let r8=&mut *r7 r8.p=&y let n=*a.p y=7 return n }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_rebind_clears",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var a:Option<&Int32> = some(&y) let r0=&mut a let r1=&mut *r0 \n*r1=none() y=8 if is_some(a) {return 1} return y+34 }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_normal_pointer",
+    "source": "fn main() -> Int32 { var x=2 var y=42 var z=4 var p=&x let q=&mut p\n*q=&y x=3 return *p }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_read_through_parent",
+    "source": "record Box { p:&Int32, other:&Int32 }\nfn main() -> Int32 { var x=2 var y=42 var z=4 var a=Box {p:&x,other:&z} let r0=&mut a let r1=&mut *r0 let r2=&mut *r1 r2.p=&y let temp=r1.p return *temp }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_move_restore",
+    "source": "record Base { n:Int32, next:Int32 }\nrecord L0 { child:Base, flag:Int32 }\nrecord L1 { child:L0, flag:Int32 }\nrecord L2 { child:L1, flag:Int32 }\nrecord L3 { child:L2, flag:Int32 }\nrecord L4 { child:L3, flag:Int32 }\nrecord L5 { child:L4, flag:Int32 }\nrecord L6 { child:L5, flag:Int32 }\nrecord L7 { child:L6, flag:Int32 }\nfn main() -> Int32 {\n    var r=L7 { child:L6 { child:L5 { child:L4 { child:L3 { child:L2 { child:L1 { child:L0 { child:Base { n:40, next:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }\n    let q:Channel<Int32> = channel(1) send(q,r.child.child.child.child.child.child.child.child.n)\n    let k=r.child.child.child.child.child.child.child.child.next r.child.child.child.child.child.child.child.child.n=recv(q) close(q) let temp=r return temp.child.child.child.child.child.child.child.child.n+k }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "chain_move_sibling",
+    "source": "record Base { n:Int32, next:Int32 }\nrecord L0 { child:Base, flag:Int32 }\nrecord L1 { child:L0, flag:Int32 }\nrecord L2 { child:L1, flag:Int32 }\nrecord L3 { child:L2, flag:Int32 }\nrecord L4 { child:L3, flag:Int32 }\nrecord L5 { child:L4, flag:Int32 }\nrecord L6 { child:L5, flag:Int32 }\nrecord L7 { child:L6, flag:Int32 }\nfn main() -> Int32 {\n    var r=L7 { child:L6 { child:L5 { child:L4 { child:L3 { child:L2 { child:L1 { child:L0 { child:Base { n:40, next:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }, flag:2 }\n    let q:Channel<Int32> = channel(1) send(q,r.child.child.child.child.child.child.child.child.n)\n    let keep=r.child.child.child.child.child.child.child.child.next let n=recv(q) close(q) return keep+n }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]
