@@ -87,6 +87,8 @@ jobs:
           python -m bootstrap.check_resources --cc clang --output build/proof/resources.json
           python -m bootstrap.check_ffi --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --cc clang --output build/proof/ffi.json
+          python -m bootstrap.check_modules --compiler "build/selfhost/stage3$ext" \
+            --runtime build/selfhost/llvm_runtime.o --output build/proof/modules.json
       - name: Full direct matrix
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

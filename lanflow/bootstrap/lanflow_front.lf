@@ -1,6 +1,6 @@
 // Streaming lexer and recursive-descent parser. Each rule returns its next token and tree.
 record Tok { kind: Int32, text: Text, next: Int32, line: Int32, next_line: Int32 }
-record State { source: Bytes, pos: Int32, line: Int32, kind: Int32, word: Text, at: Int32, count: Int32, bad: Int32, fns: Int32, records: Int32, enums: Int32, pipelines: Int32, tree: Text, form: Text, aux: Text }
+record State { source: Bytes, pos: Int32, line: Int32, kind: Int32, word: Text, at: Int32, count: Int32, bad: Int32, fns: Int32, records: Int32, enums: Int32, pipelines: Int32, tree: Text, form: Text, aux: Text, trace: Bool }
 
 fn letter(c: Int32) -> Bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
@@ -239,6 +239,12 @@ fn power(op: Text) -> Int32 {
     if op == "*" || op == "/" || op == "%" { return 10 }
     return -1
 }
+// Location markers are consumed by indexTree and never enter the public AST.
+fn located(input: State, line: Int32) -> State {
+    var s = input
+    s.tree = "@" + int_to_text(line) + " " + s.tree
+    return s
+}
 fn expr(input: State, least: Int32) -> State {
     if input.kind <= 0 { return fail(input) }
     var s = primary(input)
@@ -250,6 +256,7 @@ fn expr(input: State, least: Int32) -> State {
         if op == ".." { s = makeNode(s, "RangeExpr", lhs + " " + s.tree) }
         else { s = makeNode(s, "BinaryExpr", lhs + " " + op + " " + s.tree) }
     }
+    if s.trace { return located(s, input.at) }
     return s
 }
 fn singleExpr(input: State) -> State {
@@ -475,6 +482,10 @@ fn assignment(input: State) -> State {
     return makeNode(s, "FieldAssignStmt", body)
 }
 fn statement(input: State) -> State {
+    if input.trace { return located(statementInner(input), input.at) }
+    return statementInner(input)
+}
+fn statementInner(input: State) -> State {
     let w = input.word
     var s = advance(input)
     if w == "let" || w == "const" || w == "var" {
@@ -591,6 +602,10 @@ fn declarationType(input: State, isRecord: Bool) -> State {
     return makeNode(s, "EnumDecl", fields)
 }
 fn parseFn(input: State, mode: Text) -> State {
+    if input.trace { return located(functionInner(input, mode), input.at) }
+    return functionInner(input, mode)
+}
+fn functionInner(input: State, mode: Text) -> State {
     var s = input
     let asynchronous = s.word == "async"
     if (mode == "FunctionDecl" || mode == "InterfaceMethod") && asynchronous { s = advance(s) }
@@ -719,9 +734,10 @@ fn parsePath(input: State, mode: Text) -> State {
     }
     return makeNode(s, "ImportDecl", path + " " + alias)
 }
-fn parse(src: Text) -> State {
+fn parse(src: Text) -> State { return parseWithLocations(src, false) }
+fn parseWithLocations(src: Text, trace: Bool) -> State {
     // The host C11 Text operations use strlen. Keep the source length once.
-    var s = State { source: bytes_from_text(src), pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "" }
+    var s = State { source: bytes_from_text(src), pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "", trace: trace }
     var functions = ""
     var rows = ""
     var variants = ""
@@ -885,6 +901,7 @@ fn effectOf(w: Text) -> Text {
 // A compact index over the front-end's own S-expression. Token 0 means absent.
 // Jump entries skip whole subtrees, so visitors never reparse child expressions.
 record Checker {
+    trace: Bool, origins: Map<Int32, Text>,
     words: Map<Int32, Text>, jump: Map<Int32, Int32>,
     ids: Map<Text, Int32>, facts: Map<Text, Text>,
     scope: Int32, result: Text, fx: Int32, loops: Int32, task: Bool, infer: Int32
@@ -901,6 +918,17 @@ fn indexTree(tree: Text) -> Checker {
     while i < size {
         let b = bytes_at(data, i)
         if b == 32 { i = i + 1 continue }
+        // Negative keys point to source lines without changing node IDs.
+        if b == 64 {
+            i = i + 1
+            var line = 0
+            while i < size && digit(bytes_at(data,i)) {
+                line = line * 10 + bytes_at(data,i) - 48
+                i = i + 1
+            }
+            jump[-1-id] = line
+            continue
+        }
         let start = i
         id = id + 1
         i = i + 1
@@ -924,7 +952,7 @@ fn indexTree(tree: Text) -> Checker {
         jump[id] = id + 1
     }
     words[id + 1] = ")"
-    return Checker { words: words, jump: jump, ids: Map{"": 0}, facts: Map{"!": ""}, scope: 0, result: "Unit", fx: 0, loops: 0, task: false, infer: 0 }
+    return Checker { words: words, jump: jump, ids: Map{"": 0}, facts: Map{"!": ""}, scope: 0, result: "Unit", fx: 0, loops: 0, task: false, infer: 0, trace: false, origins: Map{0: ""} }
 }
 fn sibling(c: Checker, n: Int32) -> Int32 {
     if n == 0 { return 0 }
@@ -983,6 +1011,14 @@ fn number(c: Checker, key: Text) -> Int32 {
 fn mark(c: Checker, key: Text, n: Int32) -> Unit {
     var table = c.ids
     table[key] = n
+}
+fn visitSite(c: Checker, n: Int32) -> Unit {
+    if n > 0 && map_contains(c.jump,-n) && c.facts["!"] == "" { mark(c,"site",c.jump[-n]) }
+}
+fn describeError(c: Checker, message: Text) -> Text {
+    let site = number(c,"site")
+    if c.trace && site > 0 && map_contains(c.origins,site) { return c.origins[site] + " " + message }
+    return message
 }
 fn reject(c: Checker, message: Text) -> Text {
     if c.facts["!"] == "" { save(c, "!", message) }
@@ -1365,7 +1401,9 @@ fn recordType(c: Checker, n: Int32) -> Text {
     return constructed(c, decl, mapping, false)
 }
 fn inferNode(c: Checker, n: Int32, expected: Text) -> Text {
+    if c.trace { visitSite(c,n) }
     let ty = inferInner(c, n, expected)
+    if c.trace { visitSite(c,n) }
     save(c, "ty" + int_to_text(n), ty)
     return ty
 }
@@ -1983,6 +2021,7 @@ fn checkParallelBody(c: Checker, n: Int32, nested: Bool) -> Unit {
     while k != 0 { checkParallelBody(c, k, inside) k = sibling(c, k) }
 }
 fn checkStatement(c: Checker, n: Int32) -> Unit {
+    if c.trace { visitSite(c,n) }
     let kind = tag(c, n)
     let a = child(c, n, 1)
     let b = child(c, n, 2)
@@ -2100,7 +2139,10 @@ fn checkBlock(c: Checker, body: Int32) -> Unit {
 }
 
 fn pendingError(c: Checker, message: Text) -> Unit {
-    if fact(c, "pending") == "" { save(c, "pending", message) }
+    if fact(c, "pending") == "" {
+        save(c, "pending", message)
+        if c.trace { mark(c,"pendingSite",number(c,"site")) }
+    }
 }
 fn cycleFrom(c: Checker, edges: Int32, name: Text) -> Bool {
     let key = "visit" + int_to_text(edges) + ":" + name
@@ -2194,6 +2236,7 @@ fn pipelineCall(c: Checker, n: Int32, args: Int32) -> Text {
 fn registerList(c: Checker, index: Int32, prefix: Text, duplicate: Text) -> Unit {
     var item = child(c, child(c, 1, index), 0)
     while item != 0 {
+        if c.trace { mark(c,"site",0) visitSite(c,item) }
         let key = prefix + atom(c, item, 1)
         if number(c, key) != 0 && duplicate != "" { pendingError(c, duplicate) }
         mark(c, key, item)
@@ -2244,6 +2287,7 @@ fn checkImpl(c: Checker, n: Int32) -> Unit {
     }
 }
 fn checkBody(c: Checker, n: Int32) -> Unit {
+    if c.trace { visitSite(c,n) }
     var inner = enter(c, n)
     var body = child(c, n, 4)
     inner.fx = child(c, n, 6)
@@ -2343,6 +2387,7 @@ fn checkTree(c: Checker) -> Text {
     if c.facts["!"] != "" { return c.facts["!"] }
     resolveEffects(c)
     if c.facts["!"] != "" { return c.facts["!"] }
+    if c.trace { mark(c,"site",number(c,"pendingSite")) }
     return fact(c, "pending")
 }
 
@@ -2544,6 +2589,7 @@ fn escapeLoan(c: Checker, l: Loans, owner: Text) -> Unit {
     else if !map_contains(c.ids, "param" + int_to_text(l.params) + ":" + owner) { reject(c, "cannot return reference to local variable " + owner) }
 }
 fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
+    if c.trace { visitSite(c,n) }
     if c.words[n] != "(" || c.facts["!"] != "" { return }
     let kind = tag(c, n)
     let a = child(c, n, 1)
@@ -2651,6 +2697,7 @@ fn joinLoans(initial: Loans, left: Loans, right: Loans) -> Loans {
     return joined
 }
 fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
+    if c.trace { visitSite(c,n) }
     let kind = tag(c, n)
     let a = child(c, n, 1)
     let b = child(c, n, 2)
@@ -3609,10 +3656,20 @@ fn localPath(path: Text, name: Text) -> Text {
     }
     return result + text_slice(name, start, text_len(name)) + ".lf"
 }
-fn loadLocal(path: Text, tree: Text, src: Text, state: Map<Text, Int32>, depth: Int32) -> Text effects {io} {
-    var seen = state
+// Each file contributes its source followed by one LF. Record the origin
+// in the same post-order as the merge, including an empty trailing line.
+record Sources { seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool }
+fn recordSource(files: Sources, path: Text, lines: Int32) -> Unit {
+    var seen = files.seen
+    var origins = files.origins
+    let offset = seen[""]
+    for i in 0..lines { origins[offset+i+1] = path + " line=" + int_to_text(i+1) }
+    seen[""] = offset+lines
+}
+fn loadLocal(path: Text, parsedFile: State, src: Text, files: Sources, depth: Int32) -> Text effects {io} {
+    var seen = files.seen
     seen[path] = 1
-    let c = indexTree(tree)
+    let c = indexTree(parsedFile.tree)
     let imports = child(c, 1, 5)
     var prefix = ""
     for i in 0..arity(c, imports) {
@@ -3628,11 +3685,12 @@ fn loadLocal(path: Text, tree: Text, src: Text, state: Map<Text, Int32>, depth: 
         let source = unwrap(data)
         let parsed = parse(source)
         if parsed.bad != 0 { print("err " + file + " line=" + int_to_text(parsed.bad)) return "" }
-        let contents = loadLocal(file, parsed.tree, source, seen, depth + 1)
+        let contents = loadLocal(file, parsed, source, files, depth + 1)
         if contents == "" { return "" }
         prefix = prefix + contents
     }
     seen[path] = 2
+    if files.trace { recordSource(files, path, parsedFile.line) }
     return prefix + src + "\n"
 }
 
@@ -4542,6 +4600,7 @@ fn llResultValue(g: LL, n: Int32, arg: Int32) -> Text {
     return llUnbox(g,llType(c,concrete(g.work,n)),payload)
 }
 fn llExpr(g: LL, n: Int32) -> Text {
+    if g.c.trace { visitSite(g.c,n) }
     let v = llValue(g,n)
     if number(g.c,"usesCatch") != 0 && (tag(g.c,n) == "CallExpr" || tag(g.c,n) == "AwaitExpr") { llPropagate(g) }
     return v
@@ -5327,7 +5386,7 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     let entry = number(c,"fn:main")
     let ty = typeAt(c,entry,3)
     if arity(c,child(c,entry,5)) != 0 || arity(c,child(c,entry,2)) != 0 || (ty != "Int32" && ty != "UInt32" && ty != "Unit") { reject(c,"direct LLVM: main signature") }
-    if c.facts["!"] != "" { print("err "+c.facts["!"]) return 1 }
+    if c.facts["!"] != "" { print("err "+describeError(c,c.facts["!"])) return 1 }
     if number(c,"ll.runtime") != 0 {
         llDeclarations(g)
         llLine(g,"define i32 @main(i32 %argc, ptr %argv) {")
@@ -5343,7 +5402,7 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     llLine(g,"  ret i32 "+exitCode)
     llLine(g,"}")
     llForeignDeclarations(g,externs)
-    if c.facts["!"] != "" { print("err "+c.facts["!"]) return 1 }
+    if c.facts["!"] != "" { print("err "+describeError(c,c.facts["!"])) return 1 }
     for i in 0..number(c,"ll.globals") { print(g.lines[-1-i]) }
     for i in 0..number(c,"ll.size") { print(g.lines[i]) }
     return 0
@@ -5352,27 +5411,35 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
 
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
-    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--emit-c|--emit-llvm]") return 2 }
+    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--emit-c|--emit-llvm] [--locations]") return 2 }
+    let trace = len(args) > 2 && args[2] == "--locations" && args[1] != "--ast"
     let cap: FileCap = file_cap()
     let result: Result<Text, Text> = read_file(cap, args[0])
     if !is_ok(result) { print("err line=1") return 1 }
-    let s = parse(unwrap(result))
-    if s.bad != 0 { print("err line=" + int_to_text(s.bad)) return 1 }
+    let s = parseWithLocations(unwrap(result),trace)
+    if s.bad != 0 {
+        if trace { print("err " + args[0] + " line=" + int_to_text(s.bad)) }
+        else { print("err line=" + int_to_text(s.bad)) }
+        return 1
+    }
     if len(args) > 1 {
         if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" {
             var c = indexTree(s.tree)
+            let files = Sources { seen: Map{"": 0}, origins: Map{0: ""}, trace: trace }
             if arity(c, child(c, 1, 5)) != 0 {
-                let merged = loadLocal(args[0], s.tree, unwrap(result), Map{"": 0}, 0)
+                let merged = loadLocal(args[0], s, unwrap(result), files, 0)
                 if merged == "" { return 1 }
-                let combined = parse(merged)
+                let combined = parseWithLocations(merged,trace)
                 if combined.bad != 0 { print("err line=" + int_to_text(combined.bad)) return 1 }
                 c = indexTree(combined.tree)
-            }
+            } else if trace { recordSource(files,args[0],s.line) }
+            c.trace = trace
+            c.origins = files.origins
             var diagnostic = checkTree(c)
             if diagnostic == "" && args[1] != "--check" { diagnostic = checkLoans(c) }
             if diagnostic == "" && args[1] == "--emit-llvm" { return llProgram(c) }
             if diagnostic == "" && args[1] == "--emit-c" { return emitProgram(c) }
-            if diagnostic != "" { print("err " + diagnostic) return 1 }
+            if diagnostic != "" { print("err " + describeError(c, diagnostic)) return 1 }
             print("ok")
             return 0
         }

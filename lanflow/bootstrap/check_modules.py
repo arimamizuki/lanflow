@@ -28,6 +28,12 @@ NEGATIVE = {
                    "value.lf": GRAPH["lib/value.lf"]}, "unknown function value"),
     "type_location": ({"lib/value.lf": "// x\nfn value() -> Int32 {\n    return true\n}\n"},
                       "lib/value.lf line=3 expected Int32, got Bool"),
+    "sibling_location": ({"lib/right.lf": "import value\r\nfn right() -> Int32 {\r\n return true\r\n}\r\n"},
+                         "lib/right.lf line=3 expected Int32, got Bool"),
+    "entry_location": ({"main.lf": ENTRY.replace("left() + right()", "false")},
+                       "main.lf line=4 expected Int32, got Bool"),
+    "duplicate_location": ({"lib/right.lf": GRAPH["lib/right.lf"] + "fn left() -> Int32 { return 1 }\n"},
+                           "lib/right.lf line=3 duplicate function declaration"),
 }
 
 
@@ -42,7 +48,8 @@ def run(compiler, runtime, clang, work):
             path.write_bytes(src.encode())
         ir = folder / "app.ll"
         entry = "main.lf" if number == 0 else folder / "main.lf"
-        emit = invoke([compiler, entry, "--emit-llvm", "--locations"], folder, 15, ir=ir)
+        flags = ["--locations"] if number else []
+        emit = invoke([compiler, entry, "--emit-llvm", *flags], folder, 15, ir=ir)
         row = dict(name=f"diamond_{number}", emit=emit, passed=False)
         rows.append(row)
         if not ir.is_file():
