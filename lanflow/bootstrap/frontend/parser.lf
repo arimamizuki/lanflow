@@ -1,0 +1,681 @@
+fn advance(input: State) -> State {
+    if input.bad != 0 { return input }
+    var s: State = input
+    let t: Tok = scan(s.source, s.pos, s.line)
+    s.pos = t.next
+    s.line = t.next_line
+    s.at = t.line
+    s.word = t.text
+    s.kind = t.kind
+    if t.kind > 0 && t.kind != 6 { s.count = s.count + 1 }
+    if t.kind < 0 { s.bad = t.line }
+    return s
+}
+
+fn fail(input: State) -> State {
+    var s = input
+    if s.bad == 0 { s.bad = s.at }
+    s.kind = -1
+    s.word = ""
+    return s
+}
+fn need(input: State, token: Text) -> State {
+    if input.word != token { return fail(input) }
+    return advance(input)
+}
+fn nameToken(input: State) -> State {
+    if input.kind != 1 { return fail(input) }
+    return advance(input)
+}
+fn skipEnds(input: State) -> State {
+    var s = input
+    while s.kind == 6 || s.word == ";" { s = advance(s) }
+    return s
+}
+fn makeNode(input: State, label: Text, body: Text) -> State {
+    var s = input
+    s.form = label
+    s.aux = body
+    s.tree = "(" + label + " " + body + ")"
+    return s
+}
+fn listNode(input: State, body: Text) -> State {
+    var s = input
+    s.tree = "(" + body + ")"
+    return s
+}
+fn truth(flag: Bool) -> Text {
+    if flag { return "true" }
+    return "false"
+}
+fn typeNode(input: State) -> State {
+    var s = input
+    if s.word == "&" {
+        s = advance(s)
+        var refName = "Ref"
+        if s.word == "mut" { s = advance(s) refName = "MutRef" }
+        s = typeNode(s)
+        return makeNode(s, "TypeName", refName + " (" + s.tree + ")")
+    }
+    let title = s.word
+    s = nameToken(s)
+    var members = ""
+    if s.word == "<" {
+        s = advance(s)
+        while s.bad == 0 {
+            s = typeNode(s)
+            members = members + " " + s.tree
+            if s.word != "," { break }
+            s = advance(s)
+        }
+        if s.word == ">>" { s.word = ">" }
+        else { s = need(s, ">") }
+    }
+    return makeNode(s, "TypeName", title + " (" + members + ")")
+}
+fn names(input: State, closer: Text, emptyOK: Bool) -> State {
+    var s = advance(input)
+    var body = ""
+    if !emptyOK || s.word != closer {
+        while s.bad == 0 {
+            body = body + " " + s.word
+            s = nameToken(s)
+            if s.word != "," { break }
+            s = advance(s)
+        }
+    }
+    return listNode(need(s, closer), body)
+}
+fn params(input: State, optional: Bool) -> State {
+    var s = need(input, "(")
+    var body = ""
+    if s.word != ")" {
+        while s.bad == 0 {
+            let title = s.word
+            s = nameToken(s)
+            var ty = "~"
+            if !optional || s.word == ":" {
+                s = typeNode(need(s, ":"))
+                ty = s.tree
+            }
+            body = body + " (Parameter " + title + " " + ty + ")"
+            if s.word != "," { break }
+            s = advance(s)
+        }
+    }
+    return listNode(need(s, ")"), body)
+}
+
+// Pratt binding powers. A right operand starts one level tighter.
+fn power(op: Text) -> Int32 {
+    if op == "||" { return 1 }
+    if op == "&&" { return 2 }
+    if op == "==" || op == "!=" { return 3 }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" || op == ".." { return 4 }
+    if op == "|" { return 5 }
+    if op == "^" { return 6 }
+    if op == "&" { return 7 }
+    if op == "<<" || op == ">>" { return 8 }
+    if op == "+" || op == "-" { return 9 }
+    if op == "*" || op == "/" || op == "%" { return 10 }
+    return -1
+}
+// Location markers are consumed by indexTree and never enter the public AST.
+fn located(input: State, line: Int32) -> State {
+    var s = input
+    s.tree = "@" + int_to_text(line) + " " + s.tree
+    return s
+}
+fn expr(input: State, least: Int32) -> State {
+    if input.kind <= 0 { return fail(input) }
+    var s = primary(input)
+    if s.form != "ComptimeExpr" { s = postfix(s) }
+    while s.bad == 0 && power(s.word) >= least {
+        let op = s.word
+        let lhs = s.tree
+        s = expr(advance(s), power(op) + 1)
+        if op == ".." { s = makeNode(s, "RangeExpr", lhs + " " + s.tree) }
+        else { s = makeNode(s, "BinaryExpr", lhs + " " + op + " " + s.tree) }
+    }
+    if s.trace { return located(s, input.at) }
+    return s
+}
+fn singleExpr(input: State) -> State {
+    var s = expr(skipEnds(need(input, "{")), 0)
+    return need(skipEnds(s), "}")
+}
+fn sequence(input: State, closer: Text, tupleMode: Bool) -> State {
+    var s = advance(input)
+    var body = ""
+    if s.word != closer {
+        while s.bad == 0 {
+            s = expr(s, 0)
+            if tupleMode && body == "" && s.word == ")" { return advance(s) }
+            body = body + " " + s.tree
+            if s.word != "," { break }
+            s = advance(s)
+            if tupleMode && s.word == closer { break }
+        }
+    }
+    s = need(s, closer)
+    if tupleMode { return makeNode(s, "TupleLiteral", "(" + body + ")") }
+    return listNode(s, body)
+}
+fn primary(input: State) -> State {
+    let w = input.word
+    var s = advance(input)
+    if input.kind == 2 {
+        let second = text_byte_at(w, 1)
+        if second != 120 && second != 88 && (text_contains(w, ".") || text_contains(w, "e") || text_contains(w, "E")) {
+            return makeNode(s, "FloatLiteral", w)
+        }
+        return makeNode(s, "IntLiteral", w)
+    }
+    if input.kind == 3 {
+        if text_byte_at(w, 0) == 39 { return makeNode(s, "CharLiteral", w) }
+        return makeNode(s, "StringLiteral", w)
+    }
+    if w == "true" || w == "false" { return makeNode(s, "BoolLiteral", w) }
+    if input.kind == 1 || w == "channel" || w == "send" || w == "recv" || w == "select" {
+        return makeNode(s, "NameExpr", w)
+    }
+    if w == "(" { return sequence(input, ")", true) }
+    if w == "[" {
+        s = sequence(input, "]", false)
+        return makeNode(s, "ArrayLiteral", s.tree)
+    }
+    if w == "if" {
+        s = expr(s, 0)
+        let condition = s.tree
+        s = singleExpr(s)
+        let yes = s.tree
+        s = singleExpr(need(skipEnds(s), "else"))
+        return makeNode(s, "IfExpr", condition + " " + yes + " " + s.tree)
+    }
+    if w == "match" { return patterns(s, true) }
+    if w == "fn" {
+        s = params(s, true)
+        let arguments = s.tree
+        var result = "~"
+        if s.word == "->" { s = typeNode(advance(s)) result = s.tree }
+        s = parseBlock(s)
+        return makeNode(s, "LambdaExpr", arguments + " " + result + " " + s.tree)
+    }
+    if w == "async" { s = parseBlock(s) return makeNode(s, "AsyncExpr", s.tree) }
+    if w == "&" {
+        let writable = s.word == "mut"
+        if writable { s = advance(s) }
+        s = expr(s, 11)
+        return makeNode(s, "BorrowExpr", s.tree + " " + truth(writable))
+    }
+    if w == "*" || w == "-" || w == "!" || w == "await" || w == "comptime" {
+        s = expr(s, 11)
+        if w == "*" { return makeNode(s, "DerefExpr", s.tree) }
+        if w == "await" { return makeNode(s, "AwaitExpr", s.tree) }
+        if w == "comptime" { return makeNode(s, "ComptimeExpr", s.tree) }
+        return makeNode(s, "UnaryExpr", w + " " + s.tree)
+    }
+    return fail(input)
+}
+fn fieldsAhead(s: State) -> Bool {
+    let t = scan(s.source, s.pos, s.line)
+    if t.kind != 1 { return false }
+    let u = scan(s.source, t.next, t.next_line)
+    return u.text == ":"
+}
+fn literal(input: State) -> State {
+    let title = input.aux
+    var s = skipEnds(advance(input))
+    var body = ""
+    while s.bad == 0 && s.word != "}" {
+        var key = s.word
+        if title == "Map" { s = expr(s, 0) key = s.tree }
+        else { s = nameToken(s) }
+        s = expr(need(s, ":"), 0)
+        body = body + " (" + key + " " + s.tree + ")"
+        if s.word == "," { s = advance(s) }
+        s = skipEnds(s)
+    }
+    s = need(s, "}")
+    if title == "Map" { return makeNode(s, "MapLiteral", "(" + body + ")") }
+    return makeNode(s, "RecordLiteral", title + " (" + body + ")")
+}
+fn postfix(input: State) -> State {
+    var s = input
+    while s.bad == 0 {
+        let base = s.tree
+        if s.word == "(" {
+            s = sequence(s, ")", false)
+            s = makeNode(s, "CallExpr", base + " " + s.tree)
+        } else if s.word == "[" {
+            s = expr(advance(s), 0)
+            s = makeNode(need(s, "]"), "IndexExpr", base + " " + s.tree)
+        } else if s.word == "." {
+            s = advance(s)
+            let field = s.word
+            s = makeNode(nameToken(s), "FieldExpr", base + " " + field)
+        } else if s.word == "{" && s.form == "NameExpr" && (s.aux == "Map" || fieldsAhead(s)) {
+            s = literal(s)
+        } else if s.word == "as" {
+            s = typeNode(advance(s))
+            s = makeNode(s, "CastExpr", base + " " + s.tree)
+        } else if s.word == "?" { s = makeNode(advance(s), "TryExpr", base) }
+        else { break }
+    }
+    return s
+}
+
+fn patterns(input: State, isExpr: Bool) -> State {
+    var s = expr(input, 0)
+    let subject = s.tree
+    s = skipEnds(need(s, "{"))
+    var arms = ""
+    var bindings = ""
+    while s.bad == 0 && s.word != "}" {
+        let owner = s.word
+        s = nameToken(s)
+        var variant = "_"
+        if owner != "_" {
+            s = need(s, ".")
+            variant = s.word
+            s = nameToken(s)
+        }
+        var captures = "()"
+        if s.word == "(" { s = names(s, ")", true) captures = s.tree }
+        bindings = bindings + " " + captures
+        s = need(s, "=>")
+        if isExpr { s = expr(s, 0) }
+        else { s = parseBlock(s) }
+        arms = arms + " (" + owner + " " + variant + " " + s.tree + ")"
+        s = skipEnds(s)
+    }
+    var label = "MatchStmt"
+    if isExpr { label = "MatchExpr" }
+    return makeNode(need(s, "}"), label, subject + " (" + arms + ") (" + bindings + ")")
+}
+fn parseSelect(input: State) -> State {
+    var s = skipEnds(need(input, "{"))
+    var cases = ""
+    var fallback = "~"
+    while s.bad == 0 && s.word != "}" {
+        if s.word == "case" {
+            s = advance(s)
+            var binding = "~"
+            let peek = scan(s.source, s.pos, s.line)
+            if s.kind == 1 && peek.text == "=" {
+                binding = s.word
+                s = advance(advance(s))
+            }
+            s = expr(s, 0)
+            let operation = s.tree
+            s = parseBlock(need(s, "=>"))
+            cases = cases + " (SelectCase " + binding + " " + operation + " " + s.tree + ")"
+        } else if s.word == "default" && fallback == "~" {
+            s = parseBlock(need(advance(s), "=>"))
+            fallback = s.tree
+        } else { return fail(s) }
+        s = skipEnds(s)
+    }
+    if cases == "" && fallback == "~" { return fail(s) }
+    return makeNode(need(s, "}"), "SelectStmt", "(" + cases + ") " + fallback)
+}
+fn parseIf(input: State, chain: Bool) -> State {
+    var s = expr(input, 0)
+    let condition = s.tree
+    s = skipEnds(parseBlock(s))
+    let yes = s.tree
+    var no = "~"
+    if s.word == "elif" {
+        s = parseIf(advance(s), true)
+        no = "(Block (" + s.tree + "))"
+    } else if s.word == "else" {
+        s = advance(s)
+        if !chain && s.word == "if" {
+            s = parseIf(advance(s), false)
+            no = "(Block (" + s.tree + "))"
+        } else { s = parseBlock(s) no = s.tree }
+    }
+    return makeNode(s, "IfStmt", condition + " " + yes + " " + no)
+}
+fn assignment(input: State) -> State {
+    if input.kind == 1 {
+        let peek = scan(input.source, input.pos, input.line)
+        let op = peek.text
+        if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "/=" || op == "%=" {
+            let rhs = expr(advance(advance(input)), 0)
+            var value = rhs.tree
+            if op != "=" {
+                value = "(BinaryExpr (NameExpr " + input.word + ") " + text_slice(op, 0, 1) + " " + value + ")"
+            }
+            return makeNode(rhs, "AssignStmt", input.word + " " + value)
+        }
+    }
+    var s = expr(input, 0)
+    if s.word != "=" { return makeNode(s, "ExprStmt", s.tree) }
+    let label = s.form
+    var lhs = s.tree
+    if label == "DerefExpr" { lhs = s.aux }
+    else if label != "FieldExpr" && label != "IndexExpr" { return fail(s) }
+    s = expr(advance(s), 0)
+    let body = lhs + " " + s.tree
+    if label == "DerefExpr" { return makeNode(s, "DerefAssignStmt", body) }
+    if label == "IndexExpr" { return makeNode(s, "IndexAssignStmt", body) }
+    return makeNode(s, "FieldAssignStmt", body)
+}
+fn statement(input: State) -> State {
+    if input.trace { return located(statementInner(input), input.at) }
+    return statementInner(input)
+}
+fn statementInner(input: State) -> State {
+    let w = input.word
+    var s = advance(input)
+    if w == "let" || w == "const" || w == "var" {
+        let title = s.word
+        s = nameToken(s)
+        var ty = "~"
+        if s.word == ":" { s = typeNode(advance(s)) ty = s.tree }
+        s = expr(need(s, "="), 0)
+        return makeNode(s, "LetStmt", title + " " + ty + " " + s.tree + " " + truth(w == "var"))
+    }
+    if w == "return" {
+        if s.kind == 6 || s.word == ";" || s.word == "}" { return makeNode(s, "ReturnStmt", "~") }
+        s = expr(s, 0)
+        return makeNode(s, "ReturnStmt", s.tree)
+    }
+    if w == "parallel" {
+        var workers = "~"
+        var start = s
+        if s.word == "(" {
+            let count = advance(s)
+            if count.kind == 2 {
+                let closeToken = advance(count)
+                if closeToken.word == ")" {
+                    workers = count.word
+                    start = advance(closeToken)
+                }
+            }
+        }
+        if start.word == "for" {
+            s = statement(start)
+            return makeNode(s, "ParallelForStmt", workers + " " + s.tree)
+        }
+    }
+    if w == "if" { return parseIf(s, false) }
+    if w == "match" { return patterns(s, false) }
+    if w == "select" { return parseSelect(s) }
+    if w == "break" { return makeNode(s, "BreakStmt", "") }
+    if w == "continue" { return makeNode(s, "ContinueStmt", "") }
+    if w == "defer" || w == "spawn" {
+        s = parseBlock(s)
+        if w == "defer" { return makeNode(s, "DeferStmt", s.tree) }
+        return makeNode(s, "SpawnStmt", s.tree)
+    }
+    if w == "try" {
+        s = need(skipEnds(parseBlock(s)), "catch")
+        let body = s.tree
+        let errorName = s.word
+        s = parseBlock(nameToken(s))
+        return makeNode(s, "TryCatchStmt", body + " " + errorName + " " + s.tree)
+    }
+    if w == "do" {
+        s = skipEnds(parseBlock(s))
+        let body = s.tree
+        s = expr(need(s, "while"), 0)
+        return makeNode(s, "DoWhileStmt", body + " " + s.tree)
+    }
+    if w == "for" || w == "while" {
+        let title = s.word
+        if w == "for" { s = need(nameToken(s), "in") }
+        s = expr(s, 0)
+        let condition = s.tree
+        s = parseBlock(s)
+        if w == "for" { return makeNode(s, "ForStmt", title + " " + condition + " " + s.tree) }
+        return makeNode(s, "WhileStmt", condition + " " + s.tree)
+    }
+    return assignment(input)
+}
+fn parseBlock(input: State) -> State {
+    var s = skipEnds(need(input, "{"))
+    var body = ""
+    while s.kind > 0 && s.bad == 0 && s.word != "}" {
+        s = skipEnds(statement(s))
+        body = body + " " + s.tree
+    }
+    return makeNode(need(s, "}"), "Block", "(" + body + ")")
+}
+
+fn declarationType(input: State, isRecord: Bool) -> State {
+    let title = input.word
+    var s = nameToken(input)
+    var generics = "()"
+    if s.word == "<" { s = names(s, ">", false) generics = s.tree }
+    s = skipEnds(need(s, "{"))
+    var body = ""
+    while s.bad == 0 && s.word != "}" {
+        let member = s.word
+        s = nameToken(s)
+        if isRecord {
+            s = typeNode(need(s, ":"))
+            body = body + " (RecordField " + member + " " + s.tree + ")"
+        } else {
+            var values = ""
+            if s.word == "(" {
+                s = advance(s)
+                if s.word != ")" {
+                    while s.bad == 0 {
+                        s = typeNode(s)
+                        values = values + " " + s.tree
+                        if s.word != "," { break }
+                        s = advance(s)
+                    }
+                }
+                s = need(s, ")")
+            }
+            body = body + " (EnumVariant " + member + " (" + values + "))"
+        }
+        if s.word == "," { s = advance(s) }
+        s = skipEnds(s)
+    }
+    if body == "" { return fail(s) }
+    let fields = title + " (" + body + ") " + generics
+    s = need(s, "}")
+    if isRecord { return makeNode(s, "RecordDecl", fields) }
+    return makeNode(s, "EnumDecl", fields)
+}
+fn parseFn(input: State, mode: Text) -> State {
+    if input.trace { return located(functionInner(input, mode), input.at) }
+    return functionInner(input, mode)
+}
+fn functionInner(input: State, mode: Text) -> State {
+    var s = input
+    let asynchronous = s.word == "async"
+    if (mode == "FunctionDecl" || mode == "InterfaceMethod") && asynchronous { s = advance(s) }
+    if mode == "ExternDecl" {
+        if s.word != "\"C\"" { return fail(s) }
+        s = advance(s)
+    }
+    if mode != "StageDecl" { s = need(s, "fn") }
+    let title = s.word
+    s = nameToken(s)
+    var generics = "()"
+    if mode == "FunctionDecl" && s.word == "<" { s = names(s, ">", false) generics = s.tree }
+    s = params(s, false)
+    let head = title + " " + s.tree + " "
+    var result = s.word
+    if mode == "StageDecl" {
+        s = need(s, "capacity")
+        if s.kind != 2 || text_contains(s.word, ".") || text_contains(s.word, "e") || text_contains(s.word, "E") { return fail(s) }
+        result = s.word
+        s = advance(s)
+    } else {
+        s = typeNode(need(s, "->"))
+        result = s.tree
+    }
+    if mode == "InterfaceMethod" { return makeNode(s, mode, head + result + " " + truth(asynchronous)) }
+    if mode == "ExternDecl" { return makeNode(s, mode, head + result + " C (ffi) () ()") }
+    var fx = "()"
+    let effectsDeclared = s.word == "effects"
+    if effectsDeclared {
+        s = advance(s)
+        if s.word != "{" { return fail(s) }
+        s = names(s, "}", true)
+        fx = s.tree
+    }
+    if mode == "StageDecl" {
+        s = parseBlock(s)
+        return makeNode(s, mode, head + result + " " + fx + " " + s.tree + " " + truth(effectsDeclared))
+    }
+    var constraints = ""
+    if s.word == "where" {
+        s = advance(s)
+        while s.bad == 0 {
+            let param = s.word
+            s = need(nameToken(s), ":")
+            while s.bad == 0 {
+                constraints = constraints + " (" + param + " " + s.word + ")"
+                s = nameToken(s)
+                if s.word != "+" { break }
+                s = advance(s)
+            }
+            if s.word != "," { break }
+            s = advance(s)
+        }
+    }
+    s = parseBlock(s)
+    return makeNode(s, mode, head + result + " " + s.tree + " " + generics + " " + fx + " (" + constraints + ") " + truth(asynchronous) + " " + truth(effectsDeclared))
+}
+fn parseMethods(input: State, prototype: Bool) -> State {
+    var s = nameToken(input)
+    var head = input.word
+    var mode = "InterfaceMethod"
+    var label = "InterfaceDecl"
+    if !prototype {
+        label = "ImplDecl"
+        mode = "FunctionDecl"
+        if s.word == "for" {
+            s = typeNode(advance(s))
+            head = head + " " + s.tree
+        } else { head = "~ (TypeName " + head + " ())" }
+    }
+    s = skipEnds(need(s, "{"))
+    var members = ""
+    while s.bad == 0 && s.word != "}" {
+        s = skipEnds(parseFn(s, mode))
+        members = members + " " + s.tree
+    }
+    return makeNode(need(s, "}"), label, head + " (" + members + ")")
+}
+fn parseGraph(input: State) -> State {
+    let title = input.word
+    var s = skipEnds(need(nameToken(input), "{"))
+    var edges = ""
+    while s.bad == 0 && s.word != "}" {
+        let cycle = s.word == "feedback"
+        if cycle { s = advance(s) }
+        let src = s.word
+        s = need(nameToken(s), "->")
+        edges = edges + " (" + src + " " + s.word + " " + truth(cycle) + ")"
+        s = skipEnds(nameToken(s))
+    }
+    return makeNode(need(s, "}"), "PipelineDecl", title + " (" + edges + ")")
+}
+fn parsePath(input: State, mode: Text) -> State {
+    var s = input
+    var path = s.word
+    var last = s.word
+    if mode == "py_import" && s.kind == 3 && text_byte_at(s.word, 0) == 34 {
+        last = text_slice(s.word, 1, text_len(s.word) - 1)
+        var j = 0
+        while j < text_len(last) {
+            if text_byte_at(last, j) == 46 {
+                last = text_slice(last, j + 1, text_len(last))
+                j = 0
+            } else { j = j + 1 }
+        }
+        s = advance(s)
+    } else {
+        s = nameToken(s)
+        while s.word == "." && s.bad == 0 {
+            s = advance(s)
+            path = path + "." + s.word
+            last = s.word
+            s = nameToken(s)
+        }
+    }
+    if mode == "module" { s.tree = path return s }
+    var alias = "~"
+    if mode == "py_import" { alias = last }
+    if s.word == "as" { s = advance(s) alias = s.word s = nameToken(s) }
+    if mode == "py_import" {
+        if !letter(text_byte_at(alias, 0)) { return fail(s) }
+        for k in 1..text_len(alias) {
+            if !ident(text_byte_at(alias, k)) { return fail(s) }
+        }
+        return makeNode(s, "PyImportDecl", path + " " + alias)
+    }
+    return makeNode(s, "ImportDecl", path + " " + alias)
+}
+fn parse(src: Text) -> State { return parseWithLocations(src, false) }
+fn parseWithLocations(src: Text, trace: Bool) -> State {
+    // The host C11 Text operations use strlen. Keep the source length once.
+    var s = State { source: bytes_from_text(src), pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "", trace: trace }
+    var functions = ""
+    var rows = ""
+    var variants = ""
+    var moduleName = "~"
+    var imports = ""
+    var aliases = ""
+    var interfaces = ""
+    var implementations = ""
+    var stages = ""
+    var graphs = ""
+    var foreign = ""
+    var pythonImports = ""
+    s = skipEnds(advance(s))
+    while s.kind > 0 && s.bad == 0 {
+        let w = s.word
+        if w == "fn" || w == "async" {
+            s = parseFn(s, "FunctionDecl")
+            functions = functions + " " + s.tree
+            s.fns = s.fns + 1
+        } else if w == "record" {
+            s = declarationType(advance(s), true)
+            rows = rows + " " + s.tree
+            s.records = s.records + 1
+        } else if w == "enum" {
+            s = declarationType(advance(s), false)
+            variants = variants + " " + s.tree
+            s.enums = s.enums + 1
+        } else if w == "type" {
+            s = advance(s)
+            let title = s.word
+            s = typeNode(need(nameToken(s), "="))
+            aliases = aliases + " (TypeAliasDecl " + title + " " + s.tree + ")"
+        } else if w == "module" || w == "import" || w == "py_import" {
+            s = parsePath(advance(s), w)
+            if w == "module" { moduleName = s.tree }
+            else if w == "import" { imports = imports + " " + s.tree }
+            else { pythonImports = pythonImports + " " + s.tree }
+        } else if w == "interface" {
+            s = parseMethods(advance(s), true)
+            interfaces = interfaces + " " + s.tree
+        } else if w == "impl" {
+            s = parseMethods(advance(s), false)
+            implementations = implementations + " " + s.tree
+        } else if w == "stage" {
+            s = parseFn(advance(s), "StageDecl")
+            stages = stages + " " + s.tree
+        } else if w == "pipeline" {
+            s = parseGraph(advance(s))
+            graphs = graphs + " " + s.tree
+            s.pipelines = s.pipelines + 1
+        } else if w == "extern" {
+            s = parseFn(advance(s), "ExternDecl")
+            foreign = foreign + " " + s.tree
+        } else { return fail(s) }
+        s = skipEnds(s)
+    }
+    let first = "(" + functions + ") (" + rows + ") (" + variants + ") " + moduleName + " (" + imports + ") (" + aliases + ")"
+    let rest = "(" + interfaces + ") (" + implementations + ") (" + stages + ") (" + graphs + ") (" + foreign + ") (" + pythonImports + ")"
+    return makeNode(s, "Program", first + " " + rest)
+}
