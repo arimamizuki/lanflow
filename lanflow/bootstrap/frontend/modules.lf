@@ -17,9 +17,9 @@ fn localPath(path: Text, name: Text) -> Text {
     }
     return result + text_slice(name, start, text_len(name)) + ".lf"
 }
-// Each file contributes its source followed by one LF. Record the origin
-// in the same post-order as the merge, including an empty trailing line.
-record Sources { seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool }
+// Allocate disjoint line ranges on first visit. Declaration order remains
+// dependency-first even when several files share a dependency.
+record Sources { seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool, merged: Map<Int32,Text> }
 fn recordSource(files: Sources, path: Text, lines: Int32) -> Unit {
     var seen = files.seen
     var origins = files.origins
@@ -27,30 +27,34 @@ fn recordSource(files: Sources, path: Text, lines: Int32) -> Unit {
     for i in 0..lines { origins[offset+i+1] = path + " line=" + int_to_text(i+1) }
     seen[""] = offset+lines
 }
-fn loadLocal(path: Text, parsedFile: State, src: Text, files: Sources, depth: Int32) -> Text effects {io} {
+fn loadLocal(path: Text, parts: Map<Int32,Text>, files: Sources, depth: Int32) -> Bool effects {io} {
     var seen = files.seen
     seen[path] = 1
-    let c = indexTree(parsedFile.tree)
-    let imports = child(c, 1, 5)
-    var prefix = ""
-    for i in 0..arity(c, imports) {
-        let item = child(c, imports, i)
+    let c = indexTree("("+parts[5]+")")
+    for i in 0..arity(c, 1) {
+        let item = child(c, 1, i)
         let file = localPath(path, atom(c, item, 1))
-        if depth >= 128 { print("err module nesting exceeds 128") return "" }
         if map_contains(seen, file) {
-            if seen[file] == 1 { print("err cyclic module import: " + file) return "" }
+            if seen[file] == 1 { print("err cyclic module import: " + file) return false }
             continue
         }
+        if depth >= 128 { print("err module nesting exceeds 128") return false }
         let data = read_file(file_cap(), file)
-        if !is_ok(data) { print("err cannot read module " + file) return "" }
-        let source = unwrap(data)
-        let parsed = parse(source)
-        if parsed.bad != 0 { print("err " + file + " line=" + int_to_text(parsed.bad)) return "" }
-        let contents = loadLocal(file, parsed, source, files, depth + 1)
-        if contents == "" { return "" }
-        prefix = prefix + contents
+        if !is_ok(data) { print("err cannot read module " + file) return false }
+        let sections = Map{0:""}
+        let offset = seen[""]
+        let parsed = parseSections(unwrap(data),files.trace,offset,sections)
+        if parsed.bad != 0 { print("err " + file + " line=" + int_to_text(parsed.bad-offset)) return false }
+        if files.trace { recordSource(files,file,parsed.line-offset) }
+        if !loadLocal(file,sections,files,depth+1) { return false }
+    }
+    var merged = files.merged
+    for j in 1..13 {
+        if !map_contains(merged,j) { merged[j] = parts[j] }
+        else if j == 4 {
+            if parts[j] != "~" { merged[j] = parts[j] }
+        } else if parts[j] != "" { merged[j] = merged[j]+parts[j] }
     }
     seen[path] = 2
-    if files.trace { recordSource(files, path, parsedFile.line) }
-    return prefix + src + "\n"
+    return true
 }

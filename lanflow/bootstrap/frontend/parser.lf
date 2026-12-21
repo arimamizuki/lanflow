@@ -615,10 +615,11 @@ fn parsePath(input: State, mode: Text) -> State {
     }
     return makeNode(s, "ImportDecl", path + " " + alias)
 }
-fn parse(src: Text) -> State { return parseWithLocations(src, false) }
-fn parseWithLocations(src: Text, trace: Bool) -> State {
+// Collect each declaration class separately. Modules can be joined without
+// building a second source buffer or scanning any file twice.
+fn parseSections(src: Text, trace: Bool, baseLine: Int32, output: Map<Int32,Text>) -> State {
     // The host C11 Text operations use strlen. Keep the source length once.
-    var s = State { source: bytes_from_text(src), pos: 0, line: 1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "", trace: trace }
+    var s = State { source: bytes_from_text(src), pos: 0, line: baseLine+1, kind: 0, word: "", at: 1, count: 0, bad: 0, fns: 0, records: 0, enums: 0, pipelines: 0, tree: "", form: "", aux: "", trace: trace }
     var functions = ""
     var rows = ""
     var variants = ""
@@ -675,7 +676,23 @@ fn parseWithLocations(src: Text, trace: Bool) -> State {
         } else { return fail(s) }
         s = skipEnds(s)
     }
-    let first = "(" + functions + ") (" + rows + ") (" + variants + ") " + moduleName + " (" + imports + ") (" + aliases + ")"
-    let rest = "(" + interfaces + ") (" + implementations + ") (" + stages + ") (" + graphs + ") (" + foreign + ") (" + pythonImports + ")"
-    return makeNode(s, "Program", first + " " + rest)
+    var parts = output
+    parts[1] = functions
+    parts[2] = rows
+    parts[3] = variants
+    parts[4] = moduleName
+    parts[5] = imports
+    parts[6] = aliases
+    parts[7] = interfaces
+    parts[8] = implementations
+    parts[9] = stages
+    parts[10] = graphs
+    parts[11] = foreign
+    parts[12] = pythonImports
+    return s
+}
+fn programTree(p: Map<Int32,Text>) -> Text {
+    let first = "(" + p[1] + ") (" + p[2] + ") (" + p[3] + ") " + p[4] + " (" + p[5] + ") (" + p[6] + ")"
+    let rest = "(" + p[7] + ") (" + p[8] + ") (" + p[9] + ") (" + p[10] + ") (" + p[11] + ") (" + p[12] + ")"
+    return "(Program " + first + " " + rest + ")"
 }

@@ -14,7 +14,8 @@ fn main() -> Int32 effects {io} {
     let cap: FileCap = file_cap()
     let result: Result<Text, Text> = read_file(cap, args[0])
     if !is_ok(result) { print("err line=1") return 1 }
-    let s = parseWithLocations(unwrap(result),trace)
+    var sections = Map{0:""}
+    let s = parseSections(unwrap(result),trace,0,sections)
     if s.bad != 0 {
         if trace { print("err " + args[0] + " line=" + int_to_text(s.bad)) }
         else { print("err line=" + int_to_text(s.bad)) }
@@ -22,15 +23,13 @@ fn main() -> Int32 effects {io} {
     }
     if len(args) > 1 {
         if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" {
-            var c = indexTree(s.tree)
-            let files = Sources { seen: Map{"": 0}, origins: Map{0: ""}, trace: trace }
-            if arity(c, child(c, 1, 5)) != 0 {
-                let merged = loadLocal(args[0], s, unwrap(result), files, 0)
-                if merged == "" { return 1 }
-                let combined = parseWithLocations(merged,trace)
-                if combined.bad != 0 { print("err line=" + int_to_text(combined.bad)) return 1 }
-                c = indexTree(combined.tree)
-            } else if trace { recordSource(files,args[0],s.line) }
+            let files = Sources { seen: Map{"": 0}, origins: Map{0: ""}, trace: trace, merged: Map{0:""} }
+            if trace { recordSource(files,args[0],s.line) }
+            if sections[5] != "" {
+                if !loadLocal(args[0],sections,files,0) { return 1 }
+                sections = files.merged
+            }
+            var c = indexTree(programTree(sections))
             c.trace = trace
             c.origins = files.origins
             var diagnostic = checkTree(c)
@@ -42,7 +41,7 @@ fn main() -> Int32 effects {io} {
             return 0
         }
         if args[1] != "--ast" { return 2 }
-        print(s.tree)
+        print(programTree(sections))
         return 0
     }
     print("ok tokens=" + int_to_text(s.count) + " fns=" + int_to_text(s.fns) + " records=" + int_to_text(s.records) + " enums=" + int_to_text(s.enums) + " pipelines=" + int_to_text(s.pipelines))
