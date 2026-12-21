@@ -84,6 +84,18 @@ python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime b
 python -m bootstrap.check_integer_traps --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --output build/proof/traps.json
 ```
 
+## Phase 48　泛型、接口、闭包和异步方法
+
+先后在 `9a6a0bb` 和 `04b590a` 提交回归用例。实现和修复在 `55c0563`、`c5a7063`。双端干净检出 `c5a7063`，三份 IR 分别在本机一致。Windows 的 SHA-256 为 `c7da7325660a95204d1ceaead30994e110526eab57ddb21f1de6cdc7bd883635`，Linux 为 `b32f12d122e9e95bd81cdd4d5a6c75860a598b3cff2d738b82e706f1eaca2c7b`。Linux 额外运行 opt。每端 506 项通过、4 项因缺少 Zig 或 Wasmtime 跳过。专项 139 项、50 个拒绝诊断、16 个陷阱、118 次基础运行、76 次边界运行以及 90 次通道压力均通过。
+
+[118 行矩阵](matrix/phase48-c5a7063.csv)两端一致。解释器及直接 LLVM O0、O3 各 118 通过。强制 FastVM 通过 61、拒绝 57。三条宿主原生路径各通过 96、拒绝 22。自举 C11 通过 98、拒绝 20。未见其他失败类别。自举 C11 对具名异步函数仍拒绝，宿主原生路径对 try 内等待失败的任务仍拒绝。原始日志保存在 `build/phase48/{windows-x86_64,linux-x86_64}/c5a7063/`。Windows 的 `dev/` 有修复前的小矩阵。
+
+1. 旧宿主把类型名直接用下划线拼接作缓存键，导致 `(A_B,C)` 和 `(A,B_C)` 串用。现在以函数和结构化类型元组为键，分配不重名的符号。工作队列先登记再生成，递归复用现有实例。连续创建超过 32 层新实例会给出诊断。宿主按文件绝对路径去重，菱形导入只加载一次。不同文件导出同名函数在当前平坦命名空间内拒绝。模块可见性还需 Phase 51 专项。
+2. 接口与实现须同时声明 async 或同时同步。接收者先于显式实参求值一次。原先宿主 SSA 实测先打印 2 再打印 1，已按规则校正。直接 LLVM 把接收者放在任务参数的第一格。解释器在创建闭包或启动任务时复制值和记录，通道等句柄指向同一对象。两个任务等待同一 Future 的并发场景另列入 Phase 49。
+3. `?` 遇到错误时将 Result 交付给等待者。修复了宿主 C 任务在 void 函数里返回值、宿主 LLVM 拒绝异步 Result 传播的问题。直接传局部引用、引用参数或持有局部借用的闭包给异步调用均拒绝。容器深处的间接引用和任意外部句柄仍需查验。
+
+复现时执行 Phase 44、46、47 的命令，并加入 `python -m pytest -q tests/test_specialization.py tests/test_host_matrix.py tests/test_check_rejections.py`。每个阶段的原始测试结果以该提交为准。
+
 ## 阶段边界
 
-Phase 48 正在验证异步接口和泛型实例。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
+Phase 49 正在双平台验证所有权与资源释放。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
