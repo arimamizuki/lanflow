@@ -20,6 +20,8 @@ EDGES = {c.name: c for c in cases(HERE / "semantic_edges.json", "codegen")}
     "move_siblings", "move_restore", "move_restore_parent", "move_restore_parent_all",
     "move_both_arms", "move_loan_sibling", "move_loop_restore",
     "move_cycle_break", "move_cycle_fresh_local", "move_cycle_continue_restored", "move_cycle_write_first",
+    "flow_match_released", "flow_select_released", "flow_catch_released", "flow_enum_read",
+    "flow_enum_scalar", "flow_enum_unwrap",
 ])
 def test_valid_loans(name, capsys):
     case = EDGES[name]

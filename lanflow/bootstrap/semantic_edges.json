@@ -496,5 +496,41 @@
     "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { let local=i p.inner.pair.x=local send(q,p.inner.pair.x) } let a=recv(q) let b=recv(q) close(q) return a+b+41\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "flow_match_released",
+    "source": "enum Group { One, Two }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    match Group.One { Group.One => { p=&y } Group.Two => { p=&z } } x=5 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "flow_select_released",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let q: Channel<Int32> = channel(1) select { case a=recv(q) => { p=&z } default => { p=&y } } close(q) x=5 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "flow_catch_released",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    try { p=&y } catch msg { p=&z } x=1 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "flow_enum_read",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) let v=match w { Wrap.R(r) => r\n Wrap.Number(n) => &x } let ans=*v y=5 return ans\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "flow_enum_scalar",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.Number(42) match w { Wrap.R(r) => { return *r } Wrap.Number(n) => { y=7 return n } } return 0\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "flow_enum_unwrap",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) match w { Wrap.R(r) => { p=r } Wrap.Number(n) => { p=&z } } x=4 return *p\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

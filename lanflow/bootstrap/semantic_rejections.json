@@ -394,5 +394,70 @@
     "name": "move_cycle_local_name",
     "source": "fn main() -> Int32 { let q: Channel<Int32> = channel(2) var x=1 for i in 0..2 { send(q,x) } return 0 }",
     "expected": "use of moved binding x"
+  },
+  {
+    "name": "flow_enum_direct",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) y=1 return 0 + match w { Wrap.R(r) => *r\n Wrap.Number(n) => n }\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_enum_bind",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) match w { Wrap.R(r) => { y=5 return *r } Wrap.Number(n) => { return n } } return 0\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_enum_rebind",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) match w { Wrap.R(r) => { p=r } Wrap.Number(n) => { p=&z } } y=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_enum_result",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let w=Wrap.R(&y) let v=match w { Wrap.R(r) => r\n Wrap.Number(n) => &x } y=1 return *v\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_match_new",
+    "source": "enum Group { One, Two }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    match Group.One { Group.One => { p=&y } Group.Two => { p=&z } } y=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_match_alt",
+    "source": "enum Group { One, Two }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    match Group.One { Group.One => { p=&y } Group.Two => { p=&z } } z=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding z"
+  },
+  {
+    "name": "flow_select_fallback",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let q: Channel<Int32> = channel(1) select { case a=recv(q) => { p=&z } default => { p=&y } } y=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_select_case",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let q: Channel<Int32> = channel(1) select { case a=recv(q) => { p=&z } default => { p=&y } } z=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding z"
+  },
+  {
+    "name": "flow_try_write",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    try { p=&y } catch msg { p=&z } y=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_catch_write",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    try { p=&z } catch msg { p=&y } y=1 return *p\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_try_unwind",
+    "source": "fn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let a: Option<Int32> =none() try { p=&y print(unwrap(a)) p=&z } catch msg { y=1 return *p } return 42\n}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "flow_enum_escape",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn leak() -> Wrap { var y=1 let a=Wrap.R(&y) return a }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    return 0\n}\n",
+    "expected": "cannot return reference to local variable y"
+  },
+  {
+    "name": "flow_enum_send",
+    "source": "enum Wrap { R(&Int32), Number(Int32) }\nfn main() -> Int32 {\n    var x=1 var y=42 var z=2 var p=&x\n    let ch: Channel<Wrap> = channel(1) let w=Wrap.R(&y) send(ch,w) return 0\n}\n",
+    "expected": "cannot send borrowed value"
   }
 ]
