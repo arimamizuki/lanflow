@@ -430,5 +430,47 @@
     "source": "fn main() -> Int32 { var x=1 var y=42 var z=4 var r=&x let p=&mut r\n*p=&y x=3 return *r }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "move_siblings",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) let a=recv(q) close(q) return a+p.inner.pair.xx+p.inner.tail+p.tag\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_restore",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) p.inner.pair.x=recv(q) let a=p close(q) return a.inner.pair.x+a.inner.pair.xx+a.inner.tail+a.tag\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_restore_parent",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) p.inner.pair=Pair { x: recv(q), xx:2 } let a=p close(q) return a.inner.pair.x+5\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_restore_parent_all",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) send(q,p.inner.pair.xx) p.inner.pair=Pair { x:recv(q), xx:recv(q) } let a=p close(q) return a.inner.pair.x+a.inner.pair.xx+3\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_both_arms",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) if p.tag==2 { p.inner.pair.x=recv(q) } else { p.inner.pair.x=1 } close(q) let copy=p return copy.inner.pair.x+5\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_loan_sibling",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    let sibling=&p.inner.pair.xx send(q,p.inner.pair.x) let a=recv(q) close(q) return a+*sibling+3\n}\n",
+    "stdout": "",
+    "status": 42
+  },
+  {
+    "name": "move_loop_restore",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..3 { send(q,p.inner.pair.x) p.inner.pair.x=recv(q) } close(q) let a=p return a.inner.pair.x+5\n}\n",
+    "stdout": "",
+    "status": 42
   }
 ]

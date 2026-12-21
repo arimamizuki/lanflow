@@ -279,5 +279,85 @@
     "name": "reborrow_blocks_original",
     "source": "fn main() -> Int32 {\n    var x = 40\n    let p = &mut x\n    let q = &*p\n    x = 2\n    return *q\n}\n",
     "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "move_nested_again",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_parent",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) let a=p.inner.pair return a.xx\n}\n",
+    "expected": "use of partially moved binding p.inner.pair"
+  },
+  {
+    "name": "move_nested_outer",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) let a=p.inner return a.tail\n}\n",
+    "expected": "use of partially moved binding p.inner"
+  },
+  {
+    "name": "move_nested_copy",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) let a=p return a.tag\n}\n",
+    "expected": "use of partially moved binding p"
+  },
+  {
+    "name": "move_nested_second",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) send(q,p.inner.pair.x) return 0\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_borrow",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) let v=&p.inner.pair.x return *v\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_sibling_write",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) p.inner.pair.xx=8 return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_one_arm",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) if p.tag==0 { p.inner.pair.x=recv(q) } return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_zero_trip",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) for i in 0..0 { p.inner.pair.x=recv(q) } return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_nested_while_zero",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) while false { p.inner.pair.x=recv(q) } return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_parent_moved_child",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Pair> = channel(2)\n    send(q,p.inner.pair) return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair"
+  },
+  {
+    "name": "move_parent_moved_restore",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Pair> = channel(2)\n    send(q,p.inner.pair) p.inner.pair.x=9 return 0\n}\n",
+    "expected": "use of moved field p.inner.pair"
+  },
+  {
+    "name": "move_nested_sibling_pending",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.inner.pair.x) send(q,p.inner.tail) p.inner.pair.x=recv(q) let copy=p return copy.tag\n}\n",
+    "expected": "use of partially moved binding p"
+  },
+  {
+    "name": "move_plain_one_arm",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.tag) if false { p.tag=0 } return p.tag\n}\n",
+    "expected": "use of moved field p.tag"
+  },
+  {
+    "name": "move_plain_zero_trip",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    send(q,p.tag) for i in 0..0 { p.tag=0 } return p.tag\n}\n",
+    "expected": "use of moved field p.tag"
+  },
+  {
+    "name": "move_nested_loan_conflict",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    let v=&p.inner.pair.x send(q,p.inner.pair.x) return *v\n}\n",
+    "expected": "cannot move borrowed binding p"
   }
 ]
