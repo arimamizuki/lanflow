@@ -1,0 +1,112 @@
+// Phase 58 input. Order and BVH are identical across the four implementations.
+extern "C" fn rt_begin() -> Unit
+extern "C" fn rt_ready() -> Unit
+extern "C" fn rt_put(index: Int32, value: Int32) -> Unit
+extern "C" fn rt_end() -> Unit
+extern "C" fn rt_sqrt(x: Float64) -> Float64
+
+record Node {
+    x0: Float64, y0: Float64, z0: Float64,
+    x1: Float64, y1: Float64, z1: Float64,
+    x: Float64, y: Float64, z: Float64
+}
+
+fn smaller(a: Float64,b: Float64) -> Float64 {
+    if a < b { return a }
+    return b
+}
+fn larger(a: Float64,b: Float64) -> Float64 {
+    if a > b { return a }
+    return b
+}
+fn leaf(x: Float64,y: Float64,z: Float64) -> Node {
+    return Node {
+        x0:x-0.625, y0:y-0.625, z0:z-0.625,
+        x1:x+0.625, y1:y+0.625, z1:z+0.625,
+        x:x, y:y, z:z
+    }
+}
+fn pair(a: Node,b: Node) -> Node {
+    return Node {
+        x0:smaller(a.x0,b.x0), y0:smaller(a.y0,b.y0), z0:smaller(a.z0,b.z0),
+        x1:larger(a.x1,b.x1), y1:larger(a.y1,b.y1), z1:larger(a.z1,b.z1),
+        x:0.0,y:0.0,z:0.0
+    }
+}
+fn scene() -> Array<Node> {
+    let a = leaf(-2.25,-0.75,4.5)
+    let b = leaf(-2.25,0.75,4.0)
+    let c = leaf(-0.75,-0.75,3.75)
+    let d = leaf(-0.75,0.75,4.25)
+    let e = leaf(0.75,-0.75,4.25)
+    let f = leaf(0.75,0.75,3.75)
+    let g = leaf(2.25,-0.75,4.0)
+    let h = leaf(2.25,0.75,4.5)
+    let p = pair(a,b)
+    let q = pair(c,d)
+    let r = pair(e,f)
+    let s = pair(g,h)
+    let left = pair(p,q)
+    let right = pair(r,s)
+    return [pair(left,right),left,right,p,q,r,s,a,b,c,d,e,f,g,h]
+}
+fn nearest(nodes: Array<Node>, k: Int32, dx: Float64, dy: Float64, limit: Float64) -> Float64 {
+    let box = nodes[k]
+    let ax = box.x0/dx
+    let bx = box.x1/dx
+    let ay = box.y0/dy
+    let by = box.y1/dy
+    let enter = larger(box.z0,larger(smaller(ax,bx),smaller(ay,by)))
+    let leave = smaller(box.z1,smaller(larger(ax,bx),larger(ay,by)))
+    if enter > leave || enter > limit { return limit }
+    if k < 7 {
+        let hit = nearest(nodes,k*2+1,dx,dy,limit)
+        return nearest(nodes,k*2+2,dx,dy,hit)
+    }
+    let a = dx*dx + dy*dy + 1.0
+    let b = box.x*dx + box.y*dy + box.z
+    let c = box.x*box.x + box.y*box.y + box.z*box.z - 0.390625
+    let disc = b*b - a*c
+    if disc < 0.0 { return limit }
+    return smaller(limit,(b-rt_sqrt(disc))/a)
+}
+fn advance(x: UInt32) -> UInt32 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 17)
+    return b ^ (b << 5)
+}
+fn row(nodes: Array<Node>, y: Int32) -> Unit {
+    for x in 0..160 {
+        let index = y*160+x
+        var state = (index+271829) as UInt32
+        var shade = 0.0
+        for sample in 0..4 {
+            state = advance(state)
+            let u = ((((state & 65535) as Int32) as Float64)+0.5)/65536.0
+            state = advance(state)
+            let v = ((((state & 65535) as Int32) as Float64)+0.5)/65536.0
+            let dx = ((x as Float64)+u-80.0)*0.0105
+            let dy = (50.0-(y as Float64)-v)*0.0105
+            let hit = nearest(nodes,0,dx,dy,16.0)
+            if hit < 16.0 { shade = shade + (250.0-(hit-3.0)*95.0) }
+            else { shade = shade + (20.0+12.0*dy) }
+        }
+        rt_put(index,(shade*0.25) as Int32)
+    }
+}
+fn main() -> Int32 {
+    let args = program_args()
+    if len(args) != 1 { return 2 }
+    let lanes = text_byte_at(args[0],0)-48
+    rt_begin()
+    let nodes = scene()
+    rt_ready()
+    if lanes == 0 { for y in 0..100 { row(nodes,y) } }
+    else if lanes == 1 { parallel(1) for y in 0..100 { row(nodes,y) } }
+    else if lanes == 2 { parallel(2) for y in 0..100 { row(nodes,y) } }
+    else if lanes == 4 { parallel(4) for y in 0..100 { row(nodes,y) } }
+    else if lanes == 8 { parallel(8) for y in 0..100 { row(nodes,y) } }
+    else { return 3 }
+    rt_end()
+    return 0
+}
