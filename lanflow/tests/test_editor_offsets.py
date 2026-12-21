@@ -1,4 +1,6 @@
-from lanflow.formatter import format_file
+from pathlib import Path
+
+from lanflow.formatter import format_file, format_source
 from lanflow.lsp import LspServer
 import pytest
 
@@ -34,7 +36,8 @@ def test_format_range_and_indent(suffix):
     line='fn main()->Int32{let msg="🌻" return 42}'
     request(server,"didOpen",doc=dict(text=line+suffix))
     edit, = request(server,"formatting",options={"tabSize":2,"insertSpaces":True})[0]["result"]
-    assert edit["range"]["end"]==dict(line=1,character=0) if suffix else edit["range"]["end"]==dict(line=0,character=units(line))
+    expected = dict(line=1,character=0) if suffix else dict(line=0,character=units(line))
+    assert edit["range"]["end"]==expected
     assert "\n  return 42" in edit["newText"]
     assert ("\r\n" in edit["newText"]) == (suffix=="\r\n")
 
@@ -64,3 +67,17 @@ def test_format_file_preserves_encoding_and_newline(tmp_path,ending):
     assert data.split(ending)[1]==b"    return 42"
     assert not format_file(path,write=True)[1]
     assert path.read_bytes()==data
+
+
+def test_format_import_and_alias():
+    source = "module demo\nimport events\nimport util.io as local\nfn main()->Int32{return 0}\n"
+    formatted = format_source(source)
+    assert formatted.startswith("module demo\nimport events\nimport util.io as local\n")
+    assert format_source(formatted)==formatted
+
+
+@pytest.mark.parametrize("path", sorted((Path(__file__).resolve().parents[1]/"examples").rglob("*.lf")),
+                         ids=lambda p:p.name)
+def test_bundled_example_formatting(path):
+    formatted = format_source(path.read_text(encoding="utf8"))
+    assert format_source(formatted)==formatted

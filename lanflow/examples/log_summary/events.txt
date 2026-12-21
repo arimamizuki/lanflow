@@ -1,0 +1,7 @@
+INFO 服务上线
+WARN 接近上限
+
+TRACE sample
+INFO completed
+ERROR 连接中断
+INFO closed

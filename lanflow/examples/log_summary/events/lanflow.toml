@@ -1,0 +1,4 @@
+[package]
+name = "events"
+version = "1.0.0"
+entry = "src/events.lf"

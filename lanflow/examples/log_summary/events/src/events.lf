@@ -1,0 +1,31 @@
+record Counts {
+    info: Int32,
+    warn: Int32,
+    error: Int32,
+    other: Int32,
+}
+
+fn summarize(source: Text) -> Counts {
+    let rows = text_split(text_replace(source, "\r\n", "\n"), "\n")
+    var info = 0
+    var warn = 0
+    var errors = 0
+    var other = 0
+    for i in 0..len(rows) {
+        let line = rows[i]
+        if text_len(line) == 0 {
+            continue
+        }
+        let words = text_split(line, " ")
+        if words[0] == "INFO" {
+            info = info + 1
+        } elif words[0] == "WARN" {
+            warn = warn + 1
+        } elif words[0] == "ERROR" {
+            errors = errors + 1
+        } else {
+            other = other + 1
+        }
+    }
+    return Counts { info: info, warn: warn, error: errors, other: other }
+}

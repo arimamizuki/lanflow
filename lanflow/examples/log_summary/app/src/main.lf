@@ -1,0 +1,20 @@
+import events
+
+fn main() -> Int32 effects {io} {
+    let args = program_args()
+    if len(args) != 1 {
+        print("usage: log_summary INPUT")
+        return 2
+    }
+    let result = read_file(file_cap(), args[0])
+    if !is_ok(result) {
+        print("could not read log")
+        return 3
+    }
+    let counts = summarize(unwrap(result))
+    print("info=" + int_to_text(counts.info))
+    print("warn=" + int_to_text(counts.warn))
+    print("error=" + int_to_text(counts.error))
+    print("other=" + int_to_text(counts.other))
+    return 0
+}

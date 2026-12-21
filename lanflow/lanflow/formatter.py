@@ -385,7 +385,8 @@ class _AstFormatter:
         if program.module_name:
             out.append(f"module {program.module_name}")
         for imp in program.imports:
-            out.append(f"import {imp.module_name}")
+            alias = f" as {imp.alias}" if imp.alias else ""
+            out.append(f"import {imp.module}{alias}")
         for py in program.py_imports:
             mod = json.dumps(py.module) if "." in py.module else py.module
             alias = f" as {py.alias}" if py.alias != py.module.split(".")[-1] else ""
