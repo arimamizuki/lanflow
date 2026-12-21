@@ -87,6 +87,7 @@ class Symbol:
     type: Type
     mutable: bool
     moved: bool = False
+    moved_fields: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -428,7 +429,7 @@ class TypeChecker:
     @staticmethod
     def _clone_env(env: dict[str, Symbol]) -> dict[str, Symbol]:
         return {
-            name: Symbol(symbol.type, symbol.mutable, symbol.moved)
+            name: Symbol(symbol.type, symbol.mutable, symbol.moved, symbol.moved_fields)
             for name, symbol in env.items()
         }
 
@@ -436,6 +437,7 @@ class TypeChecker:
     def _merge_moved(env: dict[str, Symbol], branch_envs: list[dict[str, Symbol]]) -> None:
         for name, symbol in env.items():
             symbol.moved = any(branch.get(name, symbol).moved for branch in branch_envs)
+            symbol.moved_fields = frozenset().union(*(branch.get(name, symbol).moved_fields for branch in branch_envs))
 
     @staticmethod
     def _refine_expr_type(expression: Expr, expected: Type) -> None:
@@ -487,6 +489,7 @@ class TypeChecker:
             self._require_same(symbol.type, self._expr(statement.value, env, symbol.type), statement.span)
             self._refine_expr_type(statement.value, symbol.type)
             symbol.moved = False
+            symbol.moved_fields = frozenset()
         elif isinstance(statement, DerefAssignStmt):
             target_type = self._expr(statement.target, env)
             if target_type.name != "MutRef" or len(target_type.args) != 1:
@@ -496,7 +499,7 @@ class TypeChecker:
             self._require_same(target_type.args[0], self._expr(statement.value, env), statement.span)
         elif isinstance(statement, FieldAssignStmt):
             target_expr = statement.target.target
-            target_type = self._expr(target_expr, env)
+            target_type = self._expr(target_expr, env, projection=True)
             if target_type.name == "Ref":
                 raise LanFlowError("cannot assign through immutable reference", statement.span)
             cur = target_expr
@@ -510,7 +513,7 @@ class TypeChecker:
                     break
                 cur = cur.target if isinstance(cur, FieldExpr) else cur.collection
             if not via_mut_ref:
-                root_type = self._expr(cur, env)
+                root_type = self._expr(cur, env, projection=True)
                 if root_type.name == "Ref":
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
                 if isinstance(cur, DerefExpr):
@@ -525,13 +528,15 @@ class TypeChecker:
                     symbol = self._symbol(cur.name, env, statement.span)
                     if not symbol.mutable:
                         raise LanFlowError(f"cannot assign to field of immutable binding {cur.name}", statement.span)
-            field_type = self._expr(statement.target, env)
+            field_type = self._expr(statement.target, env, projection=True)
             val_type = self._expr(statement.value, env, field_type)
             if field_type in UINT_TYPES and val_type == INT:
                 statement.value = self._checked_unsigned(statement.value, field_type)
                 val_type = field_type
             self._require_same(field_type, val_type, statement.span)
             self._refine_expr_type(statement.value, field_type)
+            if isinstance(target_expr, NameExpr):
+                env[target_expr.name].moved_fields -= {statement.target.field_name}
         elif isinstance(statement, IndexAssignStmt):
             collection_type = self._expr(statement.target.collection, env)
             if collection_type == PY_VALUE:
@@ -703,7 +708,8 @@ class TypeChecker:
         cast.inferred_type = target
         return cast
 
-    def _expr(self, expression: Expr, env: dict[str, Symbol], expected: Type | None = None) -> Type:
+    def _expr(self, expression: Expr, env: dict[str, Symbol], expected: Type | None = None,
+              *, projection: bool = False) -> Type:
         if (expected in UINT_TYPES and isinstance(expression, UnaryExpr)
                 and expression.operator == "-" and isinstance(expression.operand, IntLiteral)):
             raise LanFlowError(f"integer literal out of range for {expected.name}", expression.span)
@@ -724,11 +730,11 @@ class TypeChecker:
                     self._require_same(ty, self._expr(item, env, ty), item.span)
             result = expected
         else:
-            result = self._expr_inner(expression, env)
+            result = self._expr_inner(expression, env, projection=projection)
         expression.inferred_type = result
         return result
 
-    def _expr_inner(self, expression: Expr, env: dict[str, Symbol]) -> Type:
+    def _expr_inner(self, expression: Expr, env: dict[str, Symbol], *, projection=False) -> Type:
         if isinstance(expression, IntLiteral):
             return INT
         if isinstance(expression, FloatLiteral):
@@ -831,10 +837,16 @@ class TypeChecker:
             symbol = self._symbol(expression.name, env, expression.span)
             if symbol.moved:
                 raise LanFlowError(f"use of moved binding {expression.name}", expression.span)
+            if symbol.moved_fields and not projection:
+                raise LanFlowError(f"use of partially moved binding {expression.name}", expression.span)
             return symbol.type
         if isinstance(expression, BorrowExpr):
             inner = self._expr(expression.operand, env)
             if expression.mutable:
+                if isinstance(expression.operand, DerefExpr):
+                    if expression.operand.operand.inferred_type.name != "MutRef":
+                        raise LanFlowError("cannot mutably reborrow immutable reference", expression.span)
+                    return Type("MutRef", (inner,))
                 if not isinstance(expression.operand, (NameExpr, FieldExpr, IndexExpr)):
                     raise LanFlowError("cannot mutably borrow a temporary value", expression.span)
                 root = expression.operand
@@ -943,7 +955,11 @@ class TypeChecker:
                 if variant.payload_types:
                     raise LanFlowError(f"enum variant {enum.name}.{variant.name} requires constructor arguments", expression.span)
                 return Type(enum.name, tuple(ANY for _ in enum.type_params)) if enum.type_params else Type(enum.name)
-            record_type = self._expr(expression.target, env)
+            record_type = self._expr(expression.target, env, projection=True)
+            if not projection and isinstance(expression.target, NameExpr):
+                owner = expression.target.name
+                if expression.field_name in env[owner].moved_fields:
+                    raise LanFlowError(f"use of moved field {owner}.{expression.field_name}", expression.span)
             if record_type.name in {"Ref", "MutRef"} and len(record_type.args) == 1:
                 record_type = record_type.args[0]
             if record_type == PY_VALUE:
@@ -1286,11 +1302,12 @@ class TypeChecker:
                 if inner.name in {"Option", "Result"} and inner.args:
                     return inner.args[0]
                 return ANY
-            if name == "send" and isinstance(expression.arguments[1], NameExpr):
-                symbol = self._symbol(expression.arguments[1].name, env, expression.arguments[1].span)
-                if not symbol.mutable and symbol.type.name not in {"Array", "Text"}:
-                    pass
-                symbol.moved = True
+            if name == "send":
+                sent = expression.arguments[1]
+                if isinstance(sent, NameExpr):
+                    self._symbol(sent.name, env, sent.span).moved = True
+                elif isinstance(sent, FieldExpr) and isinstance(sent.target, NameExpr) and sent.target.name in env:
+                    env[sent.target.name].moved_fields |= {sent.field_name}
             return signature.result
         fn = self.functions.get(name)
         if fn is None and name in env:

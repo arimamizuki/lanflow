@@ -885,6 +885,8 @@ class Lowerer:
         return val, (self._cur_block or block)
 
     def _emit_borrow_place(self, operand, mode: str) -> str:
+        if isinstance(operand, DerefExpr):
+            return self._expr(operand.operand, self._cur_block)
         if isinstance(operand, NameExpr):
             op, args = "borrow.var", (self._expr(operand, self._cur_block), mode)
         elif isinstance(operand, FieldExpr):

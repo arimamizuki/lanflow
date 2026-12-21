@@ -63,23 +63,35 @@ class Borrowck:
         name = name or fn.name
         active: dict[str, list[_Borrow]] = {}
         facts.function_borrows[name] = []
-        params = {p.name for p in fn.params}
+        # Values passed by copy live in this frame. Only the referent of a
+        # reference parameter can outlive the frame.
+        params = {p.name for p in fn.params if self._resolve_type_name(p.type_name) in {"Ref", "MutRef"}}
         ret_resolved = self._resolve_type_name(fn.return_type)
         self._block(fn.body, active, facts.function_borrows[name], facts,
                     fn.name, ret_resolved, params)
 
     def _block(self, block: Block, active, records, facts, fn_name,
-               return_name=None, params=None):
-        statements = block.statements
-        for index, stmt in enumerate(statements):
-            future = set()
-            for later in statements[index:]:
-                future.update(self._names(later))
+               return_name=None, params=None, live_out=frozenset()):
+        uses = [self._names(stmt) for stmt in block.statements]
+        last = {name: i for i, names in enumerate(uses) for name in names}
+        retained = set(live_out)
+        for index, stmt in enumerate(block.statements):
+            if isinstance(stmt, DeferStmt):
+                retained.update(uses[index])
+            after = retained | {name for name in active if last.get(name, -1) > index}
+            future = after | uses[index]
+            # A reborrow keeps its parent loan alive up to the last use.
+            pending = list(future & active.keys())
+            while pending:
+                for loan in active[pending.pop()]:
+                    if loan.owner in active and loan.owner not in future:
+                        future.add(loan.owner)
+                        pending.append(loan.owner)
             for ref in list(active):
                 if ref not in future:
                     del active[ref]
             self._statement(stmt, active, records, facts, fn_name, return_name,
-                            params or set())
+                            params or set(), after)
 
     def _register_derived_borrows(self, ref_name: str, expr, params, active, records, facts, replace: bool = False) -> bool:
         origins = self._extract_borrow_origins(expr, active, params)
@@ -102,6 +114,9 @@ class Borrowck:
             return [(b.owner, b.path, b.mutable, b.origin_local, expr.span)
                     for _, b in self._captured_borrows(expr, active)]
         if isinstance(expr, BorrowExpr):
+            if isinstance(expr.operand, DerefExpr) and isinstance(expr.operand.operand, NameExpr):
+                ref = expr.operand.operand.name
+                return [(ref, (), expr.mutable, ref not in params, expr.span)]
             owner, path = self._place(expr.operand, active)
             eff_owner = owner or f"<temp@{expr.span.line}:{expr.span.column}>"
             return [(eff_owner, path if owner else (), expr.mutable, (owner is None) or (owner not in params), expr.span)]
@@ -142,7 +157,7 @@ class Borrowck:
             self._violate(facts, f"cannot capture borrowed binding {ref} in {kind}", node.span)
             break
 
-    def _statement(self, stmt, active, records, facts, fn_name, return_name, params):
+    def _statement(self, stmt, active, records, facts, fn_name, return_name, params, live_out):
         if isinstance(stmt, SpawnStmt):
             self._check_thread_captures(stmt, active, facts, "spawn")
         if isinstance(stmt, LetStmt):
@@ -155,6 +170,8 @@ class Borrowck:
             self._register_derived_borrows(stmt.name, stmt.value, params, active, records, facts, replace=True)
             return
         if isinstance(stmt, DerefAssignStmt):
+            if isinstance(stmt.target, NameExpr):
+                self._check_direct_owner(stmt.target.name, active, stmt.span, facts, "write")
             self._check_expr(stmt.target, active, facts)
             if isinstance(stmt.target, NameExpr) and stmt.target.name in active:
                 if any(not b.mutable for b in active[stmt.target.name]):
@@ -197,10 +214,23 @@ class Borrowck:
             return
         for cond_expr in self._stmt_header_exprs(stmt):
             self._check_expr(cond_expr, active, facts)
+        if isinstance(stmt, (WhileStmt, DoWhileStmt, ForStmt)):
+            live_out = live_out | (self._names(stmt) & active.keys())
+        exits = []
         for child in self._child_blocks(stmt):
-            snapshot = dict(active)
-            self._block(child, active, records, facts, fn_name, return_name, params)
-            active.clear(); active.update(snapshot)
+            branch = {key: list(entries) for key, entries in active.items()}
+            self._block(child, branch, records, facts, fn_name, return_name, params, live_out)
+            exits.append(branch)
+        if isinstance(stmt, IfStmt):
+            if not stmt.else_block:
+                exits.append(dict(active))
+            for name in active.keys() & live_out:
+                merged = []
+                for branch in exits:
+                    for loan in branch.get(name, []):
+                        if loan not in merged:
+                            merged.append(loan)
+                active[name] = merged
 
     def _check_return_escape(self, expr, active, params, return_name, facts):
         if isinstance(expr, LambdaExpr):
@@ -251,6 +281,9 @@ class Borrowck:
         if isinstance(expr, CallExpr) and isinstance(expr.callee, NameExpr) and expr.callee.name == "send" and len(expr.arguments) >= 2:
             if isinstance(expr.arguments[1], NameExpr):
                 self._check_direct_owner(expr.arguments[1].name, active, expr.arguments[1].span, facts, "move")
+            elif isinstance(expr.arguments[1], FieldExpr):
+                owner, path = self._place(expr.arguments[1], active)
+                self._check_direct_place(owner, path, active, expr.arguments[1].span, facts, "move")
 
     def _iter_active(self, active):
         for entries in active.values():
@@ -287,8 +320,6 @@ class Borrowck:
                 self._check_expr(expr.operand, active, facts)
             return
         if isinstance(expr, DerefExpr):
-            if isinstance(expr.operand, NameExpr) and expr.operand.name in active:
-                return
             self._check_expr(expr.operand, active, facts)
             return
         if isinstance(expr, FieldExpr):
@@ -310,11 +341,13 @@ class Borrowck:
             temp_records: list[tuple[str, str, bool]] = []
             for idx, arg in enumerate(expr.arguments):
                 origins = self._extract_borrow_origins(arg, active, set())
-                if getattr(expr, "async_call", False) and (
-                    origins or getattr(getattr(arg, "inferred_type", None), "name", None) in {"Ref", "MutRef"}
-                ):
-                    self._violate(facts, "cannot pass borrowed value to async call", arg.span)
-                    return
+                if origins or getattr(getattr(arg, "inferred_type", None), "name", None) in {"Ref", "MutRef"}:
+                    if getattr(expr, "async_call", False):
+                        self._violate(facts, "cannot pass borrowed value to async call", arg.span)
+                        return
+                    if idx == 1 and isinstance(expr.callee, NameExpr) and expr.callee.name == "send":
+                        self._violate(facts, "cannot send borrowed value", arg.span)
+                        return
                 if origins:
                     self._check_expr(arg, temp_active, facts, allow_borrow=True)
                     for owner, path, is_mut, _, span in origins:
@@ -387,15 +420,16 @@ class Borrowck:
 
     def _walk(self, node):
         yield node
+        if isinstance(node, (tuple, list)):
+            for item in node:
+                yield from self._walk(item)
+            return
         if is_dataclass(node):
             for item in fields(node):
                 if item.name in {"span", "inferred_type", "name"}:
                     continue
                 value = getattr(node, item.name)
-                if isinstance(value, (list, tuple)):
-                    for entry in value:
-                        if is_dataclass(entry): yield from self._walk(entry)
-                elif is_dataclass(value):
+                if isinstance(value, (list, tuple)) or is_dataclass(value):
                     yield from self._walk(value)
 
     def _expr_children(self, expr):

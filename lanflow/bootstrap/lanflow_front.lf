@@ -1240,11 +1240,28 @@ fn indexType(c: Checker, n: Int32) -> Text {
     }
     return reject(c, "indexing expects Array<T>, Tuple<...>, or Map<K,V>")
 }
+// Projected moves participate in the same branch snapshots as whole moves.
+fn movedFields(c: Checker, key: Text, clear: Bool) -> Bool {
+    let prefix = "parts:" + key + ":"
+    for i in 0..number(c,prefix) {
+        let moved = "moved" + fact(c,prefix+int_to_text(i))
+        if clear { mark(c,moved,0) }
+        else if number(c,moved) != 0 { return true }
+    }
+    return false
+}
 fn memberType(c: Checker, n: Int32) -> Text {
     let obj = child(c, n, 1)
     let field = atom(c, n, 2)
     if tag(c, obj) == "NameExpr" && number(c, "enum:" + atom(c, obj, 1)) != 0 {
         return variantType(c, atom(c, obj, 1), field, 0)
+    }
+    if tag(c,obj) == "NameExpr" {
+        let name = atom(c,obj,1)
+        mark(c,"projection:"+int_to_text(obj),1)
+        if number(c,"moved"+lookup(c,name)+"."+field) != 0 && number(c,"store:"+int_to_text(n)) == 0 {
+            return reject(c,"use of moved field "+name+"."+field)
+        }
     }
     let ty = targetType(inferNode(c, obj, ""))
     if ty == "PyValue" { requireEffect(c, "ffi") return ty }
@@ -1375,6 +1392,9 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
         if key == "" { return reject(c, "unknown binding " + word) }
         mark(c, "use:" + int_to_text(n), number(c, "scope:" + key))
         if number(c, "moved" + key) != 0 { return reject(c, "use of moved binding " + word) }
+        if number(c,"parts:"+key+":") != 0 && number(c,"projection:"+int_to_text(n)) == 0 && movedFields(c,key,false) {
+            return reject(c,"use of partially moved binding "+word)
+        }
         return fact(c, key)
     }
     if kind == "BinaryExpr" { return binaryType(c, n) }
@@ -1476,6 +1496,10 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
     }
     if kind == "BorrowExpr" {
         if c.words[b] == "true" {
+            if tag(c,a) == "DerefExpr" {
+                if baseType(inferred(c,child(c,a,1))) != "MutRef" { return reject(c,"cannot mutably reborrow immutable reference") }
+                return applied("MutRef",ty)
+            }
             let root = rootNode(c, a)
             if tag(c, root) != "NameExpr" { return reject(c, "cannot mutably borrow a temporary value") }
             let name = atom(c, root, 1)
@@ -1555,9 +1579,23 @@ fn simpleCall(c: Checker, name: Text, sig: Text, args: Int32) -> Text {
         if name == "send" || name == "atomic_store" || name == "mutex_set" { requireType(c, inner, second) }
     }
     let sent = child(c, args, 1)
+    if name == "send" && isRef(second) { return reject(c,"cannot send borrowed value") }
     if name == "send" && tag(c, sent) == "NameExpr" {
         let key = lookup(c, atom(c, sent, 1))
         moveKey(c, key)
+    }
+    if name == "send" && tag(c,sent) == "FieldExpr" && tag(c,child(c,sent,1)) == "NameExpr" {
+        let key = lookup(c,atom(c,child(c,sent,1),1))
+        if key != "" {
+            let part = key + "." + atom(c,sent,2)
+            if number(c,"tracked"+part) == 0 {
+                let prefix = "parts:"+key+":"
+                let partCount = number(c,prefix)
+                save(c,prefix+int_to_text(partCount),part)
+                mark(c,prefix,partCount+1)
+            }
+            moveKey(c,part)
+        }
     }
     return typeArg(sig, count)
 }
@@ -1861,6 +1899,10 @@ fn captures(c: Checker, n: Int32, prefix: Text, collect: Bool) -> Unit {
 }
 fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
     let obj = child(c, target, 1)
+    if field && tag(c,obj) == "NameExpr" {
+        mark(c,"projection:"+int_to_text(obj),1)
+        mark(c,"store:"+int_to_text(target),1)
+    }
     let ty = inferNode(c, obj, "")
     let base = baseType(ty)
     if !field && ty == "PyValue" {
@@ -1901,6 +1943,9 @@ fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
     }
     let want = inferNode(c, target, "")
     var got = inferNode(c, value, want)
+    if field && tag(c,obj) == "NameExpr" {
+        mark(c,"moved"+lookup(c,atom(c,obj,1))+"."+atom(c,target,2),0)
+    }
     if unsignedType(want) && got == "Int32" {
         if tag(c, value) == "IntLiteral" && !fitsUnsigned(atom(c, value, 1), want) { reject(c, "integer literal out of range for " + want) }
         got = want
@@ -1979,6 +2024,7 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
         if number(c, "var" + key) == 0 { reject(c, "cannot assign to immutable binding " + name) }
         requireType(c, fact(c, key), inferNode(c, b, fact(c,key)))
         mark(c, "moved" + key, 0)
+        movedFields(c,key,true)
     } else if kind == "DerefAssignStmt" {
         let raw = inferNode(c, a, "")
         if baseType(raw) == "Ref" { reject(c, "cannot assign through immutable reference") }
@@ -2433,6 +2479,9 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
     let b = child(c, n, 2)
     if kind == "LambdaExpr" { return captureLoans(c,l,n,acc,"") }
     if kind == "BorrowExpr" {
+        if tag(c,a) == "DerefExpr" && tag(c,child(c,a,1)) == "NameExpr" {
+            return loanAdd(out,"",atom(c,child(c,a,1),1),"",force || c.words[b] == "true")
+        }
         var p = placeOf(c, l, a, true)
         if p.owner == "" { p.owner = "#" + int_to_text(n) p.path = "" }
         return loanAdd(out, "", p.owner, p.path, force || c.words[b] == "true")
@@ -2520,7 +2569,10 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
         if kind == "NameExpr" { loanAccess(c, l, c.words[a], "", "read") return }
         if kind == "BorrowExpr" && allow { return }
         if kind == "DerefExpr" || kind == "FieldExpr" {
-            if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 { return }
+            if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 {
+                loanAccess(c,l,atom(c,a,1),"","read")
+                return
+            }
             if kind == "FieldExpr" {
                 let p = placeOf(c, l, n, true)
                 if p.owner != "" { loanAccess(c, l, p.owner, p.path, "read") return }
@@ -2534,6 +2586,10 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
                 var empty = l
                 empty.head = 0
                 let list = origins(c, l, arg, empty, false)
+                if list.head != 0 && tag(c,a) == "NameExpr" && atom(c,a,1) == "send" && arg == child(c,b,1) {
+                    reject(c,"cannot send borrowed value")
+                    return
+                }
                 if list.head != 0 && number(c,"async.args:"+int_to_text(b)) != 0 {
                     reject(c,"cannot pass borrowed value to async call")
                     return
@@ -2543,8 +2599,12 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
                 arg = sibling(c, arg)
             }
             let value = child(c, b, 1)
-            if tag(c, a) == "NameExpr" && atom(c, a, 1) == "send" && tag(c, value) == "NameExpr" {
-                loanAccess(c, temp, atom(c, value, 1), "", "move")
+            if tag(c, a) == "NameExpr" && atom(c, a, 1) == "send" {
+                if tag(c,value) == "NameExpr" { loanAccess(c,temp,atom(c,value,1),"","move") }
+                if tag(c,value) == "FieldExpr" {
+                    let p = placeOf(c,temp,value,true)
+                    loanAccess(c,temp,p.owner,p.path,"move")
+                }
             }
             return
         }
@@ -2567,12 +2627,35 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
     while k != 0 { loanExpr(c, l, k, false, escape) k = sibling(c, k) }
 }
 
-fn loanStatement(c: Checker, l: Loans, n: Int32) -> Loans {
+// Keep origins from either branch for a binding which survives the join.
+// The same loan can be present on both exits.
+fn joinLoans(initial: Loans, left: Loans, right: Loans) -> Loans {
+    var joined = initial
+    joined.head = 0
+    for head in [left.head, right.head] {
+        var i = head
+        while i != 0 {
+            let name = initial.refs[i]
+            if loanFind(initial,name) != 0 {
+                var prior = joined.head
+                while prior != 0 {
+                    let same = joined.refs[prior] == name && joined.roots[prior] == initial.roots[i]
+                    if same && joined.paths[prior] == initial.paths[i] && joined.exclusive[prior] == initial.exclusive[i] { break }
+                    prior = joined.next[prior]
+                }
+                if prior == 0 { joined = loanAdd(joined,name,initial.roots[i],initial.paths[i],initial.exclusive[i]) }
+            }
+            i = initial.next[i]
+        }
+    }
+    return joined
+}
+fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
     let kind = tag(c, n)
     let a = child(c, n, 1)
     let b = child(c, n, 2)
     let d = child(c, n, 3)
-    if kind == "ParallelForStmt" { return loanStatement(c, l, b) }
+    if kind == "ParallelForStmt" { return loanStatement(c, l, b, live) }
     if kind == "SpawnStmt" { captureLoans(c,l,n,l,"spawn") }
     if kind == "LetStmt" || kind == "AssignStmt" {
         var value = d
@@ -2589,6 +2672,7 @@ fn loanStatement(c: Checker, l: Loans, n: Int32) -> Loans {
     if kind == "ReturnStmt" { loanExpr(c, l, a, false, true) }
     if kind == "ReturnStmt" || kind == "ExprStmt" { loanExpr(c, l, a, false, false) }
     if kind == "DerefAssignStmt" {
+        if tag(c,a) == "NameExpr" { loanAccess(c,l,atom(c,a,1),"","write") }
         loanExpr(c, l, a, false, false)
         if tag(c, a) == "NameExpr" {
             var i = l.head
@@ -2611,35 +2695,65 @@ fn loanStatement(c: Checker, l: Loans, n: Int32) -> Loans {
     }
     if kind == "WhileStmt" || kind == "IfStmt" || kind == "MatchStmt" { loanExpr(c, l, a, false, false) }
     if kind == "ForStmt" || kind == "DoWhileStmt" { loanExpr(c, l, b, false, false) }
+    if kind == "IfStmt" {
+        let left = loanBlock(c,l,b,live,c.jump[n])
+        var right = l
+        if tag(c,d) == "Block" { right = loanBlock(c,l,d,live,c.jump[n]) }
+        return joinLoans(l,left,right)
+    }
     if kind == "MatchStmt" || kind == "SelectStmt" {
         var arms = b
         var index = 2
         if kind == "SelectStmt" { arms = a index = 3 }
         var arm = child(c, arms, 0)
         while arm != 0 {
-            loanBlock(c, l, child(c, arm, index))
+            loanBlock(c, l, child(c, arm, index),live,c.jump[n])
             arm = sibling(c, arm)
         }
     }
+    var after = c.jump[n]
+    if kind == "WhileStmt" || kind == "DoWhileStmt" || kind == "ForStmt" { after = n }
     for i in 1..4 {
         let body = child(c, n, i)
-        if tag(c, body) == "Block" { loanBlock(c, l, body) }
+        if tag(c, body) == "Block" { loanBlock(c, l, body,live,after) }
     }
     return l
 }
-fn loanBlock(c: Checker, initial: Loans, body: Int32) -> Unit {
+fn loanBlock(c: Checker, initial: Loans, body: Int32, parent: Text, after: Int32) -> Loans {
     // Last-use indices let each block retire loans before its next statement.
     let prefix = "last" + int_to_text(body) + ":"
     for i in body..c.jump[body] {
         if c.words[i] == "NameExpr" && c.words[i - 1] == "(" { mark(c, prefix + c.words[i + 1], i) }
     }
+    var prior = initial.head
+    while prior != 0 {
+        let name = initial.refs[prior]
+        if number(c,parent+name) >= after { mark(c,prefix+name,c.jump[body]) }
+        prior = initial.next[prior]
+    }
     var l = initial
     var n = child(c, child(c, body, 1), 0)
     while n != 0 && c.facts["!"] == "" {
-        if l.head != 0 { l = loanFilter(c, l, "", prefix, n) }
-        l = loanStatement(c, l, n)
+        if tag(c,n) == "DeferStmt" {
+            for j in n..c.jump[n] {
+                if c.words[j] == "NameExpr" && c.words[j-1] == "(" { mark(c,prefix+c.words[j+1],c.jump[body]) }
+            }
+        }
+        if l.head != 0 {
+            // A child reference keeps its parent alive during the reborrow.
+            var entry = l.head
+            while entry != 0 {
+                let owner = l.roots[entry]
+                let end = number(c,prefix+l.refs[entry])
+                if loanFind(l,owner) != 0 && end > number(c,prefix+owner) { mark(c,prefix+owner,end) }
+                entry = l.next[entry]
+            }
+            l = loanFilter(c, l, "", prefix, n)
+        }
+        l = loanStatement(c, l, n, prefix)
         n = sibling(c, n)
     }
+    return l
 }
 fn loanFunction(c: Checker, n: Int32) -> Unit {
     var body = child(c, n, 4)
@@ -2651,10 +2765,10 @@ fn loanFunction(c: Checker, n: Int32) -> Unit {
         if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
             var p = child(c, params, 0)
             while p != 0 {
-                mark(c, "param" + int_to_text(params) + ":" + atom(c, p, 1), 1)
+                if isRef(typeAt(c,p,2)) { mark(c, "param" + int_to_text(params) + ":" + atom(c, p, 1), 1) }
                 p = sibling(c, p)
             }
-            loanBlock(c, emptyLoans(params, returnsRef), body)
+            loanBlock(c, emptyLoans(params, returnsRef), body,"",0)
             return
         }
     }

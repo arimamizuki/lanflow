@@ -179,5 +179,15 @@
     "name": "reborrow_shared_to_mut",
     "source": "fn main() -> Int32 { let x = 1 let p = &x let q = &mut *p\n*q = 42\nreturn *q }\n",
     "expected": "cannot mutably reborrow immutable reference"
+  },
+  {
+    "name": "partial_move_branch",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 {\n    let q: Channel<Int32> = channel(1)\n    let pair = Pair { a: 40, b: 2 }\n    if true { send(q,pair.a) }\n    return pair.a\n}\n",
+    "expected": "use of moved field pair.a"
+  },
+  {
+    "name": "reborrow_blocks_original",
+    "source": "fn main() -> Int32 {\n    var x = 40\n    let p = &mut x\n    let q = &*p\n    x = 2\n    return *q\n}\n",
+    "expected": "cannot write borrowed binding x"
   }
 ]

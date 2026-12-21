@@ -278,5 +278,17 @@
     "source": "fn main() -> Int32 { var x = 40 let p = &mut x let q = &mut *p\n*q = 42\nreturn *p }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "send_field_restore",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 {\n    let q: Channel<Int32> = channel(1)\n    var pair = Pair { a: 40, b: 2 }\n    send(q,pair.a)\n    pair.a = recv(q)\n    let copy = pair\n    close(q)\n    return copy.a + copy.b\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "reference_passthrough",
+    "source": "fn pass(p: &Int32) -> &Int32 { return p }\nfn main() -> Int32 { let n = 42 return *pass(&n) }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]
