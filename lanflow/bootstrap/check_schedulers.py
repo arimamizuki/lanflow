@@ -39,7 +39,7 @@ def check(row, cc, build, out, name, flags, ir, repeat):
     command(row, "compile", [*options, *THREADS, "-c", HERE / "llvm_runtime.c", "-o", runtime], out)
     row["sha256"] = digest(runtime)
     exe = out / ("coverage-" + name + EXE)
-    command(row, "probe", [*options, HERE / "runtime_coverage.c", *SYSTEM, "-o", exe], out)
+    command(row, "coverage_cc", [*options, HERE / "runtime_coverage.c", *SYSTEM, "-o", exe], out)
     command(row, "coverage", [exe], out, timeout=25)
     if not re.fullmatch(r"ranges=56 before=\d+ after=\d+ rss=\d+ peak=\d+\n", row["coverage"]["stdout"]):
         raise RuntimeError(row["coverage"])

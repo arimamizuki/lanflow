@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="754" viewBox="0 0 1120 754">
+<rect width="1120" height="754" fill="#f7f9fc"/>
+<g font-family="Segoe UI,Arial,sans-serif" fill="#142e48">
+<text x="32" y="39" font-size="27" font-weight="700" text-anchor="start">LanFlow   /   Parallel runtime</text>
+<text x="1088" y="37" font-size="18" font-weight="400" text-anchor="end">Linux guest · 3 vCPUs</text>
+<path d="M42 74 h30" stroke="#24445d" stroke-width="4"/>
+<text x="80" y="79" font-size="15" font-weight="400" text-anchor="start">native</text>
+<path d="M212 74 h30" stroke="#08857b" stroke-width="4"/>
+<text x="250" y="79" font-size="15" font-weight="400" text-anchor="start">pool</text>
+<path d="M382 74 h30" stroke="#e06b36" stroke-width="4"/>
+<text x="420" y="79" font-size="15" font-weight="400" text-anchor="start">chunks</text>
+<path d="M552 74 h30" stroke="#6e54ba" stroke-width="4"/>
+<text x="590" y="79" font-size="15" font-weight="400" text-anchor="start">steal</text>
+<path d="M722 74 h30" stroke="#2678bf" stroke-width="4"/>
+<text x="760" y="79" font-size="15" font-weight="400" text-anchor="start">word</text>
+<path d="M892 74 h30" stroke="#af3d68" stroke-width="4"/>
+<text x="930" y="79" font-size="15" font-weight="400" text-anchor="start">poolword</text>
+<rect x="26" y="103" width="528" height="285" rx="10" fill="#fff" stroke="#dee6ef"/>
+<text x="44" y="132" font-size="17" font-weight="650" text-anchor="start">Uniform compute</text>
+<text x="535" y="132" font-size="14" font-weight="400" text-anchor="end">median · ms</text>
+<text x="81" y="342.0" font-size="12" font-weight="400" text-anchor="end">0</text>
+<path d="M90 338.0 h443" stroke="#e8edf4"/>
+<text x="81" y="297.0" font-size="12" font-weight="400" text-anchor="end">8</text>
+<path d="M90 293.0 h443" stroke="#e8edf4"/>
+<text x="81" y="252.0" font-size="12" font-weight="400" text-anchor="end">16</text>
+<path d="M90 248.0 h443" stroke="#e8edf4"/>
+<text x="81" y="207.0" font-size="12" font-weight="400" text-anchor="end">24</text>
+<path d="M90 203.0 h443" stroke="#e8edf4"/>
+<text x="81" y="162.0" font-size="12" font-weight="400" text-anchor="end">32</text>
+<path d="M90 158.0 h443" stroke="#e8edf4"/>
+<text x="91.0" y="358" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="153.71428571428572" y="358" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="216.42857142857144" y="358" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="279.1428571428571" y="358" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="530.0" y="358" font-size="13" font-weight="400" text-anchor="middle">8</text>
+<text x="314" y="378" font-size="12" font-weight="400" text-anchor="middle">workers</text>
+<polyline fill="none" stroke="#24445d" stroke-width="2.3" points="91.00,184.67 153.71,258.41 216.43,281.31 279.14,275.46 530.00,279.75"/>
+<circle cx="91.00" cy="184.67" r="3.3" fill="#24445d"><title>native, 1 workers, 27.26 ms</title></circle>
+<circle cx="153.71" cy="258.41" r="3.3" fill="#24445d"><title>native, 2 workers, 14.15 ms</title></circle>
+<circle cx="216.43" cy="281.31" r="3.3" fill="#24445d"><title>native, 3 workers, 10.08 ms</title></circle>
+<circle cx="279.14" cy="275.46" r="3.3" fill="#24445d"><title>native, 4 workers, 11.12 ms</title></circle>
+<circle cx="530.00" cy="279.75" r="3.3" fill="#24445d"><title>native, 8 workers, 10.35 ms</title></circle>
+<polyline fill="none" stroke="#08857b" stroke-width="2.3" points="91.00,186.75 153.71,258.43 216.43,282.45 279.14,272.62 530.00,275.29"/>
+<circle cx="91.00" cy="186.75" r="3.3" fill="#08857b"><title>pool, 1 workers, 26.89 ms</title></circle>
+<circle cx="153.71" cy="258.43" r="3.3" fill="#08857b"><title>pool, 2 workers, 14.15 ms</title></circle>
+<circle cx="216.43" cy="282.45" r="3.3" fill="#08857b"><title>pool, 3 workers, 9.875 ms</title></circle>
+<circle cx="279.14" cy="272.62" r="3.3" fill="#08857b"><title>pool, 4 workers, 11.62 ms</title></circle>
+<circle cx="530.00" cy="275.29" r="3.3" fill="#08857b"><title>pool, 8 workers, 11.15 ms</title></circle>
+<polyline fill="none" stroke="#e06b36" stroke-width="2.3" points="91.00,182.81 153.71,259.32 216.43,286.20 279.14,284.80 530.00,282.97"/>
+<circle cx="91.00" cy="182.81" r="3.3" fill="#e06b36"><title>chunks, 1 workers, 27.59 ms</title></circle>
+<circle cx="153.71" cy="259.32" r="3.3" fill="#e06b36"><title>chunks, 2 workers, 13.99 ms</title></circle>
+<circle cx="216.43" cy="286.20" r="3.3" fill="#e06b36"><title>chunks, 3 workers, 9.209 ms</title></circle>
+<circle cx="279.14" cy="284.80" r="3.3" fill="#e06b36"><title>chunks, 4 workers, 9.457 ms</title></circle>
+<circle cx="530.00" cy="282.97" r="3.3" fill="#e06b36"><title>chunks, 8 workers, 9.784 ms</title></circle>
+<polyline fill="none" stroke="#6e54ba" stroke-width="2.3" points="91.00,182.92 153.71,259.85 216.43,284.69 279.14,283.63 530.00,282.85"/>
+<circle cx="91.00" cy="182.92" r="3.3" fill="#6e54ba"><title>steal, 1 workers, 27.57 ms</title></circle>
+<circle cx="153.71" cy="259.85" r="3.3" fill="#6e54ba"><title>steal, 2 workers, 13.89 ms</title></circle>
+<circle cx="216.43" cy="284.69" r="3.3" fill="#6e54ba"><title>steal, 3 workers, 9.477 ms</title></circle>
+<circle cx="279.14" cy="283.63" r="3.3" fill="#6e54ba"><title>steal, 4 workers, 9.666 ms</title></circle>
+<circle cx="530.00" cy="282.85" r="3.3" fill="#6e54ba"><title>steal, 8 workers, 9.804 ms</title></circle>
+<polyline fill="none" stroke="#2678bf" stroke-width="2.3" points="91.00,180.24 153.71,259.65 216.43,283.03 279.14,275.20 530.00,278.83"/>
+<circle cx="91.00" cy="180.24" r="3.3" fill="#2678bf"><title>word, 1 workers, 28.05 ms</title></circle>
+<circle cx="153.71" cy="259.65" r="3.3" fill="#2678bf"><title>word, 2 workers, 13.93 ms</title></circle>
+<circle cx="216.43" cy="283.03" r="3.3" fill="#2678bf"><title>word, 3 workers, 9.773 ms</title></circle>
+<circle cx="279.14" cy="275.20" r="3.3" fill="#2678bf"><title>word, 4 workers, 11.16 ms</title></circle>
+<circle cx="530.00" cy="278.83" r="3.3" fill="#2678bf"><title>word, 8 workers, 10.52 ms</title></circle>
+<polyline fill="none" stroke="#af3d68" stroke-width="2.3" points="91.00,183.53 153.71,260.47 216.43,284.50 279.14,275.82 530.00,276.56"/>
+<circle cx="91.00" cy="183.53" r="3.3" fill="#af3d68"><title>poolword, 1 workers, 27.46 ms</title></circle>
+<circle cx="153.71" cy="260.47" r="3.3" fill="#af3d68"><title>poolword, 2 workers, 13.78 ms</title></circle>
+<circle cx="216.43" cy="284.50" r="3.3" fill="#af3d68"><title>poolword, 3 workers, 9.512 ms</title></circle>
+<circle cx="279.14" cy="275.82" r="3.3" fill="#af3d68"><title>poolword, 4 workers, 11.05 ms</title></circle>
+<circle cx="530.00" cy="276.56" r="3.3" fill="#af3d68"><title>poolword, 8 workers, 10.92 ms</title></circle>
+<rect x="566" y="103" width="528" height="285" rx="10" fill="#fff" stroke="#dee6ef"/>
+<text x="584" y="132" font-size="17" font-weight="650" text-anchor="start">Uneven compute</text>
+<text x="1075" y="132" font-size="14" font-weight="400" text-anchor="end">median · ms</text>
+<text x="621" y="342.0" font-size="12" font-weight="400" text-anchor="end">0</text>
+<path d="M630 338.0 h443" stroke="#e8edf4"/>
+<text x="621" y="297.0" font-size="12" font-weight="400" text-anchor="end">8</text>
+<path d="M630 293.0 h443" stroke="#e8edf4"/>
+<text x="621" y="252.0" font-size="12" font-weight="400" text-anchor="end">16</text>
+<path d="M630 248.0 h443" stroke="#e8edf4"/>
+<text x="621" y="207.0" font-size="12" font-weight="400" text-anchor="end">24</text>
+<path d="M630 203.0 h443" stroke="#e8edf4"/>
+<text x="621" y="162.0" font-size="12" font-weight="400" text-anchor="end">32</text>
+<path d="M630 158.0 h443" stroke="#e8edf4"/>
+<text x="631.0" y="358" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="693.7142857142857" y="358" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="756.4285714285714" y="358" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="819.1428571428571" y="358" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="1070.0" y="358" font-size="13" font-weight="400" text-anchor="middle">8</text>
+<text x="854" y="378" font-size="12" font-weight="400" text-anchor="middle">workers</text>
+<polyline fill="none" stroke="#24445d" stroke-width="2.3" points="631.00,182.12 693.71,191.13 756.43,192.19 819.14,196.25 1070.00,195.09"/>
+<circle cx="631.00" cy="182.12" r="3.3" fill="#24445d"><title>native, 1 workers, 27.71 ms</title></circle>
+<circle cx="693.71" cy="191.13" r="3.3" fill="#24445d"><title>native, 2 workers, 26.11 ms</title></circle>
+<circle cx="756.43" cy="192.19" r="3.3" fill="#24445d"><title>native, 3 workers, 25.92 ms</title></circle>
+<circle cx="819.14" cy="196.25" r="3.3" fill="#24445d"><title>native, 4 workers, 25.2 ms</title></circle>
+<circle cx="1070.00" cy="195.09" r="3.3" fill="#24445d"><title>native, 8 workers, 25.41 ms</title></circle>
+<polyline fill="none" stroke="#08857b" stroke-width="2.3" points="631.00,183.10 693.71,192.57 756.43,192.32 819.14,195.43 1070.00,199.32"/>
+<circle cx="631.00" cy="183.10" r="3.3" fill="#08857b"><title>pool, 1 workers, 27.54 ms</title></circle>
+<circle cx="693.71" cy="192.57" r="3.3" fill="#08857b"><title>pool, 2 workers, 25.85 ms</title></circle>
+<circle cx="756.43" cy="192.32" r="3.3" fill="#08857b"><title>pool, 3 workers, 25.9 ms</title></circle>
+<circle cx="819.14" cy="195.43" r="3.3" fill="#08857b"><title>pool, 4 workers, 25.35 ms</title></circle>
+<circle cx="1070.00" cy="199.32" r="3.3" fill="#08857b"><title>pool, 8 workers, 24.65 ms</title></circle>
+<polyline fill="none" stroke="#e06b36" stroke-width="2.3" points="631.00,183.44 693.71,259.45 756.43,283.43 819.14,282.74 1070.00,282.07"/>
+<circle cx="631.00" cy="183.44" r="3.3" fill="#e06b36"><title>chunks, 1 workers, 27.48 ms</title></circle>
+<circle cx="693.71" cy="259.45" r="3.3" fill="#e06b36"><title>chunks, 2 workers, 13.96 ms</title></circle>
+<circle cx="756.43" cy="283.43" r="3.3" fill="#e06b36"><title>chunks, 3 workers, 9.701 ms</title></circle>
+<circle cx="819.14" cy="282.74" r="3.3" fill="#e06b36"><title>chunks, 4 workers, 9.825 ms</title></circle>
+<circle cx="1070.00" cy="282.07" r="3.3" fill="#e06b36"><title>chunks, 8 workers, 9.943 ms</title></circle>
+<polyline fill="none" stroke="#6e54ba" stroke-width="2.3" points="631.00,179.73 693.71,258.87 756.43,282.84 819.14,281.89 1070.00,280.44"/>
+<circle cx="631.00" cy="179.73" r="3.3" fill="#6e54ba"><title>steal, 1 workers, 28.14 ms</title></circle>
+<circle cx="693.71" cy="258.87" r="3.3" fill="#6e54ba"><title>steal, 2 workers, 14.07 ms</title></circle>
+<circle cx="756.43" cy="282.84" r="3.3" fill="#6e54ba"><title>steal, 3 workers, 9.806 ms</title></circle>
+<circle cx="819.14" cy="281.89" r="3.3" fill="#6e54ba"><title>steal, 4 workers, 9.975 ms</title></circle>
+<circle cx="1070.00" cy="280.44" r="3.3" fill="#6e54ba"><title>steal, 8 workers, 10.23 ms</title></circle>
+<polyline fill="none" stroke="#2678bf" stroke-width="2.3" points="631.00,181.87 693.71,191.78 756.43,194.52 819.14,196.61 1070.00,195.06"/>
+<circle cx="631.00" cy="181.87" r="3.3" fill="#2678bf"><title>word, 1 workers, 27.76 ms</title></circle>
+<circle cx="693.71" cy="191.78" r="3.3" fill="#2678bf"><title>word, 2 workers, 26 ms</title></circle>
+<circle cx="756.43" cy="194.52" r="3.3" fill="#2678bf"><title>word, 3 workers, 25.51 ms</title></circle>
+<circle cx="819.14" cy="196.61" r="3.3" fill="#2678bf"><title>word, 4 workers, 25.14 ms</title></circle>
+<circle cx="1070.00" cy="195.06" r="3.3" fill="#2678bf"><title>word, 8 workers, 25.41 ms</title></circle>
+<polyline fill="none" stroke="#af3d68" stroke-width="2.3" points="631.00,184.92 693.71,192.85 756.43,194.90 819.14,195.17 1070.00,199.75"/>
+<circle cx="631.00" cy="184.92" r="3.3" fill="#af3d68"><title>poolword, 1 workers, 27.21 ms</title></circle>
+<circle cx="693.71" cy="192.85" r="3.3" fill="#af3d68"><title>poolword, 2 workers, 25.8 ms</title></circle>
+<circle cx="756.43" cy="194.90" r="3.3" fill="#af3d68"><title>poolword, 3 workers, 25.44 ms</title></circle>
+<circle cx="819.14" cy="195.17" r="3.3" fill="#af3d68"><title>poolword, 4 workers, 25.39 ms</title></circle>
+<circle cx="1070.00" cy="199.75" r="3.3" fill="#af3d68"><title>poolword, 8 workers, 24.58 ms</title></circle>
+<rect x="26" y="402" width="528" height="285" rx="10" fill="#fff" stroke="#dee6ef"/>
+<text x="44" y="431" font-size="17" font-weight="650" text-anchor="start">65,536 fetch-adds</text>
+<text x="535" y="431" font-size="14" font-weight="400" text-anchor="end">median · ms</text>
+<text x="81" y="641.0" font-size="12" font-weight="400" text-anchor="end">0</text>
+<path d="M90 637.0 h443" stroke="#e8edf4"/>
+<text x="81" y="596.0" font-size="12" font-weight="400" text-anchor="end">3</text>
+<path d="M90 592.0 h443" stroke="#e8edf4"/>
+<text x="81" y="551.0" font-size="12" font-weight="400" text-anchor="end">6</text>
+<path d="M90 547.0 h443" stroke="#e8edf4"/>
+<text x="81" y="506.0" font-size="12" font-weight="400" text-anchor="end">9</text>
+<path d="M90 502.0 h443" stroke="#e8edf4"/>
+<text x="81" y="461.0" font-size="12" font-weight="400" text-anchor="end">12</text>
+<path d="M90 457.0 h443" stroke="#e8edf4"/>
+<text x="91.0" y="657" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="153.71428571428572" y="657" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="216.42857142857144" y="657" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="279.1428571428571" y="657" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="530.0" y="657" font-size="13" font-weight="400" text-anchor="middle">8</text>
+<text x="314" y="677" font-size="12" font-weight="400" text-anchor="middle">workers</text>
+<polyline fill="none" stroke="#24445d" stroke-width="2.3" points="91.00,587.92 153.71,590.84 216.43,583.06 279.14,581.51 530.00,553.93"/>
+<circle cx="91.00" cy="587.92" r="3.3" fill="#24445d"><title>native, 1 workers, 3.272 ms</title></circle>
+<circle cx="153.71" cy="590.84" r="3.3" fill="#24445d"><title>native, 2 workers, 3.078 ms</title></circle>
+<circle cx="216.43" cy="583.06" r="3.3" fill="#24445d"><title>native, 3 workers, 3.596 ms</title></circle>
+<circle cx="279.14" cy="581.51" r="3.3" fill="#24445d"><title>native, 4 workers, 3.699 ms</title></circle>
+<circle cx="530.00" cy="553.93" r="3.3" fill="#24445d"><title>native, 8 workers, 5.538 ms</title></circle>
+<polyline fill="none" stroke="#08857b" stroke-width="2.3" points="91.00,588.84 153.71,593.65 216.43,588.27 279.14,552.62 530.00,506.47"/>
+<circle cx="91.00" cy="588.84" r="3.3" fill="#08857b"><title>pool, 1 workers, 3.211 ms</title></circle>
+<circle cx="153.71" cy="593.65" r="3.3" fill="#08857b"><title>pool, 2 workers, 2.89 ms</title></circle>
+<circle cx="216.43" cy="588.27" r="3.3" fill="#08857b"><title>pool, 3 workers, 3.249 ms</title></circle>
+<circle cx="279.14" cy="552.62" r="3.3" fill="#08857b"><title>pool, 4 workers, 5.625 ms</title></circle>
+<circle cx="530.00" cy="506.47" r="3.3" fill="#08857b"><title>pool, 8 workers, 8.702 ms</title></circle>
+<polyline fill="none" stroke="#e06b36" stroke-width="2.3" points="91.00,578.84 153.71,585.30 216.43,572.59 279.14,541.91 530.00,495.61"/>
+<circle cx="91.00" cy="578.84" r="3.3" fill="#e06b36"><title>chunks, 1 workers, 3.877 ms</title></circle>
+<circle cx="153.71" cy="585.30" r="3.3" fill="#e06b36"><title>chunks, 2 workers, 3.447 ms</title></circle>
+<circle cx="216.43" cy="572.59" r="3.3" fill="#e06b36"><title>chunks, 3 workers, 4.294 ms</title></circle>
+<circle cx="279.14" cy="541.91" r="3.3" fill="#e06b36"><title>chunks, 4 workers, 6.339 ms</title></circle>
+<circle cx="530.00" cy="495.61" r="3.3" fill="#e06b36"><title>chunks, 8 workers, 9.426 ms</title></circle>
+<polyline fill="none" stroke="#6e54ba" stroke-width="2.3" points="91.00,581.77 153.71,589.99 216.43,577.53 279.14,539.48 530.00,485.45"/>
+<circle cx="91.00" cy="581.77" r="3.3" fill="#6e54ba"><title>steal, 1 workers, 3.682 ms</title></circle>
+<circle cx="153.71" cy="589.99" r="3.3" fill="#6e54ba"><title>steal, 2 workers, 3.134 ms</title></circle>
+<circle cx="216.43" cy="577.53" r="3.3" fill="#6e54ba"><title>steal, 3 workers, 3.964 ms</title></circle>
+<circle cx="279.14" cy="539.48" r="3.3" fill="#6e54ba"><title>steal, 4 workers, 6.501 ms</title></circle>
+<circle cx="530.00" cy="485.45" r="3.3" fill="#6e54ba"><title>steal, 8 workers, 10.1 ms</title></circle>
+<polyline fill="none" stroke="#2678bf" stroke-width="2.3" points="91.00,587.22 153.71,597.05 216.43,600.87 279.14,598.07 530.00,598.05"/>
+<circle cx="91.00" cy="587.22" r="3.3" fill="#2678bf"><title>word, 1 workers, 3.319 ms</title></circle>
+<circle cx="153.71" cy="597.05" r="3.3" fill="#2678bf"><title>word, 2 workers, 2.663 ms</title></circle>
+<circle cx="216.43" cy="600.87" r="3.3" fill="#2678bf"><title>word, 3 workers, 2.409 ms</title></circle>
+<circle cx="279.14" cy="598.07" r="3.3" fill="#2678bf"><title>word, 4 workers, 2.595 ms</title></circle>
+<circle cx="530.00" cy="598.05" r="3.3" fill="#2678bf"><title>word, 8 workers, 2.596 ms</title></circle>
+<polyline fill="none" stroke="#af3d68" stroke-width="2.3" points="91.00,592.93 153.71,600.97 216.43,601.46 279.14,599.08 530.00,602.25"/>
+<circle cx="91.00" cy="592.93" r="3.3" fill="#af3d68"><title>poolword, 1 workers, 2.938 ms</title></circle>
+<circle cx="153.71" cy="600.97" r="3.3" fill="#af3d68"><title>poolword, 2 workers, 2.402 ms</title></circle>
+<circle cx="216.43" cy="601.46" r="3.3" fill="#af3d68"><title>poolword, 3 workers, 2.369 ms</title></circle>
+<circle cx="279.14" cy="599.08" r="3.3" fill="#af3d68"><title>poolword, 4 workers, 2.528 ms</title></circle>
+<circle cx="530.00" cy="602.25" r="3.3" fill="#af3d68"><title>poolword, 8 workers, 2.317 ms</title></circle>
+<rect x="566" y="402" width="528" height="285" rx="10" fill="#fff" stroke="#dee6ef"/>
+<text x="584" y="431" font-size="17" font-weight="650" text-anchor="start">Dispatch and join</text>
+<text x="1075" y="431" font-size="14" font-weight="400" text-anchor="end">median · µs</text>
+<text x="621" y="641.0" font-size="12" font-weight="400" text-anchor="end">0</text>
+<path d="M630 637.0 h443" stroke="#e8edf4"/>
+<text x="621" y="596.0" font-size="12" font-weight="400" text-anchor="end">200</text>
+<path d="M630 592.0 h443" stroke="#e8edf4"/>
+<text x="621" y="551.0" font-size="12" font-weight="400" text-anchor="end">400</text>
+<path d="M630 547.0 h443" stroke="#e8edf4"/>
+<text x="621" y="506.0" font-size="12" font-weight="400" text-anchor="end">600</text>
+<path d="M630 502.0 h443" stroke="#e8edf4"/>
+<text x="621" y="461.0" font-size="12" font-weight="400" text-anchor="end">800</text>
+<path d="M630 457.0 h443" stroke="#e8edf4"/>
+<text x="631.0" y="657" font-size="13" font-weight="400" text-anchor="middle">1</text>
+<text x="693.7142857142857" y="657" font-size="13" font-weight="400" text-anchor="middle">2</text>
+<text x="756.4285714285714" y="657" font-size="13" font-weight="400" text-anchor="middle">3</text>
+<text x="819.1428571428571" y="657" font-size="13" font-weight="400" text-anchor="middle">4</text>
+<text x="1070.0" y="657" font-size="13" font-weight="400" text-anchor="middle">8</text>
+<text x="854" y="677" font-size="12" font-weight="400" text-anchor="middle">workers</text>
+<polyline fill="none" stroke="#24445d" stroke-width="2.3" points="631.00,619.10 693.71,609.12 756.43,604.23 819.14,588.36 1070.00,555.36"/>
+<circle cx="631.00" cy="619.10" r="3.3" fill="#24445d"><title>native, 1 workers, 79.55 µs</title></circle>
+<circle cx="693.71" cy="609.12" r="3.3" fill="#24445d"><title>native, 2 workers, 123.9 µs</title></circle>
+<circle cx="756.43" cy="604.23" r="3.3" fill="#24445d"><title>native, 3 workers, 145.7 µs</title></circle>
+<circle cx="819.14" cy="588.36" r="3.3" fill="#24445d"><title>native, 4 workers, 216.2 µs</title></circle>
+<circle cx="1070.00" cy="555.36" r="3.3" fill="#24445d"><title>native, 8 workers, 362.9 µs</title></circle>
+<polyline fill="none" stroke="#08857b" stroke-width="2.3" points="631.00,625.82 693.71,615.59 756.43,614.20 819.14,611.27 1070.00,605.18"/>
+<circle cx="631.00" cy="625.82" r="3.3" fill="#08857b"><title>pool, 1 workers, 49.7 µs</title></circle>
+<circle cx="693.71" cy="615.59" r="3.3" fill="#08857b"><title>pool, 2 workers, 95.15 µs</title></circle>
+<circle cx="756.43" cy="614.20" r="3.3" fill="#08857b"><title>pool, 3 workers, 101.3 µs</title></circle>
+<circle cx="819.14" cy="611.27" r="3.3" fill="#08857b"><title>pool, 4 workers, 114.3 µs</title></circle>
+<circle cx="1070.00" cy="605.18" r="3.3" fill="#08857b"><title>pool, 8 workers, 141.4 µs</title></circle>
+<polyline fill="none" stroke="#e06b36" stroke-width="2.3" points="631.00,625.14 693.71,618.38 756.43,615.07 819.14,610.89 1070.00,606.87"/>
+<circle cx="631.00" cy="625.14" r="3.3" fill="#e06b36"><title>chunks, 1 workers, 52.7 µs</title></circle>
+<circle cx="693.71" cy="618.38" r="3.3" fill="#e06b36"><title>chunks, 2 workers, 82.75 µs</title></circle>
+<circle cx="756.43" cy="615.07" r="3.3" fill="#e06b36"><title>chunks, 3 workers, 97.45 µs</title></circle>
+<circle cx="819.14" cy="610.89" r="3.3" fill="#e06b36"><title>chunks, 4 workers, 116 µs</title></circle>
+<circle cx="1070.00" cy="606.87" r="3.3" fill="#e06b36"><title>chunks, 8 workers, 133.9 µs</title></circle>
+<polyline fill="none" stroke="#6e54ba" stroke-width="2.3" points="631.00,624.16 693.71,618.85 756.43,613.98 819.14,610.17 1070.00,606.62"/>
+<circle cx="631.00" cy="624.16" r="3.3" fill="#6e54ba"><title>steal, 1 workers, 57.05 µs</title></circle>
+<circle cx="693.71" cy="618.85" r="3.3" fill="#6e54ba"><title>steal, 2 workers, 80.65 µs</title></circle>
+<circle cx="756.43" cy="613.98" r="3.3" fill="#6e54ba"><title>steal, 3 workers, 102.3 µs</title></circle>
+<circle cx="819.14" cy="610.17" r="3.3" fill="#6e54ba"><title>steal, 4 workers, 119.2 µs</title></circle>
+<circle cx="1070.00" cy="606.62" r="3.3" fill="#6e54ba"><title>steal, 8 workers, 135 µs</title></circle>
+<polyline fill="none" stroke="#2678bf" stroke-width="2.3" points="631.00,619.92 693.71,611.38 756.43,602.53 819.14,593.02 1070.00,550.27"/>
+<circle cx="631.00" cy="619.92" r="3.3" fill="#2678bf"><title>word, 1 workers, 75.9 µs</title></circle>
+<circle cx="693.71" cy="611.38" r="3.3" fill="#2678bf"><title>word, 2 workers, 113.8 µs</title></circle>
+<circle cx="756.43" cy="602.53" r="3.3" fill="#2678bf"><title>word, 3 workers, 153.2 µs</title></circle>
+<circle cx="819.14" cy="593.02" r="3.3" fill="#2678bf"><title>word, 4 workers, 195.4 µs</title></circle>
+<circle cx="1070.00" cy="550.27" r="3.3" fill="#2678bf"><title>word, 8 workers, 385.4 µs</title></circle>
+<polyline fill="none" stroke="#af3d68" stroke-width="2.3" points="631.00,625.55 693.71,618.80 756.43,615.34 819.14,611.82 1070.00,606.56"/>
+<circle cx="631.00" cy="625.55" r="3.3" fill="#af3d68"><title>poolword, 1 workers, 50.9 µs</title></circle>
+<circle cx="693.71" cy="618.80" r="3.3" fill="#af3d68"><title>poolword, 2 workers, 80.9 µs</title></circle>
+<circle cx="756.43" cy="615.34" r="3.3" fill="#af3d68"><title>poolword, 3 workers, 96.25 µs</title></circle>
+<circle cx="819.14" cy="611.82" r="3.3" fill="#af3d68"><title>poolword, 4 workers, 111.9 µs</title></circle>
+<circle cx="1070.00" cy="606.56" r="3.3" fill="#af3d68"><title>poolword, 8 workers, 135.3 µs</title></circle>
+<text x="32" y="729" font-size="14" font-weight="400" text-anchor="start">Lower is faster. Each process discards its first sample. Worker counts can exceed available virtual CPUs.</text>
+</g></svg>
