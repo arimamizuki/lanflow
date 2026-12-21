@@ -95,6 +95,11 @@ static BV lf_stage_task(BV env, BV unused) {
     (void)unused;
     BV args = env.items[2];
     BV result = b_invoke(env.items[1], args);
+    // A failed consumer cannot drain its inputs. Wake its producers and
+    // propagate the same cause, even when the producer is joined first.
+    if (b_error) {
+        for (int i = 0; i < env.items[3].i; i++) b_close_with_error(args.items[i], b_error);
+    }
     for (int i = env.items[3].i; i < env.items[4].i; i++) b_close(args.items[i]);
     return result;
 }
@@ -123,7 +128,9 @@ void lf_parallel(BV *fn, int32_t lo, int32_t hi, int32_t workers) {
 
 BV *lf_channel(BV *n) { return box(b_channel(*n)); }
 BV *lf_send(BV *q, BV *x) { b_send(*q, *x); return NULL; }
+BV *lf_try_send(BV *q, BV *x) { b_try_send(*q, *x); return NULL; }
 BV *lf_recv(BV *q) { return box(b_recv(*q)); }
+BV *lf_recv_i32(BV *q) { return box(b_recv_i32(*q)); }
 BV *lf_close(BV *q) { b_close(*q); return NULL; }
 BV *lf_select(BV *arg) { return box(b_select(*arg)); }
 BV *lf_select_case(BV *chs, int32_t blocking) {

@@ -2864,6 +2864,8 @@ fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
         target = "b_" + name
         if name == "lock" { target = "b_mutex_lock" }
         if name == "unlock" { target = "b_mutex_unlock" }
+        if name == "send" && number(c,"usesCatch") != 0 { target = "b_try_send" }
+        if name == "recv" && typeArg(concrete(e,child(c,args,0)),0) == "Int32" { target = "b_recv_i32" }
         if name == "unwrap" && number(c, "usesCatch") == 0 { target = "b_must" }
         if name == "unwrap" && baseType(concrete(e,child(c,args,0))) == "Result" {
             target = target + "_result"
@@ -3681,6 +3683,8 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     }
     var target = name
     if name == "unwrap" && number(c,"usesCatch") != 0 { target = "try_unwrap" }
+    if name == "send" && number(c,"usesCatch") != 0 { target = "try_send" }
+    if name == "recv" && concrete(g.work,n) == "Int32" { target = "recv_i32" }
     if name == "unwrap" && baseType(concrete(g.work,child(c,args,0))) == "Result" {
         target = target + "_result"
     }
@@ -3910,6 +3914,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_channel(ptr)")
     llLine(g,"declare ptr @lf_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_recv(ptr)")
+    llLine(g,"declare ptr @lf_recv_i32(ptr)")
+    llLine(g,"declare ptr @lf_try_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_close(ptr)")
     llLine(g,"declare ptr @lf_select(ptr)")
     llLine(g,"declare ptr @lf_select_case(ptr, i32)")

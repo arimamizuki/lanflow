@@ -223,7 +223,10 @@ static inline BV b_launch(BV closure){
 static inline BV b_await(BV f){
     if(f.kind!=B_TASK)b_fail("not a future");
     BTask *t=f.ptr;
-    b_lock();while(!t->ready)b_wait();BV result=t->result;b_error=t->error;b_unlock();
+    b_lock();while(!t->ready)b_wait();BV result=t->result;
+    /* Pipeline joins wait for every stage before propagating the first failure. */
+    if(!b_error)b_error=t->error;
+    b_unlock();
     return result;
 }
 static inline int b_status(BV x){
@@ -240,28 +243,43 @@ static inline int b_status(BV x){
     if(b_error)b_fail(b_error);
     return x.i;
 }
-typedef struct { BV *buf; int cap,read,write,count,closed; uint64_t received; } BChannel;
+typedef struct {
+    BV *buf;
+    int cap,read,write,count,closed;
+    uint64_t received;
+    const char *stage_error;
+} BChannel;
 static inline BV b_channel(BV n){
     if(n.i<0)b_fail("negative channel capacity");
     BChannel *q=b_alloc(1,sizeof(*q));
     q->cap=n.i;q->buf=b_alloc(n.i?n.i:1,sizeof(BV));
     return (BV){B_CHANNEL,0,.ptr=q};
 }
-static inline BV b_send(BV handle,BV value){
+static inline BV b_send_closed(BChannel *q){
+    b_error=q->stage_error?q->stage_error:"send on closed channel";
+    b_unlock();
+    return bi(0);
+}
+static inline BV b_try_send(BV handle,BV value){
     BChannel *q=handle.ptr;b_lock();
     /* With zero capacity the slot is a pending offer, visible even to a poll.
        Wait for our own receipt, not for a possibly refilled slot to be empty. */
     while(!q->closed && q->count==(q->cap?q->cap:1))b_wait();
-    if(q->closed)b_fail("send to closed channel");
+    if(q->closed)return b_send_closed(q);
     uint64_t before=q->received;
     q->buf[q->write]=value;
     if(++q->write>=q->cap)q->write=0;
     q->count++;b_wake();
     if(!q->cap){
         while(q->received==before&&!q->closed)b_wait();
-        if(q->received==before)b_fail("send to closed channel");
+        if(q->received==before)return b_send_closed(q);
     }
     b_unlock();return bi(0);
+}
+static inline BV b_send(BV handle,BV value){
+    BV result=b_try_send(handle,value);
+    if(b_error)b_fail(b_error);
+    return result;
 }
 /* All receiving operations commit the handoff under the same lock. */
 static inline BV b_take_locked(BChannel *q){
@@ -270,18 +288,26 @@ static inline BV b_take_locked(BChannel *q){
     q->count--;q->received++;b_wake();
     return value;
 }
-static inline BV b_recv(BV handle){
+static inline BV b_recv_impl(BV handle,int zero_on_closed){
     BChannel *q=handle.ptr;b_lock();
     while(!q->count&&!q->closed)b_wait();
-    if(!q->count)b_fail("receive from closed channel");
+    if(!q->count){
+        b_unlock();
+        if(zero_on_closed)return bi(0);
+        b_fail("receive from closed channel");
+    }
     BV value=b_take_locked(q);
     b_unlock();return value;
 }
-static inline BV b_close(BV handle){
+static inline BV b_recv(BV handle){return b_recv_impl(handle,0);}
+static inline BV b_recv_i32(BV handle){return b_recv_impl(handle,1);}
+static inline BV b_close_with_error(BV handle,const char *cause){
     BChannel *q=handle.ptr;b_lock();q->closed=1;
+    if(!q->stage_error)q->stage_error=cause;
     if(!q->cap)q->count=0;
     b_wake();b_unlock();return bi(0);
 }
+static inline BV b_close(BV handle){return b_close_with_error(handle,NULL);}
 static uint32_t b_sel_rr;
 static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
     if(n<=0)return -1;

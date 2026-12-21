@@ -441,6 +441,7 @@ class Interpreter:
             external_index += len(stage.params) - required
             stage_args[stage_name] = args
         errors: list[BaseException] = []
+        errors_lock = threading.Lock()
         group: list[threading.Thread] = []
 
         def run_stage(stage_name: str) -> None:
@@ -453,7 +454,12 @@ class Interpreter:
             except ReturnSignal:
                 pass
             except BaseException as error:
-                errors.append(error)
+                # Record the cause before waking a blocked producer. An error
+                # from sending to a closed edge must not hide that cause.
+                with errors_lock:
+                    errors.append(error)
+                for channel in channels:
+                    channel.close()
             finally:
                 for edge in outgoing.get(stage_name, []):
                     pipeline_edge_index = pipeline.edges.index(edge)
@@ -1334,7 +1340,7 @@ class Interpreter:
                     raise LanFlowError(f"no method {expression.callee.field_name} for {type_name}", expression.span)
                 return self._call_method(method, [receiver, *args])
             if isinstance(expression.callee, NameExpr):
-                if (expression.callee.name in self.program
+                if (expression.callee.name in self.program or expression.callee.name in self.pipelines
                         or expression.callee.name in {"now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept", "tcp_connect", "tcp_read", "tcp_write", "tcp_read_bytes", "tcp_write_bytes", "tcp_close", "print", "channel", "send", "recv", "recv_cancel", "select", "close", "len", "some", "none", "ok", "err", "is_some", "is_ok", "unwrap", "mutex", "lock", "unlock", "mutex_get", "mutex_set", "atomic", "atomic_load", "atomic_store", "atomic_add", "cancel_token", "cancel", "is_cancelled", "file_cap", "read_file", "write_file", "text_contains", "text_len", "text_byte_at", "text_slice", "bytes_from_text", "bytes_len", "bytes_at", "bytes_slice", "text_from_utf8", "text_split", "text_replace", "text_join", "int_to_text", "program_args", "map_get", "map_contains", "py_int", "py_float", "py_bool", "py_text", "py_len", "py_from"}):
                     return self._call(expression.callee.name, args, result_type=expression.inferred_type)
                 callee = self._expr(expression.callee, env)
