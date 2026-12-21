@@ -419,3 +419,29 @@ class MatchExpr(Expr):
     subject: Expr
     arms: list[tuple[str, str, Expr]]
     arm_bindings: list[list[str]] = field(default_factory=list)
+
+
+def block_falls_through(block: Block) -> bool:
+    """Can control reach the next statement outside this block?
+
+    Break and continue have their own edges to the enclosing loop. Nested
+    loops handle their own exits and do not terminate this block.
+    """
+    for stmt in block.statements:
+        if isinstance(stmt, (ReturnStmt, BreakStmt, ContinueStmt)):
+            return False
+        if isinstance(stmt, IfStmt) and stmt.else_block:
+            if not (block_falls_through(stmt.then_block) or block_falls_through(stmt.else_block)):
+                return False
+        if isinstance(stmt, TryCatchStmt):
+            if not (block_falls_through(stmt.try_block) or block_falls_through(stmt.catch_block)):
+                return False
+        if isinstance(stmt, MatchStmt) and stmt.arms:
+            if not any(block_falls_through(body) for _, _, body in stmt.arms):
+                return False
+        if isinstance(stmt, SelectStmt) and stmt.cases:
+            if any(block_falls_through(case.body) for case in stmt.cases):
+                continue
+            if not stmt.default_block or not block_falls_through(stmt.default_block):
+                return False
+    return True

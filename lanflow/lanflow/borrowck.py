@@ -10,7 +10,8 @@ from .ast import (BorrowExpr, DerefExpr, DerefAssignStmt, NameExpr, FieldExpr,
                   IndexAssignStmt, ReturnStmt, ExprStmt, CallExpr, Block,
                   IfStmt, IfExpr, WhileStmt, DoWhileStmt, ForStmt, MatchStmt,
                   MatchExpr, DeferStmt, TryCatchStmt, SelectStmt, SpawnStmt, Program,
-                  LambdaExpr, AsyncExpr, ArrayLiteral, TupleLiteral, RecordLiteral, MapLiteral)
+                  LambdaExpr, AsyncExpr, ArrayLiteral, TupleLiteral, RecordLiteral, MapLiteral,
+                  BreakStmt, ContinueStmt, block_falls_through)
 from .errors import LanFlowError
 
 
@@ -45,6 +46,7 @@ class Borrowck:
         self._functions = {fn.name: fn for fn in program.functions}
         self._writes_references = {}
         self._handlers = []
+        self._loop_loans = []
         facts = OwnershipFacts({}, [])
         for fn in program.functions:
             self._function(fn, facts)
@@ -311,6 +313,12 @@ class Borrowck:
         self._violate(facts, "cannot store borrowed value through unresolved reference", value.span)
 
     def _statement(self, stmt, active, records, facts, fn_name, return_name, params, live_out):
+        if isinstance(stmt, (BreakStmt, ContinueStmt)):
+            if self._loop_loans:
+                exits, back = self._loop_loans[-1]
+                target = exits if isinstance(stmt, BreakStmt) else back
+                target.append({name: list(loans) for name, loans in active.items()})
+            return
         if isinstance(stmt, SpawnStmt):
             self._check_thread_captures(stmt, active, facts, "spawn")
         if isinstance(stmt, LetStmt):
@@ -357,26 +365,43 @@ class Borrowck:
             self._check_expr(stmt, active, facts)
             self._check_call_stmt_effects(stmt, active, facts)
             return
-        for cond_expr in self._stmt_header_exprs(stmt):
-            self._check_expr(cond_expr, active, facts)
+        if not isinstance(stmt, DoWhileStmt):
+            for cond_expr in self._stmt_header_exprs(stmt):
+                self._check_expr(cond_expr, active, facts)
         if isinstance(stmt, (WhileStmt, DoWhileStmt, ForStmt)):
-            live_out = live_out | (self._names(stmt) & active.keys())
-            # Merge the zero-trip path and all back edges. Recheck the body
-            # with new origins until the set of possible loans stops growing.
+            live = live_out | (self._names(stmt) & active.keys())
+            exits = [] if isinstance(stmt, DoWhileStmt) else [
+                {key: list(entries) for key, entries in active.items()}
+            ]
+            # Each break bypasses later assignments and never feeds the next
+            # iteration. A continue reaches the condition and the back edge.
             while True:
                 branch = {key:list(entries) for key,entries in active.items()}
-                self._block(stmt.body, branch, records, facts, fn_name, return_name, params, live_out)
+                back = []
+                self._loop_loans.append((exits, back))
+                try:
+                    self._block(stmt.body, branch, records, facts, fn_name, return_name, params, live)
+                finally:
+                    self._loop_loans.pop()
+                if block_falls_through(stmt.body):
+                    back.append(branch)
+                if not back:
+                    break
+                post = {key: list(entries) for key, entries in active.items()}
+                self._merge_loans(post, back, live)
+                exits.append(post)
+                if isinstance(stmt, (WhileStmt, DoWhileStmt)):
+                    self._check_expr(stmt.condition, post, facts)
                 changed = False
-                for key in active.keys() & live_out:
-                    for loan in branch.get(key, ()):
+                for key in active.keys() & live:
+                    for loan in post.get(key, ()):
                         if loan not in active[key]:
                             active[key].append(loan)
                             changed = True
                 if not changed or facts.violations:
-                    return
-                if isinstance(stmt, (WhileStmt, DoWhileStmt)):
-                    for cond_expr in self._stmt_header_exprs(stmt):
-                        self._check_expr(cond_expr, active, facts)
+                    break
+            self._merge_loans(active, exits, live_out)
+            return
         if isinstance(stmt, TryCatchStmt):
             normal = {key:list(entries) for key,entries in active.items()}
             handler = {key:list(entries) for key,entries in active.items()}
@@ -387,7 +412,9 @@ class Borrowck:
             finally:
                 self._handlers.pop()
             self._block(stmt.catch_block, handler, records, facts, fn_name, return_name, params, live_out)
-            self._merge_loans(active, [normal, handler], live_out)
+            self._merge_loans(active, [branch for body, branch in (
+                (stmt.try_block, normal), (stmt.catch_block, handler)
+            ) if block_falls_through(body)], live_out)
             return
         if isinstance(stmt, SelectStmt):
             for case in stmt.cases:
@@ -397,7 +424,8 @@ class Borrowck:
             branch = (self._arm_loans(stmt, i, active, params) if isinstance(stmt, MatchStmt)
                       else {key: list(entries) for key, entries in active.items()})
             self._block(child, branch, records, facts, fn_name, return_name, params, live_out)
-            exits.append(branch)
+            if block_falls_through(child):
+                exits.append(branch)
         if isinstance(stmt, IfStmt) and not stmt.else_block:
             exits.append(active)
         if exits and isinstance(stmt, (IfStmt, MatchStmt, SelectStmt)):

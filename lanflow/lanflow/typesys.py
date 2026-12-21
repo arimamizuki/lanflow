@@ -7,7 +7,7 @@ from .ast import (
     LetStmt, MapLiteral, MatchStmt, NameExpr, PipelineDecl, Program, RangeExpr, RecordDecl, RecordLiteral, ReturnStmt, SpawnStmt, StageDecl, StringLiteral, TupleLiteral,
     TryCatchStmt, TryExpr, TypeName,
     UnaryExpr, WhileStmt, ComptimeExpr, ExternDecl, SelectStmt as _SelectStmt,
-    BorrowExpr, DerefExpr, DerefAssignStmt,
+    BorrowExpr, DerefExpr, DerefAssignStmt, block_falls_through,
 )
 from .errors import LanFlowError, enrich_error
 from .c_abi import integer_record
@@ -121,6 +121,7 @@ class TypeChecker:
         self.current_effects: set[str] | None = None
         self.loop_depth = 0
         self._loop_moves = []
+        self._move_handlers = []
 
         self.strict_effects = strict_effects
         self.declarations: list[tuple[str, FunctionDecl | StageDecl]] = [
@@ -427,6 +428,11 @@ class TypeChecker:
     def _block(self, block: Block, env: dict[str, Symbol]) -> None:
         for statement in block.statements:
             self._statement(statement, env)
+            if self._move_handlers:
+                # A later store cannot undo the state observed on an
+                # exceptional edge taken before that store.
+                handler = self._move_handlers[-1]
+                self._merge_moved(handler, [handler, env])
 
     @staticmethod
     def _clone_env(env: dict[str, Symbol]) -> dict[str, Symbol]:
@@ -512,8 +518,7 @@ class TypeChecker:
                     self._block(stmt.body, current)
                 finally:
                     self._loop_moves.pop()
-                tail = stmt.body.statements[-1] if stmt.body.statements else None
-                if not isinstance(tail, (BreakStmt, ContinueStmt, ReturnStmt)):
+                if block_falls_through(stmt.body):
                     back.append(current)
                 if isinstance(stmt, DoWhileStmt):
                     condition_env = self._clone_env(current)
@@ -661,12 +666,16 @@ class TypeChecker:
                 self._refine_expr_type(statement.value, self.current_return)
         elif isinstance(statement, IfStmt):
             self._require_same(BOOL, self._expr(statement.condition, env), statement.condition.span)
-            branch_envs = [self._clone_env(env)]
-            self._block(statement.then_block, branch_envs[0])
+            branch_envs = []
+            then_env = self._clone_env(env)
+            self._block(statement.then_block, then_env)
+            if block_falls_through(statement.then_block):
+                branch_envs.append(then_env)
             if statement.else_block:
                 else_env = self._clone_env(env)
                 self._block(statement.else_block, else_env)
-                branch_envs.append(else_env)
+                if block_falls_through(statement.else_block):
+                    branch_envs.append(else_env)
             else:
                 branch_envs.append(env)
             self._merge_moved(env, branch_envs)
@@ -688,7 +697,8 @@ class TypeChecker:
                 if enum_name == "_" or variant == "_":
                     branch_env = self._clone_env(env)
                     self._block(body, branch_env)
-                    branch_envs.append(branch_env)
+                    if block_falls_through(body):
+                        branch_envs.append(branch_env)
                     continue
                 if enum_name and enum_name != enum.name:
                     raise LanFlowError(f"match arm uses {enum_name}, expected {enum.name}", statement.span)
@@ -702,7 +712,8 @@ class TypeChecker:
                         branch_env[binding] = Symbol(self._convert_type(payload_type), mutable=False)
                         statement.binding_types[index, binding] = branch_env[binding].type
                 self._block(body, branch_env)
-                branch_envs.append(branch_env)
+                if block_falls_through(body):
+                    branch_envs.append(branch_env)
             self._merge_moved(env, branch_envs)
         elif isinstance(statement, SelectStmt):
             self._require_effect("concurrency", statement.span)
@@ -713,19 +724,27 @@ class TypeChecker:
                 if case.binding:
                     case_env[case.binding] = Symbol(value_type, mutable=False)
                 self._block(case.body, case_env)
-                branch_envs.append(case_env)
+                if block_falls_through(case.body):
+                    branch_envs.append(case_env)
             if statement.default_block:
                 default_env = self._clone_env(env)
                 self._block(statement.default_block, default_env)
-                branch_envs.append(default_env)
+                if block_falls_through(statement.default_block):
+                    branch_envs.append(default_env)
             self._merge_moved(env, branch_envs)
         elif isinstance(statement, TryCatchStmt):
             try_env = self._clone_env(env)
-            self._block(statement.try_block, try_env)
             catch_env = self._clone_env(env)
+            self._move_handlers.append(catch_env)
+            try:
+                self._block(statement.try_block, try_env)
+            finally:
+                self._move_handlers.pop()
             catch_env[statement.error_name] = Symbol(TEXT, mutable=False)
             self._block(statement.catch_block, catch_env)
-            self._merge_moved(env, [try_env, catch_env])
+            self._merge_moved(env, [branch for body, branch in (
+                (statement.try_block, try_env), (statement.catch_block, catch_env)
+            ) if block_falls_through(body)])
         elif isinstance(statement, DeferStmt):
             self._block(statement.body, dict(env))
         elif isinstance(statement, ForStmt):

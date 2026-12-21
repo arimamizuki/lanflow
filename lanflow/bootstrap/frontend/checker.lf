@@ -671,9 +671,9 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
         requireType(c, "Bool", inferNode(c, a, ""))
         let state = snapshotMoves(c)
         let yes = inferNode(c, b, expected)
-        parkMoves(c, state)
+        parkMoves(c, state, true)
         let no = inferNode(c, child(c, n, 3), expected)
-        parkMoves(c, state)
+        parkMoves(c, state, true)
         joinMoves(c, state)
         requireType(c, yes, no)
         return yes
@@ -1057,6 +1057,44 @@ fn checkPure(c: Checker, n: Int32, prefix: Text) -> Unit {
     var k = child(c, n, 0)
     while k != 0 { checkPure(c, k, prefix) k = sibling(c, k) }
 }
+// Statements which transfer control have separate destinations. Their state
+// must not reach the next statement through an ordinary branch join.
+fn statementFalls(c: Checker, n: Int32) -> Bool {
+    let kind = tag(c,n)
+    if kind == "ReturnStmt" || kind == "BreakStmt" || kind == "ContinueStmt" { return false }
+    if kind == "IfStmt" { return blockFalls(c,child(c,n,2)) || blockFalls(c,child(c,n,3)) }
+    if kind == "TryCatchStmt" { return blockFalls(c,child(c,n,1)) || blockFalls(c,child(c,n,3)) }
+    if kind == "MatchStmt" || kind == "SelectStmt" {
+        var arms = child(c,n,2)
+        var index = 2
+        if kind == "SelectStmt" {
+            if tag(c,arms) == "Block" && blockFalls(c,arms) { return true }
+            arms = child(c,n,1)
+            index = 3
+        }
+        var arm = child(c,arms,0)
+        if arm == 0 { return true }
+        while arm != 0 {
+            if blockFalls(c,child(c,arm,index)) { return true }
+            arm = sibling(c,arm)
+        }
+        return false
+    }
+    return true
+}
+fn blockFalls(c: Checker, body: Int32) -> Bool {
+    if tag(c,body) != "Block" { return true }
+    let key = "falls:"+int_to_text(body)
+    let known = number(c,key)
+    if known != 0 { return known == 1 }
+    var item = child(c,child(c,body,1),0)
+    while item != 0 {
+        if !statementFalls(c,item) { mark(c,key,2) return false }
+        item = sibling(c,item)
+    }
+    mark(c,key,1)
+    return true
+}
 // A move in one alternative is visible after the join, never in its siblings.
 fn moveKey(c: Checker, key: Text) -> Unit {
     if number(c, "tracked" + key) == 0 {
@@ -1076,11 +1114,11 @@ fn snapshotMoves(c: Checker) -> MoveSet {
     }
     return MoveSet { initial: initial, merged: Map{"": false} }
 }
-fn parkMoves(c: Checker, state: MoveSet) -> Unit {
+fn parkMoves(c: Checker, state: MoveSet, reaches: Bool) -> Unit {
     var merged = state.merged
     for i in 0..number(c, "moves") {
         let key = "moved" + fact(c, "move" + int_to_text(i + 1))
-        if number(c, key) != 0 { merged[key] = true }
+        if reaches && number(c, key) != 0 { merged[key] = true }
         if map_contains(state.initial, key) { mark(c, key, 1) } else { mark(c, key, 0) }
     }
 }
@@ -1093,7 +1131,9 @@ fn joinMoves(c: Checker, state: MoveSet) -> Unit {
 // The loop node identifies the destination of a break or continue. A store
 // later in the block cannot restore a value on an edge which bypassed it.
 fn saveLoopEdge(c: Checker, kind: Text) -> Unit {
-    let prefix = kind + int_to_text(c.loops) + ":"
+    saveMoveEdge(c,kind+int_to_text(c.loops)+":")
+}
+fn saveMoveEdge(c: Checker, prefix: Text) -> Unit {
     for i in 0..number(c,"moves") {
         let key = fact(c,"move"+int_to_text(i+1))
         if number(c,"moved"+key) != 0 { mark(c,prefix+key,1) }
@@ -1103,9 +1143,7 @@ fn loopMoves(c: Checker, inner: Checker, n: Int32, body: Int32, condition: Int32
     let entry = snapshotMoves(c)
     let skip = "ContinueStmt"+int_to_text(n)+":"
     let exitKey = "BreakStmt"+int_to_text(n)+":"
-    var last = child(c,child(c,body,1),0)
-    while last != 0 && sibling(c,last) != 0 { last = sibling(c,last) }
-    let falls = tag(c,last) != "BreakStmt" && tag(c,last) != "ContinueStmt" && tag(c,last) != "ReturnStmt"
+    let falls = blockFalls(c,body)
     // Each path is generated, killed or left unchanged. Revisit uses only
     // when an outer binding acquires a new move on the back edge.
     for pass in 0..2 {
@@ -1215,7 +1253,7 @@ fn checkMatch(c: Checker, n: Int32, expr: Bool) -> Text {
             let actual = inferNode(inner, body, "")
             if result == "" { result = actual } else { requireType(c, result, actual) }
         } else { checkBlock(inner, body) }
-        parkMoves(c, start)
+        parkMoves(c, start, expr || blockFalls(c,body))
     }
     joinMoves(c, start)
     if result == "" { return "Unit" }
@@ -1320,10 +1358,10 @@ fn checkSelect(c: Checker, cases: Int32, fallback: Int32) -> Unit {
         let name = atom(c, arm, 1)
         if name != "~" { bind(inner, name, typeArg(ty, 0), false) }
         checkBlock(inner, child(c, arm, 3))
-        parkMoves(c, start)
+        parkMoves(c, start, blockFalls(c,child(c,arm,3)))
         arm = sibling(c, arm)
     }
-    if tag(c, fallback) == "Block" { checkBlock(enter(c, fallback), fallback) parkMoves(c, start) }
+    if tag(c, fallback) == "Block" { checkBlock(enter(c, fallback), fallback) parkMoves(c, start, blockFalls(c,fallback)) }
     joinMoves(c, start)
 }
 fn checkParallelBody(c: Checker, n: Int32, nested: Bool) -> Unit {
@@ -1403,14 +1441,27 @@ fn checkStatement(c: Checker, n: Int32) -> Unit {
         let start = snapshotMoves(c)
         if kind == "IfStmt" {
             checkBlock(enter(c, b), b)
-        } else { checkBlock(enter(c, a), a) }
-        parkMoves(c, start)
+            parkMoves(c,start,blockFalls(c,b))
+        } else {
+            let outer = number(c,"moveHandler")
+            mark(c,"moveHandler",n)
+            checkBlock(enter(c,a),a)
+            mark(c,"moveHandler",outer)
+            parkMoves(c,start,blockFalls(c,a))
+            // Restore the entry snapshot and add any moves which may be
+            // visible before a subsequent write in the protected block.
+            let prefix = "interrupted:"+int_to_text(n)+":"
+            for i in 0..number(c,"moves") {
+                let key = fact(c,"move"+int_to_text(i+1))
+                if number(c,prefix+key) != 0 { mark(c,"moved"+key,1) }
+            }
+        }
         if tag(c, d) == "Block" {
             let other = enter(c, d)
             if kind == "TryCatchStmt" { bind(other, c.words[b], "Text", false) }
             checkBlock(other, d)
-            parkMoves(c, start)
-        } else { parkMoves(c,start) }
+            parkMoves(c, start, blockFalls(c,d))
+        } else { parkMoves(c,start,true) }
         joinMoves(c, start)
     } else if kind == "ForStmt" || kind == "WhileStmt" || kind == "DoWhileStmt" {
         var inner = enter(c, n)
@@ -1449,6 +1500,8 @@ fn checkBlock(c: Checker, body: Int32) -> Unit {
     var item = child(c, child(c, body, 1), 0)
     while item != 0 && c.facts["!"] == "" {
         checkStatement(c, item)
+        let handler = number(c,"moveHandler")
+        if handler != 0 { saveMoveEdge(c,"interrupted:"+int_to_text(handler)+":") }
         item = sibling(c, item)
     }
 }

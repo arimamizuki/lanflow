@@ -526,6 +526,23 @@ fn storeLoans(c: Checker, l: Loans, target: Int32, value: Int32, whole: Bool) ->
     reject(c,"cannot store borrowed value through unresolved reference")
     return l
 }
+fn loanExit(c: Checker, l: Loans, body: Int32, live: Text, after: Int32) -> Loans {
+    var state = loanBlock(c,l,body,live,after)
+    if !blockFalls(c,body) { state.head = 0 }
+    return state
+}
+fn saveLoanEdge(c: Checker, l: Loans, kind: Text) -> Unit {
+    let loop = number(c,"loanLoop")
+    if loop == 0 { return }
+    let prefix = "edgeLoans:"+int_to_text(loop)+":"
+    var entry = l
+    entry.head = number(c,prefix+"entry")
+    var prior = l
+    prior.head = number(c,prefix+kind)
+    let merged = joinLoans(entry,prior,l)
+    mark(c,prefix+kind,merged.head)
+    if kind == "ContinueStmt" { mark(c,prefix+"continued",1) }
+}
 fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
     if c.trace { visitSite(c,n) }
     let kind = tag(c, n)
@@ -533,6 +550,10 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
     let b = child(c, n, 2)
     let d = child(c, n, 3)
     if kind == "ParallelForStmt" { return loanStatement(c, l, b, live) }
+    if kind == "BreakStmt" || kind == "ContinueStmt" {
+        saveLoanEdge(c,l,kind)
+        return l
+    }
     if kind == "SpawnStmt" { captureLoans(c,l,n,l,"spawn") }
     if kind == "LetStmt" || kind == "AssignStmt" {
         var value = d
@@ -570,11 +591,11 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
         return storeLoans(c,l,obj,b,false)
     }
     if kind == "WhileStmt" || kind == "IfStmt" || kind == "MatchStmt" { loanExpr(c, l, a, false, false) }
-    if kind == "ForStmt" || kind == "DoWhileStmt" { loanExpr(c, l, b, false, false) }
+    if kind == "ForStmt" { loanExpr(c, l, b, false, false) }
     if kind == "IfStmt" {
-        let left = loanBlock(c,l,b,live,c.jump[n])
+        let left = loanExit(c,l,b,live,c.jump[n])
         var right = l
-        if tag(c,d) == "Block" { right = loanBlock(c,l,d,live,c.jump[n]) }
+        if tag(c,d) == "Block" { right = loanExit(c,l,d,live,c.jump[n]) }
         return joinLoans(l,left,right)
     }
     if kind == "MatchStmt" || kind == "SelectStmt" {
@@ -588,11 +609,11 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
             var inputs = l
             if kind == "MatchStmt" { inputs = patternLoans(c,l,n,i) }
             else { loanExpr(c,l,child(c,arm,2),false,false) }
-            let exitLoans = loanBlock(c,inputs,child(c,arm,index),live,c.jump[n])
+            let exitLoans = loanExit(c,inputs,child(c,arm,index),live,c.jump[n])
             merged = joinLoans(l,merged,exitLoans)
         }
         if kind == "SelectStmt" && tag(c,b) == "Block" {
-            merged = joinLoans(l,merged,loanBlock(c,l,b,live,c.jump[n]))
+            merged = joinLoans(l,merged,loanExit(c,l,b,live,c.jump[n]))
         }
         return merged
     }
@@ -601,28 +622,45 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
         let key = "handlerLoans:"+int_to_text(n)
         mark(c,"activeHandler",n)
         mark(c,key,l.head)
-        let normal = loanBlock(c,l,a,live,n)
+        let normal = loanExit(c,l,a,live,n)
         mark(c,"activeHandler",outer)
         var interrupted = l
         interrupted.head = number(c,key)
-        let recovered = loanBlock(c,interrupted,d,live,c.jump[n])
+        let recovered = loanExit(c,interrupted,d,live,c.jump[n])
         return joinLoans(l,normal,recovered)
     }
     if kind == "WhileStmt" || kind == "DoWhileStmt" || kind == "ForStmt" {
         var body = b
         if kind == "DoWhileStmt" { body = a }
         if kind == "ForStmt" { body = d }
+        let outer = number(c,"loanLoop")
+        let prefix = "edgeLoans:"+int_to_text(n)+":"
+        mark(c,"loanLoop",n)
+        mark(c,prefix+"entry",l.head)
+        mark(c,prefix+"BreakStmt",0)
+        var exits = l
+        if kind == "DoWhileStmt" { exits.head = 0 }
         var inputs = joinLoans(l,l,l)
         while c.facts["!"] == "" {
-            let result = loanBlock(c,inputs,body,live,n)
-            let joined = joinLoans(inputs,inputs,result)
+            mark(c,prefix+"ContinueStmt",0)
+            mark(c,prefix+"continued",0)
+            let result = loanExit(c,inputs,body,live,n)
+            if !blockFalls(c,body) && number(c,prefix+"continued") == 0 { break }
+            var skipped = l
+            skipped.head = number(c,prefix+"ContinueStmt")
+            let post = joinLoans(l,result,skipped)
+            if kind == "WhileStmt" { loanExpr(c,post,a,false,false) }
+            if kind == "DoWhileStmt" { loanExpr(c,post,b,false,false) }
+            exits = joinLoans(l,exits,post)
+            let joined = joinLoans(inputs,inputs,post)
             // The union retains previous origins and removes duplicates.
-            if loanCount(joined) == loanCount(inputs) { return joined }
+            if loanCount(joined) == loanCount(inputs) { break }
             inputs = joined
-            if kind == "WhileStmt" { loanExpr(c,inputs,a,false,false) }
-            if kind == "DoWhileStmt" { loanExpr(c,inputs,b,false,false) }
         }
-        return inputs
+        mark(c,"loanLoop",outer)
+        var stopped = l
+        stopped.head = number(c,prefix+"BreakStmt")
+        return joinLoans(l,exits,stopped)
     }
     let after = c.jump[n]
     for i in 1..4 {
