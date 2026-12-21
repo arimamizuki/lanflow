@@ -1,0 +1,82 @@
+# Supply a fresh directory outside the checkout. No script interpreter is
+# needed beyond the CMake binary already used to bootstrap the compiler.
+cmake_minimum_required(VERSION 3.20)
+if(NOT BUILD OR NOT WORK)
+  message(FATAL_ERROR "Set BUILD and a fresh WORK directory")
+endif()
+get_filename_component(BUILD "${BUILD}" ABSOLUTE)
+get_filename_component(WORK "${WORK}" ABSOLUTE)
+if(EXISTS "${WORK}")
+  message(FATAL_ERROR "Refusing to overwrite existing work directory")
+endif()
+if(WIN32)
+  set(ext .exe)
+endif()
+set(driver "${BUILD}/lanflow-native${ext}")
+if(NOT EXISTS "${driver}")
+  message(FATAL_ERROR "Missing native driver: ${driver}")
+endif()
+file(MAKE_DIRECTORY "${WORK}")
+set(app "${WORK}/示例 Ω")
+set(lib "${WORK}/lib")
+set(src "${lib}/src/numbers.lf")
+set(cache "${WORK}/缓存")
+set(output "${WORK}/native app${ext}")
+file(MAKE_DIRECTORY "${app}/src" "${lib}/src")
+file(WRITE "${app}/lanflow.toml" [=[[package]
+name="app"
+entry="src/main.lf"
+[dependencies]
+lib={ path="../lib", version="^1.0.0" }
+]=])
+file(WRITE "${lib}/lanflow.toml" [=[[package]
+name="lib"
+version="1.2.3"
+entry="src/helper.lf"
+]=])
+file(WRITE "${app}/src/main.lf" "import helper\nfn main() -> Int32 effects {io} { print(answer()) return 0 }\n")
+file(WRITE "${lib}/src/helper.lf" "import numbers\nfn answer() -> Int32 { return twice(21) }\n")
+file(WRITE "${src}" "fn twice(i: Int32) -> Int32 { return i*2 }\n")
+
+function(probe name code expected marker)
+  execute_process(COMMAND ${ARGN} WORKING_DIRECTORY "${WORK}" TIMEOUT 90
+    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE err OUTPUT_STRIP_TRAILING_WHITESPACE
+    ENCODING UTF-8)
+  file(APPEND "${WORK}/transcript.log" "${name} ${ARGN}\nexit=${rc}\n${output}\n${err}\n")
+  if(NOT rc STREQUAL "${code}" OR (NOT "${expected}" STREQUAL "*" AND NOT output STREQUAL "${expected}")
+     OR NOT err MATCHES "${marker}")
+    message(FATAL_ERROR "${name} exit=${rc}, stdout=${output}, stderr=${err}")
+  endif()
+  message(STATUS "passed ${name}")
+endfunction()
+
+probe(lock 0 "*" "" "${driver}" pkg lock "${app}")
+probe(check 0 ok "" "${driver}" "${app}" check --offline --locked)
+probe(emit 0 "" "" "${driver}" "${app}" emit-llvm --locked -o "${WORK}/app.ll")
+set(cmd "${driver}" "${app}" build --locked --offline --cache-dir "${cache}" --verbose -o "${output}")
+probe(cold 0 "" "cache miss" ${cmd})
+probe(cold_output 0 42 "" "${output}")
+file(SHA256 "${output}" cold)
+probe(warm 0 "" "cache hit" ${cmd})
+probe(warm_output 0 42 "" "${output}")
+file(SHA256 "${output}" warm)
+if(NOT warm STREQUAL cold)
+  message(FATAL_ERROR "Cached and original executables differ")
+endif()
+file(WRITE "${src}" "fn twice(x: Int32,y: Int32) -> Int32 { return x+y }\n")
+probe(stale_lock 1 "*" "lock" ${cmd})
+probe(relock 0 "*" "" "${driver}" pkg lock "${app}")
+probe(bad_interface 1 "*" "helper.lf line=2" ${cmd})
+probe(previous_output 0 42 "" "${output}")
+file(WRITE "${lib}/src/helper.lf" "import numbers\nfn answer() -> Int32 { return twice(21,22) }\n")
+probe(refresh 0 "*" "" "${driver}" pkg lock "${app}")
+probe(rebuild 0 "" "cache miss" ${cmd})
+probe(modified 0 43 "" "${output}")
+probe(uncached 0 43 "" "${driver}" "${app}" run --offline)
+probe(tests 0 43 "cache hit" "${driver}" "${app}" test --cache-dir "${cache}" --verbose)
+file(GLOB_RECURSE dirs LIST_DIRECTORIES true "${WORK}/*")
+list(FILTER dirs INCLUDE REGEX "/[.]lf-tmp-")
+if(dirs)
+  message(FATAL_ERROR "Unexpected temporary files: ${dirs}")
+endif()
+message(STATUS "Standalone project checks passed. Cold/warm SHA256 ${cold}")

@@ -96,6 +96,8 @@ jobs:
           python -m bootstrap.check_stdlib --build build/selfhost --output build/proof/stdlib.json
           python -m bootstrap.check_driver --build build/selfhost --output build/proof/driver.json
           python -m bootstrap.check_projects --build build/selfhost --output build/proof/projects.json
+          cmake -DBUILD=build/selfhost "-DWORK=$RUNNER_TEMP/lanflow outside" -P bootstrap/check_offline.cmake
+          cp "$RUNNER_TEMP/lanflow outside/transcript.log" build/proof/offline.log
           python -m bootstrap.check_modules --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --output build/proof/modules.json
       - name: Full direct matrix
