@@ -67,6 +67,17 @@ static inline void *b_alloc(size_t count, size_t size){
 typedef struct BV BV;
 typedef struct BD BD;
 struct BV { int kind, len; union { int32_t i; uint64_t u64; double f; BV (*fn)(BV,BV); void *ptr; const char *s; BV *items; BD *dict; }; };
+#ifdef LF_STDLIB
+/* These pure functions cannot allocate, acquire locks or suspend. */
+extern uint32_t lfcore_key_text(const BV *);
+extern uint32_t lfcore_key_word(uint32_t);
+extern uint32_t lfcore_key_wide(uint64_t);
+extern uint32_t lfcore_map_capacity(uint32_t, uint32_t);
+extern int32_t lfcore_partition(int32_t, int32_t, int32_t, int32_t);
+extern int32_t lfcore_receive(int32_t, int32_t, int32_t);
+extern int32_t lfcore_next_slot(int32_t, int32_t);
+extern uint32_t lfcore_select_index(uint32_t, uint32_t, uint32_t);
+#endif
 enum { B_INT, B_BOOL, B_TEXT, B_BYTES, B_RECORD, B_ENUM, B_ARRAY, B_MAP, B_OK, B_ERR, B_REF, B_MUT, B_FLOAT, B_FN, B_TASK, B_CHANNEL, B_UINT, B_CANCEL, B_UINT64 };
 static inline BV bi(int32_t i){return (BV){B_INT,0,.i=i};}
 static inline BV bu(uint32_t i){return (BV){B_UINT,0,.i=(int32_t)i};}
@@ -298,6 +309,20 @@ typedef struct {
     uint64_t received;
     const char *stage_error;
 } BChannel;
+static inline int b_advance_slot(int slot,int cap){
+#ifdef LF_STDLIB
+    return lfcore_next_slot(slot,cap);
+#else
+    return slot+1>=cap?0:slot+1;
+#endif
+}
+static inline int b_receive_state(BChannel *q,int cancelled){
+#ifdef LF_STDLIB
+    return lfcore_receive(q->count,q->closed,cancelled);
+#else
+    return q->count?1:(q->closed||cancelled?-1:0);
+#endif
+}
 static inline BV b_channel(BV n){
     if(n.i<0)b_fail("negative channel capacity");
     BChannel *q=b_alloc(1,sizeof(*q));
@@ -317,7 +342,7 @@ static inline BV b_try_send(BV handle,BV value){
     if(q->closed)return b_send_closed(q);
     uint64_t before=q->received;
     q->buf[q->write]=value;
-    if(++q->write>=q->cap)q->write=0;
+    q->write=b_advance_slot(q->write,q->cap);
     q->count++;b_wake();
     if(!q->cap){
         while(q->received==before&&!q->closed)b_wait();
@@ -333,14 +358,15 @@ static inline BV b_send(BV handle,BV value){
 /* All receiving operations commit the handoff under the same lock. */
 static inline BV b_take_locked(BChannel *q){
     BV value=q->buf[q->read];
-    if(++q->read>=q->cap)q->read=0;
+    q->read=b_advance_slot(q->read,q->cap);
     q->count--;q->received++;b_wake();
     return value;
 }
 static inline BV b_recv_impl(BV handle,int zero_on_closed){
     BChannel *q=handle.ptr;b_lock();
-    while(!q->count&&!q->closed)b_wait();
-    if(!q->count){
+    int state;
+    while((state=b_receive_state(q,0))==0)b_wait();
+    if(state<0){
         b_unlock();
         if(zero_on_closed)return bi(0);
         b_fail("receive from closed channel");
@@ -363,10 +389,14 @@ static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
     b_lock();
     int picked=-1;
     for(;;){
-        uint32_t base=b_sel_rr++%(uint32_t)n;
+        uint32_t turn=b_sel_rr++;
         int open=0;
         for(int off=0;off<n;off++){
-            int idx=(int)((base+(uint32_t)off)%(uint32_t)n);
+#ifdef LF_STDLIB
+            int idx=(int)lfcore_select_index(turn,(uint32_t)off,(uint32_t)n);
+#else
+            int idx=(int)((turn%(uint32_t)n+(uint32_t)off)%(uint32_t)n);
+#endif
             BChannel *q=chs[idx].ptr;
             if(q->count>0){
                 *out=b_take_locked(q);
@@ -392,8 +422,9 @@ static inline BV b_cancel(BV tok){BCancel *c=tok.ptr;b_lock();c->cancelled=1;b_w
 static inline BV b_is_cancelled(BV tok){BCancel *c=tok.ptr;b_lock();int r=c->cancelled;b_unlock();return bb(r);}
 static inline BV b_recv_cancel(BV handle,BV tok){
     BChannel *q=handle.ptr;BCancel *c=tok.ptr;b_lock();
-    while(!q->count&&!q->closed&&!c->cancelled)b_wait();
-    if(q->count){
+    int state;
+    while((state=b_receive_state(q,c->cancelled))==0)b_wait();
+    if(state>0){
         BV value=b_take_locked(q);
         b_unlock();return b_some(value);
     }
@@ -762,6 +793,11 @@ typedef struct {uint32_t hash;BV key,val;} BSlot;
 struct BD {uint32_t cap,count; BSlot *entries;};
 static inline BV b_map(void){return (BV){B_MAP,0,.dict=b_alloc(1,sizeof(BD))};}
 static inline uint32_t b_hash(BV key){
+#ifdef LF_STDLIB
+    if(key.kind==B_TEXT)return lfcore_key_text(&key);
+    if(key.kind==B_UINT64)return lfcore_key_wide(key.u64);
+    return lfcore_key_word((uint32_t)key.i);
+#else
     uint32_t v=2166136261u;
     if(key.kind==B_TEXT){for(int i=0;i<key.len;i++)v=(v^(unsigned char)key.s[i])*16777619u;}
     else if(key.kind==B_UINT64){
@@ -769,6 +805,7 @@ static inline uint32_t b_hash(BV key){
     }
     else v=(uint32_t)key.i*2654435761u;
     v^=v>>16;return v?v:1;
+#endif
 }
 static inline BSlot *b_find(BD *d,BV key,uint32_t h){
     uint32_t i=h&(d->cap-1);
@@ -778,10 +815,19 @@ static inline BSlot *b_find(BD *d,BV key,uint32_t h){
 static inline void b_put(BV obj,BV key,BV val){
     if(obj.kind==B_ARRAY){if(key.i<0||key.i>=obj.len)b_fail("array bound");obj.items[key.i]=val;return;}
     BD *d=obj.dict;
-    if(d->count>=d->cap-d->cap/4){
+#ifdef LF_STDLIB
+    uint32_t capacity=lfcore_map_capacity(d->count,d->cap);
+    if(!capacity)b_fail("large map");
+#else
+    uint32_t capacity=d->cap;
+    if(d->count>=capacity-capacity/4){
+        if(capacity>=1u<<30)b_fail("large map");
+        capacity=capacity?2*capacity:8;
+    }
+#endif
+    if(capacity!=d->cap){
         uint32_t old=d->cap; BSlot *entries=d->entries;
-        if(old>=1u<<30)b_fail("large map");
-        d->cap=old?2*old:8;d->entries=b_alloc(d->cap,sizeof(BSlot));
+        d->cap=capacity;d->entries=b_alloc(d->cap,sizeof(BSlot));
         for(uint32_t i=0;i<old;i++)if(entries[i].hash)*b_find(d,entries[i].key,entries[i].hash)=entries[i];
     }
     uint32_t h=b_hash(key);BSlot *s=b_find(d,key,h);

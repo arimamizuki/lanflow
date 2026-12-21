@@ -85,7 +85,8 @@ jobs:
             --runtime build/selfhost/llvm_runtime.o --widths-only --jobs 2 --output build/proof/widths
           python -m bootstrap.check_integer_traps --compiler "build/selfhost/stage3$ext" \
             --runtime build/selfhost/llvm_runtime.o --output build/proof/integer-traps.json
-          python -m bootstrap.check_resources --cc clang --output build/proof/resources.json
+          python -m bootstrap.check_resources --cc clang --runtime build/selfhost/llvm_runtime.o \
+            --output build/proof/resources.json
           python -m bootstrap.check_ffi --compiler "build/selfhost/stage3$ext" \
             --ssa-verifier "build/selfhost/verify-ssa$ext" \
             --runtime build/selfhost/llvm_runtime.o --cc clang --output build/proof/ffi.json

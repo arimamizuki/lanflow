@@ -146,8 +146,13 @@ void lf_parallel(BV *fn, int32_t lo, int32_t hi, int32_t workers) {
     BV *jobs[32];
     for (int i = 0; i < workers; i++) {
         BV args = b_group(B_ARRAY, 2);
+#ifdef LF_STDLIB
+        args.items[0] = bi(lfcore_partition(lo,hi,i,workers));
+        args.items[1] = bi(lfcore_partition(lo,hi,i+1,workers));
+#else
         args.items[0] = bi((int32_t)(lo + length * i / workers));
         args.items[1] = bi((int32_t)(lo + length * (i + 1) / workers));
+#endif
         jobs[i] = lf_launch(fn, &args);
     }
     for (int i = 0; i < workers; i++) (void)b_await(*jobs[i]);

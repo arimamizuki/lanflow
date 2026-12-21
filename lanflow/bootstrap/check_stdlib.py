@@ -9,7 +9,7 @@ import tempfile
 
 from bootstrap.check_direct import EXE, HERE, find_tool, invoke
 from bootstrap.check_rejections import rejected
-from bootstrap.runtime_inventory import symbols
+from bootstrap.runtime_inventory import CORE, symbols
 
 EXPECTED = "decodes=75833 searches=74899"
 UTF = "fn utf8_error(x: Bytes) -> Int32 { return 0 }\n"
@@ -33,7 +33,7 @@ def run(build, clang, nm, work, level):
         return row
     row["imports"] = symbols(nm, obj, "--undefined-only")
     row["exports"] = symbols(nm, obj, "--defined-only")
-    if row["imports"] or row["exports"] != ["lfcore_contains", "lfcore_utf8_error"]:
+    if row["imports"] or row["exports"] != CORE:
         return row
     exe = work / ("compare" + EXE)
     results = []
@@ -52,7 +52,16 @@ def run(build, clang, nm, work, level):
         if not output[1].endswith(" after_cleanup=0"):
             return row
         results.append(output[0])
-    row["passed"] = results == [EXPECTED, EXPECTED]
+    policy = work / ("policy" + EXE)
+    cmd = [*options, "-std=c11", "-Wall", "-Werror", HERE / "runtime_policy_compare.c", obj, "-o", policy]
+    if os.name != "nt":
+        cmd.append("-pthread")
+    cc = row["policy_cc"] = invoke(cmd, work, 45)
+    if cc["status"] != 0 or not policy.exists():
+        return row
+    proc = row["policy"] = invoke([policy], work, 45)
+    row["passed"] = (results == [EXPECTED, EXPECTED] and proc["status"] == 0 and
+                     proc["stdout"] == "policy_checks=87301\n" and not proc["stderr"])
     return row
 
 

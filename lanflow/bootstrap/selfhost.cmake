@@ -83,7 +83,7 @@ message(STATUS "Stage0 compiler modules: ${parts}")
 emit(stage0 "${OUT}/stage0-input.lf" stage1)
 compile("${OUT}/stage1.c" stage1)
 function(emit_stdlib compiler name)
-  execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/stdlib/text.lf" --emit-stdlib
+  execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/stdlib/core.lf" --emit-stdlib
     OUTPUT_FILE "${OUT}/${name}.ll" RESULT_VARIABLE rc TIMEOUT 60)
   if(NOT rc STREQUAL "0")
     file(READ "${OUT}/${name}.ll" diagnostic LIMIT 512)

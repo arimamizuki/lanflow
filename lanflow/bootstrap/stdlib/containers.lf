@@ -1,0 +1,39 @@
+// Keys must keep the same placement as the source seed. The zero hash
+// denotes an unused slot, including across table growth.
+fn key_text(value: Text) -> UInt32 {
+    var h: UInt32 = 2166136261
+    for i in 0..text_len(value) {
+        h = (h ^ (text_byte_at(value,i) as UInt32)) * 16777619
+    }
+    h = h ^ (h >> 16)
+    if h == 0 { return 1 }
+    return h
+}
+
+fn key_wide(value: UInt64) -> UInt32 {
+    var h: UInt32 = 2166136261
+    var current = value
+    for i in 0..8 {
+        let byte = (current & 255) as UInt32
+        h = (h ^ byte) * 16777619
+        current = current >> 8
+    }
+    h = h ^ (h >> 16)
+    if h == 0 { return 1 }
+    return h
+}
+
+fn key_word(value: UInt32) -> UInt32 {
+    var h = value * 2654435761
+    h = h ^ (h >> 16)
+    if h == 0 { return 1 }
+    return h
+}
+
+// Zero signals a size error. The allocator owns the slots and rehashes them.
+fn map_capacity(count: UInt32, cap: UInt32) -> UInt32 {
+    if count < cap - cap / 4 { return cap }
+    if cap == 0 { return 8 }
+    if cap >= 1073741824 { return 0 }
+    return cap * 2
+}

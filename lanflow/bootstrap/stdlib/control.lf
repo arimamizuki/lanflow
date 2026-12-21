@@ -1,0 +1,27 @@
+// The caller has validated nonempty ranges and worker counts in 1..32.
+// Modular subtraction preserves the full distance across the signed boundary.
+fn partition(lo: Int32, hi: Int32, edge: Int32, workers: Int32) -> Int32 {
+    let length = ((hi as UInt32) - (lo as UInt32)) as UInt64
+    let delta = length * (edge as UInt64) / (workers as UInt64)
+    return ((lo as UInt32) + (delta as UInt32)) as Int32
+}
+
+// The channel lock stays held while choosing and committing a receive.
+// Drain queued values before reporting cancellation or close.
+fn receive(count: Int32, closed: Int32, cancelled: Int32) -> Int32 {
+    if count > 0 { return 1 }
+    if closed != 0 || cancelled != 0 { return -1 }
+    return 0
+}
+
+fn next_slot(slot: Int32, cap: Int32) -> Int32 {
+    if slot+1 >= cap { return 0 }
+    return slot+1
+}
+
+// Reduce before adding to preserve order when the global counter wraps.
+fn select_index(round: UInt32, offset: UInt32, size: UInt32) -> UInt32 {
+    let candidate = round%size + offset
+    if candidate >= size { return candidate - size }
+    return candidate
+}

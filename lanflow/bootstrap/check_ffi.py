@@ -31,6 +31,8 @@ def main():
     outputs = {"ffi_scalars": "-42\n", "ffi_text": "null Text from C\ninvalid UTF-8\ncopy\n"}
     negatives = {
         "reserved": ('extern "C" fn printf(x: Int32) -> Int32', "direct LLVM: conflicting C symbol printf"),
+        "stdlib": ('extern "C" fn lfcore_contains(x: Int32) -> Int32',
+                   "direct LLVM: conflicting C symbol lfcore_contains"),
         "opaque": ('extern "C" fn take(x: PyValue) -> Int32', "direct LLVM: unsupported C ABI type PyValue"),
         "char": ('extern "C" fn take(x: Char) -> Int32', "direct LLVM: unsupported C ABI type Char"),
         "array": ('extern "C" fn take(x: Array<Int32>) -> Int32',

@@ -953,7 +953,8 @@ fn llForeignDeclarations(g: LL, externs: Int32) -> Unit {
         let ret = llForeignType(c,typeAt(c,decl,3),true)
         let symbol = "@"+name
         if name == "puts" && types == "ptr" && ret == "i32" { continue }
-        var conflict = intrinsic(name) != ""
+        let coreNames = " lfcore_contains lfcore_utf8_error lfcore_key_text lfcore_key_wide lfcore_key_word lfcore_map_capacity lfcore_partition lfcore_receive lfcore_next_slot lfcore_select_index "
+        var conflict = intrinsic(name) != "" || text_contains(coreNames," "+name+" ")
         for k in 0..number(c,"ll.size") {
             let line = g.lines[k]
             if text_contains(line,symbol+" = ") { conflict = true }
@@ -1585,13 +1586,14 @@ fn llFunction(g: LL, n: Int32) -> Unit {
     mark(c,"ll.defer.fn",prevFnDefer)
 }
 // Leaf algorithms use only scalar operations and read-only BV byte access.
-// Fix both exported signatures before producing any output for the linker.
-fn llCoreEntry(g: LL, name: Text, count: Int32, param: Text) -> Unit {
+// Check the exported signatures before producing any output for the linker.
+fn llCoreEntry(g: LL, name: Text, count: Int32, param: Text, result: Text) -> Unit {
     let c = g.c
+    if c.facts["!"] != "" { return }
     let n = number(c,"fn:"+name)
     if n == 0 { reject(c,"stdlib: missing "+name) return }
     let params = child(c,n,2)
-    if arity(c,params) != count || typeAt(c,n,3) != "Int32" || arity(c,child(c,n,5)) != 0 || atom(c,n,8) == "true" {
+    if arity(c,params) != count || typeAt(c,n,3) != result || arity(c,child(c,n,5)) != 0 || atom(c,n,8) == "true" {
         reject(c,"stdlib: bad signature "+name)
         return
     }
@@ -1602,17 +1604,29 @@ fn llCoreEntry(g: LL, name: Text, count: Int32, param: Text) -> Unit {
 }
 fn llCoreProgram(g: LL) -> Int32 effects {io} {
     let c = g.c
-    if arity(c,child(c,1,1)) != 2 { reject(c,"stdlib: unexpected function list") }
+    let count = arity(c,child(c,1,1))
+    if count != 2 && count != 10 { reject(c,"stdlib: unexpected function list") }
     for i in 2..13 {
         if i != 4 && i != 5 && arity(c,child(c,1,i)) != 0 { reject(c,"stdlib: unsupported declaration") }
     }
     llByteAccess(g)
-    if c.facts["!"] == "" { llCoreEntry(g,"contains",2,"Text") }
-    if c.facts["!"] == "" { llCoreEntry(g,"utf8_error",1,"Bytes") }
+    llCoreEntry(g,"contains",2,"Text","Int32")
+    llCoreEntry(g,"utf8_error",1,"Bytes","Int32")
+    if count == 10 {
+        llLine(g,"declare void @llvm.trap()")
+        llCoreEntry(g,"key_text",1,"Text","UInt32")
+        llCoreEntry(g,"key_wide",1,"UInt64","UInt32")
+        llCoreEntry(g,"key_word",1,"UInt32","UInt32")
+        llCoreEntry(g,"map_capacity",2,"UInt32","UInt32")
+        llCoreEntry(g,"partition",4,"Int32","Int32")
+        llCoreEntry(g,"receive",3,"Int32","Int32")
+        llCoreEntry(g,"next_slot",2,"Int32","Int32")
+        llCoreEntry(g,"select_index",3,"UInt32","UInt32")
+    }
     llResolve(g)
     for i in 0..number(c,"ll.size") {
         let code = g.lines[i]
-        if text_contains(code,"call ") && !text_contains(code,"call i32 @lf_byte_at(") {
+        if text_contains(code,"call ") && !text_contains(code,"call i32 @lf_byte_at(") && code != "  call void @llvm.trap()" {
             reject(c,"stdlib: unexpected runtime dependency")
         }
     }

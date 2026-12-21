@@ -32,11 +32,13 @@ def evaluate(samples):
     return sorted(set(failures))
 
 
-def run(cc, level, timeout):
+def run(cc, level, timeout, runtime=None):
     with tempfile.TemporaryDirectory(prefix="lf-resources-") as folder:
         root = Path(folder)
         exe = root / ("probe" + EXE)
         args = [cc, "-std=c11", f"-O{level}", "-Wall", "-Werror", HERE / "runtime_resources.c", "-o", exe]
+        if runtime:
+            args.extend(["-DLF_STDLIB", runtime])
         args += ["-lpsapi"] if os.name == "nt" else ["-pthread", "-lm"]
         build = invoke(args, root, timeout)
         row = dict(opt=level, build=build, failures=["compile"])
@@ -58,11 +60,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cc", default=find_tool("clang", "clang-20", "gcc"))
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--runtime", type=Path, help="link the direct runtime policies in the header probe")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if not args.cc or args.timeout <= 0:
         parser.error("a C compiler and positive timeout are required")
-    rows = [run(args.cc, opt, args.timeout) for opt in (0, 3)]
+    runtime = args.runtime.resolve(strict=True) if args.runtime else None
+    rows = [run(args.cc, opt, args.timeout, runtime) for opt in (0, 3)]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(dict(platform=platform.platform(), rows=rows), indent=2) + "\n",
                            encoding="utf-8")
