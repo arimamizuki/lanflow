@@ -143,6 +143,47 @@ python -m bootstrap.check_ffi --compiler build/selfhost/stage3 --runtime build/s
 
 [模块专项](../bootstrap/check_modules.py)最初 9 项中 8 项通过，错误只报告类型。加入 `--locations` 后验证了入口、依赖、相邻模块和重复函数的错误位置。保留无开关时的诊断和 AST。Windows 的 12 项检查通过，两个不同目录和两种定位设置产生相同 IR。相对导入以当前文件所在目录为根，完成的模块只合并一次，循环依赖报错。只看得到已导入的传递依赖，声明仍在平坦命名空间内，尚无模块私有性或别名隔离。
 
+### 编译器源码导航与引导
+
+[命令入口](../bootstrap/lanflow_front.lf)导入九个模块。按以下顺序每次移动一个模块，每次在 Windows 进行种子冷构建、三代固定点、O0/O3 示例、12 项模块测试，并由拆分前的 `5db6492` 编译器生成新源码的 IR。每一步升级路径与冷构建结果逐字节一致。具体日志在 `build/phase51/windows-x86_64/dev/<模块名>/`。调整声明顺序会改变函数编号，不同源码版本之间没有要求相同的摘要。
+
+| 源码 | 拆分提交 | 职责 |
+| --- | --- | --- |
+| [lexer](../bootstrap/frontend/lexer.lf) | `72681c7` | 字节扫描和词法状态 |
+| [parser](../bootstrap/frontend/parser.lf) | `14de8fa` | 表达式、语句、声明与源位置 |
+| [checker](../bootstrap/frontend/checker.lf) | `19ed563` | 类型、作用域、移动、效果与调用关系 |
+| [borrow](../bootstrap/frontend/borrow.lf) | `3487fba` | 访问冲突、借用与逃逸 |
+| [specialize](../bootstrap/frontend/specialize.lf) | `27a3493` | 实例队列和类型替换 |
+| [c_backend](../bootstrap/frontend/c_backend.lf) | `2f0bf22` | 引导和兼容 C 路径 |
+| [modules](../bootstrap/frontend/modules.lf) | `14d6489` | 相对路径、传递导入与位置映射 |
+| [ssa](../bootstrap/frontend/ssa.lf) | `11af68c` | 控制流、变量定义与 phi 补全 |
+| [llvm](../bootstrap/frontend/llvm.lf) | `9055430` | 直接 LLVM 生成与接口 |
+
+[旧种子](../bootstrap/seed.c)只支持单个输入文件。[CMake](../bootstrap/selfhost.cmake)仅为 stage0 按入口导入顺序生成 `stage0-input.lf`，拒绝重复或无法确定顺序的依赖。后续编译器直接从实际模块构建。种子和校验摘要未变。此处只复验了本批源码的引导兼容性。Phase 54 仍需独立演练和复核候选种子。
+
+### 独立 SSA 检查器
+
+[verify_ssa.lf](../bootstrap/verify_ssa.lf)由 stage1 生成，stage3 复验。检查直接后端输出的函数签名、控制流、终结指令、定义先后、支配关系、phi 前驱、操作数和调用类型。phi 操作数按前驱末尾的使用点处理。首次全矩阵误拒绝了两个 UInt64 十六进制常量，补充合法和非法常量、谓词及转换检查。检查器限于当前直接后端产生的指令形式，对手写的 private LLVM 函数只检查接口。它不负责通用 LLVM 语法验证。SSA 错误目前定位到 IR 行，`--locations` 则保留源程序的部分类型、借用和生成错误位置。
+
+```sh
+python -m bootstrap.check_modules --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --output build/proof/modules.json
+python -m bootstrap.check_ssa --verifier build/selfhost/verify-ssa --output build/proof/verify.json
+python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --ssa-verifier build/selfhost/verify-ssa --jobs 2 --timeout 45 --output build/proof/semantics
+```
+
+复验点 `1b66e2c`。Windows 与 Linux 各 575 项通过、4 项跳过，缺少 Zig 或 Wasmtime。208 项专项、12 项模块、33 项 SSA、66 个精确拒绝、16 个除法陷阱、90 次通道交接、资源和 C 接口探针均通过。[137 行矩阵](matrix/phase51-1b66e2c.csv)与上一阶段逐项状态相同，包含显式拒绝，整体退出码为 1。两端直接路径的 137 份 IR 均通过新检查器，Linux 还通过独立 opt。日志位于 `build/phase51/{windows-x86_64,linux-x86_64}/1b66e2c/`。
+
+### 低内存复验
+
+Linux 首次并发运行构建和全量 pytest 时，临时检出占用了内存文件系统。内核终止 stage2，见 `oom51.log` 和 `failed51.log`。清理已归档的临时副本并顺序运行后通过。进一步检查发现解析器把导入文件单独解析后，又将所有源码拼接并再次解析。`eac2b89` 改为单次解析，在首次访问时分配互不重叠的行号范围，按依赖顺序合并声明。新加载器在两端完成自举和 12 项模块验证。Windows 额外通过 9 份模块 AST、391 项类型和 314 项借用对照。
+
+以下为新旧 stage3 分别编译同一个干净检出 `1b66e2c` 的三次测量。各平台六次生成 IR 均与原始固定点相同。Windows 读取进程峰值工作集，Linux 使用 `/usr/bin/time -v`。两者不作跨系统绝对值比较。Windows 输出在 `dev/rss-before-merge.log` 和 `dev/rss-merged3.log`，Linux 见 `m51.log`。
+
+| 环境和单位 | 原加载器 | 单次解析 |
+| --- | --- | --- |
+| Windows，字节 | 1138896896、1138896896、1138896896 | 668053504、668057600、668057600 |
+| Linux，KiB | 1156224、1156124、1156772 | 692012、691912、691892 |
+
 ## 阶段边界
 
-Phase 51 正在拆分编译器，仍需验证 SSA 和升级链。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
+Phase 52 正在验证运行时迁移。当前仍是自举子集，M2 的开放问题保留。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
