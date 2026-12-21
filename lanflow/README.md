@@ -1,5 +1,7 @@
 # LanFlow 澜语
 
+[搭档交接](HANDOVER_PHASE43.md) · [完整开发规划 · Phase 44–60](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
+
 LanFlow 是一门静态类型语言，包含解释器、原生编译器、LLVM/WASM 输出、工程工具及示例。现在可从仓库内的 C 源码种子独立构建三代编译器，无需安装 Python。自举子集和完整宿主的差异见[自举构建说明](bootstrap/README.md)。
 
 从本目录执行以下命令，即可构建自举编译器并检验各代生成的 C 源码是否一致。

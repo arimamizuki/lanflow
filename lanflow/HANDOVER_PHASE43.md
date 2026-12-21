@@ -1,5 +1,7 @@
 # LanFlow 自举交接 · Phase 43
 
+[完整开发规划 · Phase 44–60](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
+
 **代码基线** [a86892a](https://github.com/arimamizuki/lanflow/commit/a86892a9eb2f9f68f012ef7f6c7e265fe4249246) · **开发分支** `v2-dev` · **主线** LanFlow → SSA → LLVM → 原生程序
 
 ## 目标和验收标准
