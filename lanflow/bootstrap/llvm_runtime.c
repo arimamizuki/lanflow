@@ -53,6 +53,8 @@ void lf_store(BV *v, BV *x) { b_store(*v, *x); }
 
 BV *lf_unwrap(BV *x) { return box(b_must(*x)); }
 BV *lf_try_unwrap(BV *v) { return box(b_unwrap(*v)); }
+BV *lf_unwrap_result(BV *v) { return box(b_must_result(*v)); }
+BV *lf_try_unwrap_result(BV *v) { return box(b_unwrap_result(*v)); }
 int32_t lf_pending(void) { return b_error != NULL; }
 void lf_restore_error(BV *msg) { b_error = msg->s; }
 BV *lf_catch(void) {

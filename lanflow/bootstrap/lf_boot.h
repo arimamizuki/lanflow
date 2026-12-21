@@ -175,6 +175,22 @@ static inline BV b_unwrap(BV x){
     return bi(0);
 }
 static inline BV b_must(BV x){BV v=b_unwrap(x);if(b_error)b_fail(b_error);return v;}
+// Option.none and Result.err share a tag. Only the typed Result unwrap
+// formats the payload. Direct propagation with '?' keeps the original BV.
+static inline BV b_unwrap_result(BV x){
+    if(x.kind==B_OK)return x.items[0];
+    BV v=x.items[0];
+    const char *detail;
+    char number[32];
+    if(v.kind==B_TEXT)detail=v.s;
+    else if(v.kind==B_BOOL)detail=v.i?"True":"False";
+    else if(v.kind==B_INT){snprintf(number,sizeof number,"%d",v.i);detail=number;}
+    else if(v.kind==B_UINT){snprintf(number,sizeof number,"%u",(uint32_t)v.i);detail=number;}
+    else {b_error="unwrap failed";return bi(0);}
+    b_error=b_concat(bt("unwrap called on err: "),bt(detail)).s;
+    return bi(0);
+}
+static inline BV b_must_result(BV x){BV v=b_unwrap_result(x);if(b_error)b_fail(b_error);return v;}
 typedef struct BTask {
     BV closure,result;
     const char *error;

@@ -2865,6 +2865,9 @@ fn emitCall(e: Emitter, callee: Int32, args: Int32) -> Text {
         if name == "lock" { target = "b_mutex_lock" }
         if name == "unlock" { target = "b_mutex_unlock" }
         if name == "unwrap" && number(c, "usesCatch") == 0 { target = "b_must" }
+        if name == "unwrap" && baseType(concrete(e,child(c,args,0))) == "Result" {
+            target = target + "_result"
+        }
     } else if tag(c, callee) != "NameExpr" || number(c, "fn:" + name) == 0 {
         let obj = emitValue(e, callee)
         let actuals = emitGroup(e, args, "B_ARRAY", 0, -1)
@@ -3634,16 +3637,6 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
 fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     let c = g.c
     mark(c,"ll.runtime",1)
-    if name == "unwrap" && number(c,"usesCatch") != 0 {
-        let arg = child(c,args,0)
-        let ty = concrete(g.work,arg)
-        if baseType(ty) == "Result" {
-            let err = typeArg(ty,1)
-            if err == "Text" || err == "Char" || err == "Int32" || err == "Bool" {
-                return llResultValue(g,n,arg,err)
-            }
-        }
-    }
     if name == "file_cap" { return llReg(g,"call ptr @lf_int(i32 0)") }
     if name == "is_ok" || name == "is_some" {
         let obj = llExpr(g,child(c,args,0))
@@ -3688,6 +3681,9 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     }
     var target = name
     if name == "unwrap" && number(c,"usesCatch") != 0 { target = "try_unwrap" }
+    if name == "unwrap" && baseType(concrete(g.work,child(c,args,0))) == "Result" {
+        target = target + "_result"
+    }
     let result = llReg(g,"call ptr @lf_"+target+"("+values+")")
     return llUnbox(g,llType(c,concrete(g.work,n)),result)
 }
@@ -3900,6 +3896,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare void @lf_store(ptr, ptr)")
     llLine(g,"declare ptr @lf_unwrap(ptr)")
     llLine(g,"declare ptr @lf_try_unwrap(ptr)")
+    llLine(g,"declare ptr @lf_unwrap_result(ptr)")
+    llLine(g,"declare ptr @lf_try_unwrap_result(ptr)")
     llLine(g,"declare i32 @lf_pending()")
     llLine(g,"declare ptr @lf_catch()")
     llLine(g,"declare void @lf_restore_error(ptr)")
@@ -4293,9 +4291,8 @@ fn llPropagate(g: LL) -> Unit {
     llUnwind(g)
     llStart(g,nextBlock)
 }
-// Option.none and Result.err share a runtime tag. Use the static type at
-// unwrap, leaving the original error payload intact for equality and '?'.
-fn llResultValue(g: LL, n: Int32, arg: Int32, errorType: Text) -> Text {
+// A failed '?' returns the original Result after the function's defers.
+fn llResultValue(g: LL, n: Int32, arg: Int32) -> Text {
     let c = g.c
     let res = llExpr(g,arg)
     let tagVal = llReg(g,"load i32, ptr "+res)
@@ -4303,25 +4300,8 @@ fn llResultValue(g: LL, n: Int32, arg: Int32, errorType: Text) -> Text {
     let failure = llId(c)
     llBranch(g,llReg(g,"icmp eq i32 "+tagVal+", 8"),success,failure)
     llStart(g,failure)
-    if tag(c,n) == "TryExpr" {
-        llRunDefers(g,number(c,"ll.defer.fn"))
-        if llHere(c) != 0 { llLine(g,"  ret ptr "+res) }
-    } else {
-        let value = llReg(g,"call ptr @lf_field(ptr "+res+", i32 0)")
-        var detail = value
-        if errorType == "Int32" {
-            detail = llReg(g,"call ptr @lf_int_to_text(ptr "+value+")")
-        } else if errorType == "Bool" {
-            let bit = llUnbox(g,"i1",value)
-            let yes = llString(g,"\"True\"")
-            let no = llString(g,"\"False\"")
-            detail = llReg(g,"select i1 "+bit+", ptr "+yes+", ptr "+no)
-        }
-        let prefix = llString(g,"\"unwrap called on err: \"")
-        let message = llReg(g,"call ptr @lf_concat(ptr "+prefix+", ptr "+detail+")")
-        llLine(g,"  call void @lf_restore_error(ptr "+message+")")
-        llUnwind(g)
-    }
+    llRunDefers(g,number(c,"ll.defer.fn"))
+    if llHere(c) != 0 { llLine(g,"  ret ptr "+res) }
     llStart(g,success)
     let payload = llReg(g,"call ptr @lf_unwrap(ptr "+res+")")
     return llUnbox(g,llType(c,concrete(g.work,n)),payload)
@@ -4421,7 +4401,7 @@ fn llValue(g: LL, n: Int32) -> Text {
         if src == "Float64" && dst == "Int32" { return llReg(g,"call i32 @llvm.fptosi.sat.i32.f64(double "+val+")") }
         return reject(c,"direct LLVM: unsupported cast "+src+" to "+dst)
     }
-    if kind == "TryExpr" { return llResultValue(g,n,child(c,n,1),"") }
+    if kind == "TryExpr" { return llResultValue(g,n,child(c,n,1)) }
     if kind == "FloatLiteral" { return llFloatConst(word) }
     if kind == "CharLiteral" || kind == "StringLiteral" { return llString(g,word) }
     if kind == "TupleLiteral" || kind == "RecordLiteral" || kind == "MapLiteral" || kind == "ArrayLiteral" { return llAggregate(g,n,kind) }
@@ -4736,6 +4716,9 @@ fn llPushDefer(c: Checker, body: Int32, base: Int32) -> Unit {
     mark(c,key+"prev",number(c,"ll.defer.top"))
     mark(c,key+"base",base)
     mark(c,key+"handler",number(c,"ll.catch"))
+    mark(c,key+"break",number(c,"ll.break"))
+    mark(c,key+"next",number(c,"ll.next"))
+    mark(c,key+"loop",number(c,"ll.defer.loop"))
     mark(c,key+"body",body)
     mark(c,"ll.defer.top",id)
     // Remember binding IDs, not values. A catch or loop can shadow a name
@@ -4766,19 +4749,32 @@ fn llRunDefers(g: LL, targetBase: Int32) -> Unit {
     let c = g.c
     let saved = number(c,"ll.defer.top")
     let handler = number(c,"ll.catch")
+    let exitLoop = number(c,"ll.break")
+    let nextLoop = number(c,"ll.next")
+    let loopBase = number(c,"ll.defer.loop")
     var i = saved
     while i != targetBase && llHere(c) != 0 && c.facts["!"] == "" {
+        if i == 0 {
+            reject(c,"direct LLVM: invalid cleanup scope")
+            break
+        }
         let key = llKey(i)
         // As in Interpreter._block, a new error escapes this block's
         // cleanup loop. Only enclosing blocks still need to unwind.
         mark(c,"ll.defer.top",number(c,key+"base"))
         mark(c,"ll.catch",number(c,key+"handler"))
+        mark(c,"ll.break",number(c,key+"break"))
+        mark(c,"ll.next",number(c,key+"next"))
+        mark(c,"ll.defer.loop",number(c,key+"loop"))
         llSwapDeferBindings(c,key)
         llBlock(g,number(c,key+"body"))
         llSwapDeferBindings(c,key)
         i = number(c,key+"prev")
     }
     mark(c,"ll.catch",handler)
+    mark(c,"ll.break",exitLoop)
+    mark(c,"ll.next",nextLoop)
+    mark(c,"ll.defer.loop",loopBase)
     mark(c,"ll.defer.top",saved)
 }
 fn llBlock(g: LL, block: Int32) -> Unit {
