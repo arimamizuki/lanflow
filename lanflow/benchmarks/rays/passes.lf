@@ -1,0 +1,24 @@
+fn invariant(seed: Int32, count: Int32) -> Int32 {
+    let dead = seed*73933
+    let bias = 6*7
+    var value = 0
+    for i in 0..count {
+        let step = seed*53
+        value = value + ((i ^ step) & 7)
+    }
+    return value + bias
+}
+fn fixed() -> Int32 {
+    let a = [12,15,42]
+    return a[2]
+}
+fn runtimeIndex(a: Array<Int32>, i: Int32) -> Int32 {
+    return a[i]
+}
+fn main() -> Int32 {
+    if invariant(11,1024) != 3626 { return 1 }
+    if fixed() != 42 { return 2 }
+    if runtimeIndex([1,42],1) != 42 { return 3 }
+    print(42)
+    return 0
+}

@@ -35,9 +35,12 @@ def main():
     args.output.parent.mkdir(exist_ok=True,parents=True)
     rows = []
     cases = [("snapshots",(HERE/"direct_snapshot.lf").read_text(encoding="utf8"),1),
+             ("passes",(HERE.parent/"benchmarks"/"rays"/"passes.lf").read_text(encoding="utf8"),0),
              ("closure",ESCAPE,0)]
     cases += [("bounds"+str(i),BAD.replace("INDEX",n),0)
               for i,n in enumerate(("-1","3","(-2147483647-1)","2147483647"))]
+    cases.append(("boundsRebound", BAD.replace("let xs","var xs").replace(
+        "return xs[INDEX]", "xs = [1]\n    return xs[2]"),0))
     with tempfile.TemporaryDirectory(prefix="lf-read-") as tmp:
         work = Path(tmp)
         for name,source,slots in cases:
@@ -51,6 +54,10 @@ def main():
                 row["local_slots"] = data.count(" = alloca %BV")
                 if not args.reference and ("call ptr @lf_array_slot(" not in data or row["local_slots"]!=slots):
                     raise RuntimeError("unexpected descriptor lifetime or boxed index")
+                if not args.reference:
+                    proven = data.count("call ptr @lf_proven_slot(")
+                    if proven != int(name == "passes"):
+                        raise RuntimeError(f"unexpected number of eliminated checks: {proven}")
                 for opt in ("0","3"):
                     command(row,"cc"+opt,[args.clang,*FLAGS,"-O"+opt,ir,build/"llvm_runtime.o",*THREADS,"-o",exe],work)
                     if name.startswith("bounds"):

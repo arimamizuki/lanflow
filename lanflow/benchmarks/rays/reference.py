@@ -2,7 +2,28 @@
 from math import sqrt
 from pathlib import Path
 import json
+import os
 import time
+
+
+def peak_bytes():
+    if os.name == "nt":
+        import ctypes as c
+        class Counters(c.Structure):
+            _fields_ = [("cb",c.c_uint32),("faults",c.c_uint32),("peak",c.c_size_t),
+                        ("rest",c.c_size_t*7)]
+        counters = Counters()
+        counters.cb = c.sizeof(counters)
+        if not c.windll.psapi.GetProcessMemoryInfo(c.c_void_p(-1),c.byref(counters),counters.cb):
+            raise c.WinError()
+        return counters.peak
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024
+
+
+def process_stripe(nodes,start,stop):
+    buf = stripe(nodes,start,stop)
+    return os.getpid(),peak_bytes(),buf
 
 
 def leaf(x,y,z):
@@ -75,12 +96,20 @@ def main():
     start = time.perf_counter_ns()
     nodes = scene()
     ready = time.perf_counter_ns()
+    children = {}
     if mode == "0":
         buf = stripe(nodes,0,100)
     else:
         with executor(max_workers=workers) as pool:
-            jobs = [pool.submit(stripe,nodes,100*i//workers,100*(i+1)//workers) for i in range(workers)]
-            buf = b"".join(f.result() for f in jobs)
+            fn = process_stripe if mode.startswith("p") else stripe
+            jobs = [pool.submit(fn,nodes,100*i//workers,100*(i+1)//workers) for i in range(workers)]
+            if mode.startswith("p"):
+                results = [f.result() for f in jobs]
+                for pid,peak,_ in results:
+                    children[pid] = max(children.get(pid,0),peak)
+                buf = b"".join(chunk for _,_,chunk in results)
+            else:
+                buf = b"".join(f.result() for f in jobs)
     rendered = time.perf_counter_ns()
     if len(buf)!=16000 or 0 in buf:
         raise ValueError("unwritten pixel")
@@ -88,7 +117,8 @@ def main():
     Path("frame.pgm").write_bytes(b"P5\n160 100\n255\n"+buf)
     done = time.perf_counter_ns()
     print(json.dumps(dict(start_ns=start,build_ns=ready-start,render_ns=rendered-ready,
-                          check_ns=writing-rendered,write_ns=done-writing,end_ns=done)))
+                          check_ns=writing-rendered,write_ns=done-writing,end_ns=done,
+                          peak_bytes=peak_bytes(),worker_peaks=children)))
 
 
 if __name__ == "__main__":
