@@ -293,6 +293,8 @@ class _SSAC11Emitter:
                                 changed |= record(res, Type(wrap, (self._resolve(fld.type_name),)))
                     elif op == "borrow.index" and len(args) >= 3:
                         ct = self._resolve(self._arg_type(args[0], reg_types))
+                        if _is_ref_type(ct):
+                            ct = self._resolve(ct.args[0])
                         self.ce.ctype(ct)
                         if (ct.name == "Array" and ct.args) or (ct.name == "Map" and len(ct.args) == 2):
                             elem = INT if ct.args[-1] == ANY else ct.args[-1]
@@ -1875,14 +1877,18 @@ class _SSAC11Emitter:
                     rhs = f"&(({self._fmt_arg(args[0])}){sep}{args[1]})"
                 elif op == "borrow.index":
                     ct = self._resolve(self._arg_type(args[0], reg_types))
+                    collection = self._fmt_arg(args[0])
+                    if _is_ref_type(ct):
+                        ct = self._resolve(ct.args[0])
+                        collection = f"*({collection})"
                     self.ce.ctype(ct)
                     if ct.name == "Array" and ct.args:
                         elem = INT if ct.args[0] == ANY else ct.args[0]
-                        rhs = f"lf_arr_at_{self.ce._mangle(elem)}({self._fmt_arg(args[0])}, {self._fmt_arg(args[1])})"
+                        rhs = f"lf_arr_at_{self.ce._mangle(elem)}({collection}, {self._fmt_arg(args[1])})"
                     elif ct.name == "Map" and len(ct.args) == 2:
                         kt = TEXT if ct.args[0] == ANY else ct.args[0]
                         vt = INT if ct.args[1] == ANY else ct.args[1]
-                        rhs = f"lf_map_at_{self.ce._mangle(kt)}_{self.ce._mangle(vt)}({self._fmt_arg(args[0])}, {self._fmt_arg(args[1])})"
+                        rhs = f"lf_map_at_{self.ce._mangle(kt)}_{self.ce._mangle(vt)}({collection}, {self._fmt_arg(args[1])})"
                     else:
                         raise LanFlowError(f"C11 index borrow requires Array<T> or Map<K,V>, got {ct}")
                 elif op == "borrow.val":

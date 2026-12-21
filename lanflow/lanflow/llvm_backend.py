@@ -713,7 +713,7 @@ class _LLVMEmitter:
                         raw_types[ins.result] = f"{'MutRef' if mode == 'mut' else 'Ref'}<{inner}>"
                         val_types[ins.result] = "ptr"
                     elif ins.op == "borrow.index" and ins.args:
-                        arr_raw = raw_types.get(ins.args[0], "Array<Int32>")
+                        arr_raw = _unwrap_ref_raw(raw_types.get(ins.args[0], "Array<Int32>"))
                         if arr_raw.startswith("Map<"):
                             inner = _split_top_args(arr_raw[4:-1])[1]
                         else:
@@ -926,10 +926,14 @@ class _LLVMEmitter:
             lines.append(f"  {found} = call i1 @lf_llvm_map_get(ptr {m}, ptr {key}, ptr {out})")
             return found, out
 
+        # LLVM shares a namespace for block labels, parameters and SSA values.
+        # A source binding such as "entry" may occupy a generated block name.
+        labels = {b.name: ("lf.bb." + b.name if "%" + b.name in val_types else b.name)
+                  for b in fn.blocks}
         # Each ? splits a block. Its last success edge feeds successor phis,
         # including back edges whose predecessor hasn't been emitted yet.
         try_labels = {}
-        exits = {}
+        exits = labels.copy()
         for block in fn.blocks:
             for inst in block.instructions:
                 if inst.op == "try.unwrap":
@@ -947,7 +951,7 @@ class _LLVMEmitter:
         fusions = _text_fusions(fn, raw_types)
         entry_pos = len(lines) + 1
         for bi, blk in enumerate(fn.blocks):
-            lines.append(f"{blk.name}:")
+            lines.append(f"{labels[blk.name]}:")
             if bi == 0:
                 if is_main:
                     small = not self.target.startswith("wasm") and _short_native_tasks(self.module)
@@ -1019,11 +1023,11 @@ class _LLVMEmitter:
                         self.loop_metadata.append(
                             f'!{tag} = distinct !{{!{tag}, !{{!"llvm.loop.vectorize.width", i32 4}}}}')
                         hint = f", !llvm.loop !{tag}"
-                    lines.append(f"  br label %{ins.args[0]}{hint}")
+                    lines.append(f"  br label %{labels[ins.args[0]]}{hint}")
                     terminated = True
                 elif op == "br_if":
                     _, cond_v = load_val(ins.args[0], val_types)
-                    lines.append(f"  br i1 {cond_v}, label %{ins.args[1]}, label %{ins.args[2]}")
+                    lines.append(f"  br i1 {cond_v}, label %{labels[ins.args[1]]}, label %{labels[ins.args[2]]}")
                     terminated = True
                 elif op == "parallel.release":
                     for i, arg in enumerate(ins.args):
@@ -1061,7 +1065,7 @@ class _LLVMEmitter:
                     for item in ins.args:
                         bname, vname = item.split(":", 1)
                         _, vv = self._op_arg(vname, val_types)
-                        pairs.append(f"[ {vv}, %{exits.get(bname, bname)} ]")
+                        pairs.append(f"[ {vv}, %{exits[bname]} ]")
                     lines.append(f"  {ins.result} = phi {rty} {', '.join(pairs)}")
                     initialize_result(ins.result, deferred_phi_stores)
                 elif op == "move" and ins.result:
@@ -1328,16 +1332,23 @@ class _LLVMEmitter:
                             base_ptr = storage_slots.get(source) or ensure_slot(source, rty, rv, lines)
                     lines.append(f"  {ins.result} = getelementptr inbounds %rec.{rec_raw}, ptr {base_ptr}, i32 0, i32 {fidx}")
                 elif op == "borrow.index" and ins.result:
-                    arr_raw = raw_types.get(ins.args[0], "Array<Int32>")
+                    # A borrowed place may still be a reference to the collection.
+                    # Map and Ref<Map> are both ptr, but only the latter needs a load.
+                    raw = raw_types.get(ins.args[0], "Array<Int32>")
+                    arr_raw = _unwrap_ref_raw(raw)
+                    _, av = load_val(ins.args[0])
+                    if arr_raw != raw:
+                        ty = _llvm_ty(arr_raw, self.record_names, self.payload_enums)
+                        tmp = self._next_tmp()
+                        lines.append(f"  {tmp} = load {ty}, ptr {av}")
+                        av = tmp
                     if arr_raw.startswith("Map<"):
                         self.rt_symbols.add("map_borrow")
-                        _, m = load_val(ins.args[0])
                         key = value_slot(ins.args[1])
-                        lines.append(f"  {ins.result} = call ptr @lf_llvm_map_borrow(ptr {m}, ptr {key})")
+                        lines.append(f"  {ins.result} = call ptr @lf_llvm_map_borrow(ptr {av}, ptr {key})")
                         continue
                     eraw = arr_raw[6:-1].strip() if arr_raw.startswith("Array<") else "Int32"
                     ety = _llvm_ty(eraw, self.record_names, self.payload_enums)
-                    _, av = load_val(ins.args[0], val_types)
                     _, iv = load_val(ins.args[1], val_types)
                     check_index(av, iv)
                     bp = self._next_tmp()
@@ -1840,7 +1851,7 @@ class _LLVMEmitter:
                 if bi + 1 == len(fn.blocks):
                     cleanup(release_on_return)
                 if bi + 1 < len(fn.blocks):
-                    lines.append(f"  br label %{fn.blocks[bi + 1].name}")
+                    lines.append(f"  br label %{labels[fn.blocks[bi + 1].name]}")
                 elif is_task:
                     if is_async_task:
                         self.rt_symbols.add("future_complete")

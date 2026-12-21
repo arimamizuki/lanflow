@@ -1143,7 +1143,9 @@ class Lowerer:
         next_block = current
         for index, (pattern, guard, arm) in enumerate(statement.arms):
             arm_block = self._new_block("match_arm")
-            fallback = self._new_block("match_next") if index + 1 < len(statement.arms) else join
+            # PatternChecker proves exhaustiveness. A failed test on the last
+            # variant would add a spurious predecessor with no incoming phi value.
+            fallback = self._new_block("match_next") if index + 1 < len(statement.arms) else None
             if pattern == "_" or fallback is None:
                 next_block.instructions.append(IRInstruction("jump", None, (arm_block.name,)))
             else:
@@ -1171,11 +1173,9 @@ class Lowerer:
                 end.instructions.append(IRInstruction("jump", None, (join.name,)))
                 arm_paths.append((end, dict(self.names), dict(self.moved)))
             created.extend([*nested, arm_block])
-            if fallback is not join:
+            if fallback is not None:
                 created.append(fallback)
-            next_block = fallback
-        if next_block is not join and not self._terminated(next_block):
-            next_block.instructions.append(IRInstruction("jump", None, (join.name,)))
+                next_block = fallback
         if arm_paths:
             self.names, self.moved = self._merge_exit(join, arm_paths, incoming)
         else:

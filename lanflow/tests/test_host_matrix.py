@@ -45,6 +45,8 @@ def test_llvm_aggregate_cases(name, level, tmp_path):
     "tcp_stale_handle", "tcp_port_range", "tcp_binary_eof", "tcp_port_busy",
     "tcp_text_eof", "files_capability", "files_utf8", "monotonic_environment",
     "bytes_invalid_and_empty", "stored_rebind", "stored_record_ref", "stored_alias_ref",
+    "flow_match_released", "flow_enum_unwrap", "call_store_map_read", "chain_map_ok",
+    "chain_rebind_clears", "map_ref_write", "map_ref_read", "map_ref_entry",
 ])
 def test_host_edges(mode, level, name, tmp_path):
     case = EDGES[name]

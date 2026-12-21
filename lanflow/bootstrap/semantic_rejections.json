@@ -1,5 +1,15 @@
 [
   {
+    "name": "map_ref_shared_write",
+    "source": "fn change(dst: &Map<Int32,Int32>) -> Unit { dst[0] = 3 }\nfn main() -> Int32 { var data=Map{0:2} change(&data) return data[0] }\n",
+    "expected": "cannot assign through immutable reference"
+  },
+  {
+    "name": "map_ref_shared_deref_write",
+    "source": "fn change(dst: &Map<Int32,Int32>) -> Unit { (*dst)[0] = 3 }\nfn main() -> Int32 { var data=Map{0:2} change(&data) return data[0] }\n",
+    "expected": "cannot assign through immutable reference"
+  },
+  {
     "name": "borrow_mut_array_twice",
     "source": "fn main() -> Int32 { var x = 42 let a = [&mut x,&mut x] return *a[0] }\n",
     "expected": "cannot borrow already borrowed binding x"

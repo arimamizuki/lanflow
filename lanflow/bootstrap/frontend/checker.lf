@@ -1314,7 +1314,7 @@ fn assignPart(c: Checker, target: Int32, value: Int32, field: Bool) -> Unit {
         let rootTy = inferNode(c, cur, "")
         let rootBase = baseType(rootTy)
         if rootBase == "Ref" { reject(c, "cannot assign through immutable reference") }
-        else if tag(c, cur) == "DerefExpr" && (field || rootBase == "Array" || cur != obj) {
+        else if tag(c, cur) == "DerefExpr" && (field || rootBase == "Array" || rootBase == "Map" || cur != obj) {
             let refTy = baseType(inferNode(c, child(c, cur, 1), ""))
             if refTy == "Ref" || (!field && refTy != "MutRef") { reject(c, "cannot assign through immutable reference") }
             if refTy != "MutRef" { reject(c, "field assignment target must be a mutable reference") }

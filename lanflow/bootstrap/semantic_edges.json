@@ -546,6 +546,24 @@
     "stdout": ""
   },
   {
+    "name": "map_ref_write",
+    "source": "fn change(dst: &mut Map<Int32,Int32>) -> Unit { (*dst)[0] = dst[0] + 40 }\nfn main() -> Int32 { var data=Map{0:2} change(&mut data) return data[0] }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "map_ref_read",
+    "source": "fn read(dst: &Map<Int32,Int32>) -> Int32 { return dst[0] }\nfn main() -> Int32 { let data=Map{0:42} return read(&data) }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "map_ref_entry",
+    "source": "fn read(dst: &Map<Int32,Int32>) -> Int32 { let entry = &dst[0] return *entry }\nfn main() -> Int32 { let data=Map{0:42} return read(&data) }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
     "name": "call_store_map_read",
     "source": "fn put(dst:&mut Map<Int32,&Int32>,src:&Int32) -> Unit { dst[0]=src }\nfn main() -> Int32 { var x=1 var y=42 var a=Map{0:&x} put(&mut a,&y) let v=*a[0] y=4 return v }\n",
     "status": 42,

@@ -569,7 +569,9 @@ class TypeChecker:
                 if target_type.name == "Ref":
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
                 raise LanFlowError("assignment target must be a mutable reference", statement.span)
-            self._require_same(target_type.args[0], self._expr(statement.value, env), statement.span)
+            pointee = target_type.args[0]
+            self._require_same(pointee, self._expr(statement.value, env, pointee), statement.span)
+            self._refine_expr_type(statement.value, pointee)
         elif isinstance(statement, FieldAssignStmt):
             target_expr = statement.target.target
             target_type = self._expr(target_expr, env, projection=True)
@@ -637,7 +639,7 @@ class TypeChecker:
                 root_type = self._expr(cur, env)
                 if root_type.name == "Ref":
                     raise LanFlowError("cannot assign through immutable reference", statement.span)
-                if isinstance(cur, DerefExpr) and (root_type.name == "Array" or cur is not statement.target.collection):
+                if isinstance(cur, DerefExpr) and (root_type.name in {"Array", "Map"} or cur is not statement.target.collection):
                     reference = cur.operand.inferred_type
                     if reference.name != "MutRef":
                         raise LanFlowError("cannot assign through immutable reference", statement.span)
@@ -965,7 +967,7 @@ class TypeChecker:
             index_type = self._expr(expression.index, env)
             if collection.name in {"Ref", "MutRef"} and len(collection.args) == 1:
                 collection = collection.args[0]
-                if collection.name == "Array":
+                if collection.name in {"Array", "Map"}:
                     # Normalize p[i] and (*p)[i] to the same typed place. The
                     # assignment checker above still validates write access.
                     operand = expression.collection
