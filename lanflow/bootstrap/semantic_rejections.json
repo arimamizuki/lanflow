@@ -519,5 +519,20 @@
     "name": "call_store_nested",
     "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box, val:&Int32) -> Int32 { dst.p=val return 42 }\nfn use(k:Int32) -> Int32 {return k}\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } let z=use(save(&mut r,&y)) y=4 return *r.p }\n",
     "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_duplicate_exclusive",
+    "source": "fn copy(a:&mut Int32,b:&mut Int32)->Unit { *a=*b }\nfn main()->Int32 { var n=42 let p=&mut n copy(p,p) return n }\n",
+    "expected": "cannot borrow already borrowed binding n"
+  },
+  {
+    "name": "call_rebind_ref",
+    "source": "fn set(dst:&mut &Int32, src:&Int32) -> Unit { *dst=src }\nfn main()->Int32 {var x=2 var y=42 var p=&x set(&mut p,&y) y=4 return *p}\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "call_store_maybe",
+    "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box,src:&Int32,flag:Bool)->Unit { if flag { dst.p=src } }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } save(&mut r,&y,true) y=2 return *r.p }\n",
+    "expected": "cannot write borrowed binding y"
   }
 ]

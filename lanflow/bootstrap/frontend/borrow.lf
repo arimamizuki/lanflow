@@ -363,6 +363,11 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
                     return
                 }
                 loanExpr(c, temp, arg, list.head != 0, false)
+                // Reborrow the named handle once. The temporary still
+                // conflicts with later arguments that alias this one.
+                if tag(c,arg) == "NameExpr" && baseType(inferred(c,arg)) == "MutRef" {
+                    temp = loanFilter(c,temp,atom(c,arg,1),"",0)
+                }
                 temp = registerLoans(c, temp, list, "#arg", false, true)
                 arg = sibling(c, arg)
             }
@@ -418,6 +423,83 @@ fn loanCount(l: Loans) -> Int32 {
 }
 // Partial stores keep other members' possible origins. Through a local
 // mutable reference, attach the new loan to the original storage.
+fn storageArg(c: Checker, arg: Int32) -> Bool {
+    let ty = inferred(c,arg)
+    if baseType(ty) != "MutRef" { return false }
+    return loanCarrier(c,typeArg(ty,0))
+}
+fn mayStore(c: Checker, callee: Int32) -> Bool {
+    if tag(c,callee) != "NameExpr" { return true }
+    let decl = number(c,"fn:"+atom(c,callee,1))
+    if decl == 0 { return true }
+    let key = "stores:"+int_to_text(decl)
+    if number(c,key) != 0 { return number(c,key) == 1 }
+    // A store or a forwarded destination can extend an input loan.
+    // Read-only calls do not change the destination's possible contents.
+    let body = child(c,decl,4)
+    for i in body..c.jump[body] {
+        if c.words[i] == "(" {
+            let kind = tag(c,i)
+            if kind == "FieldAssignStmt" || kind == "IndexAssignStmt" || kind == "DerefAssignStmt" {
+                if loanCarrier(c,inferred(c,child(c,i,2))) { mark(c,key,1) return true }
+            }
+            if kind == "CallExpr" {
+                var arg = child(c,child(c,i,2),0)
+                while arg != 0 {
+                    if storageArg(c,arg) { mark(c,key,1) return true }
+                    arg = sibling(c,arg)
+                }
+            }
+        }
+    }
+    mark(c,key,2)
+    return false
+}
+fn callStores(c: Checker, initial: Loans, n: Int32) -> Loans {
+    if c.words[n] != "(" { return initial }
+    let kind = tag(c,n)
+    if kind == "Block" || kind == "AsyncExpr" || kind == "LambdaExpr" { return initial }
+    var l = initial
+    var item = child(c,n,0)
+    while item != 0 {
+        if c.words[item] == "(" { l = callStores(c,l,item) }
+        item = sibling(c,item)
+    }
+    if kind != "CallExpr" { return l }
+    let args = child(c,n,2)
+    var empty = l
+    empty.head = 0
+    for i in 0..arity(c,args) {
+        let dst = child(c,args,i)
+        if storageArg(c,dst) && mayStore(c,child(c,n,1)) {
+            let targets = origins(c,l,dst,empty,false)
+            let id = targets.head
+            var resolved = false
+            let prefix = "param"+int_to_text(l.params)+":"
+            if id != 0 {
+                resolved = targets.next[id] == 0 && targets.exclusive[id] && !map_contains(c.ids,prefix+targets.roots[id])
+            }
+            for j in 0..arity(c,args) {
+                let src = child(c,args,j)
+                if i != j && loanCarrier(c,inferred(c,src)) {
+                    let list = origins(c,l,src,empty,false)
+                    var k = list.head
+                    while k != 0 {
+                        let owner = list.roots[k]
+                        if text_byte_at(owner,0) == 35 { reject(c,"cannot store reference to temporary value") return l }
+                        if !resolved && !map_contains(c.ids,prefix+owner) {
+                            reject(c,"cannot store borrowed value through unresolved reference")
+                            return l
+                        }
+                        k = list.next[k]
+                    }
+                    if resolved { l = registerLoans(c,l,list,targets.roots[id],false,false) }
+                }
+            }
+        }
+    }
+    return l
+}
 fn storeLoans(c: Checker, l: Loans, target: Int32, value: Int32, whole: Bool) -> Loans {
     var empty = l
     empty.head = 0
@@ -580,6 +662,7 @@ fn loanBlock(c: Checker, initial: Loans, body: Int32, parent: Text, after: Int32
             }
             l = loanFilter(c, l, "", prefix, n)
         }
+        l = callStores(c,l,n)
         l = loanStatement(c, l, n, prefix)
         // An exception can transfer control before the next reassignment.
         let handler = number(c,"activeHandler")

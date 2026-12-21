@@ -42,6 +42,8 @@ class Borrowck:
         self._aliases = {a.name: a.target for a in getattr(program, "type_aliases", [])}
         self._records = {r.name:r for r in program.records}
         self._enums = {e.name:e for e in program.enums}
+        self._functions = {fn.name: fn for fn in program.functions}
+        self._writes_references = {}
         self._handlers = []
         facts = OwnershipFacts({}, [])
         for fn in program.functions:
@@ -113,6 +115,7 @@ class Borrowck:
             for ref in list(active):
                 if ref not in future:
                     del active[ref]
+            self._call_stores(stmt, active, params or set(), records, facts)
             self._statement(stmt, active, records, facts, fn_name, return_name,
                             params or set(), after)
             # If the next operation raises, the handler may observe this
@@ -229,6 +232,54 @@ class Borrowck:
         for ref, _ in self._captured_borrows(node, active):
             self._violate(facts, f"cannot capture borrowed binding {ref} in {kind}", node.span)
             break
+
+    def _storage_arg(self, arg):
+        ty = getattr(arg, "inferred_type", None)
+        return (getattr(ty, "name", None) == "MutRef" and ty.args
+                and self._contains_reference(ty.args[0]))
+
+    def _may_store(self, callee):
+        # Unknown calls and forwarding functions may retain a loan. Prove
+        # simple readers free of stores so their other arguments can expire.
+        if not isinstance(callee, NameExpr) or callee.name not in self._functions:
+            return True
+        if callee.name not in self._writes_references:
+            body = self._functions[callee.name].body
+            self._writes_references[callee.name] = any(
+                (isinstance(item, (FieldAssignStmt, IndexAssignStmt, DerefAssignStmt))
+                 and self._contains_reference(getattr(item.value, "inferred_type", None)))
+                or (isinstance(item, CallExpr) and any(self._storage_arg(a) for a in item.arguments))
+                for item in self._walk(body)
+            )
+        return self._writes_references[callee.name]
+
+    def _call_stores(self, node, active, params, records, facts):
+        # Child blocks receive their own live sets and branch merges.
+        if isinstance(node, (Block, AsyncExpr, LambdaExpr)):
+            return
+        for child in self._direct_expr_children(node):
+            self._call_stores(child, active, params, records, facts)
+        if not isinstance(node, CallExpr):
+            return
+        for dst in node.arguments:
+            if not self._storage_arg(dst) or not self._may_store(node.callee):
+                continue
+            targets = self._extract_borrow_origins(dst, active, params)
+            for src in node.arguments:
+                if src is dst or not self._contains_reference(getattr(src, "inferred_type", None)):
+                    continue
+                origins = self._extract_borrow_origins(src, active, params)
+                if not origins:
+                    continue
+                if any(owner.startswith("<temp") for owner, *_ in origins):
+                    self._violate(facts, "cannot store reference to temporary value", src.span)
+                elif len(targets) != 1 or not targets[0][2] or targets[0][0] in params:
+                    if any(local for _, _, _, local, _ in origins):
+                        self._violate(facts, "cannot store borrowed value through unresolved reference", src.span)
+                else:
+                    # The callee may update only one member, or skip the
+                    # store. Retain the other possible origins as well.
+                    self._register_origins(targets[0][0], origins, active, records, facts)
 
     def _store_borrows(self, target, value, params, active, records, facts, whole=False):
         """Keep stored origins until the last use of the containing binding."""
@@ -490,6 +541,10 @@ class Borrowck:
                         return
                 if origins:
                     self._check_expr(arg, temp_active, facts, allow_borrow=True)
+                    # Passing a named mutable reference reborrows it for
+                    # this call. Other arguments still see the temporary.
+                    if isinstance(arg, NameExpr) and self._resolve_type_name(getattr(arg, "inferred_type", None)) == "MutRef":
+                        temp_active.pop(arg.name, None)
                     for owner, path, is_mut, _, span in origins:
                         if owner:
                             self._new_borrow(f"__call_{idx}", owner, path, is_mut, True, span, temp_active, temp_records, facts)

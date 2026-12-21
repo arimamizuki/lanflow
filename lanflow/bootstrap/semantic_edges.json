@@ -580,5 +580,23 @@
     "source": "record Box { p: &Int32 }\nfn put(dst:&mut Box, src:&Int32) -> Unit { dst.p=src }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } put(&mut r,&y) y=4 return y+38 }\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "call_reborrow_shared",
+    "source": "fn read(p:&Int32)->Int32 { return *p }\nfn main()->Int32 { var n=42 let p=&mut n let v=read(&*p) return v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_rebind_read",
+    "source": "fn set(dst:&mut &Int32, src:&Int32) -> Unit { *dst=src }\nfn main()->Int32 {var x=2 var y=42 var p=&x set(&mut p,&y) let v=*p y=4 return v}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "call_conditional_read",
+    "source": "record Box { p: &Int32 }\nfn save(dst:&mut Box,src:&Int32,flag:Bool)->Unit { if flag { dst.p=src } }\nfn main() -> Int32 { var x=1 var y=42 var r=Box { p:&x } save(&mut r,&y,true) let v=*r.p y=2 return v }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]
