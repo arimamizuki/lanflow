@@ -44,29 +44,33 @@ def cases():
 
 def corpus():
     """Combine validated borrow fixtures with type-correct frontend samples."""
-    from bootstrap.check_semantics import corpus as semantic_corpus, sample_path
+    from bootstrap.check_semantics import corpus as semantic_corpus, copy_samples, materialize
 
     inputs = list(cases())
-    for label, source in semantic_corpus()[0]:
-        if result(source, path=sample_path(ROOT, label)) is not None:
-            inputs.append((label, source))
+    # Parsing a string alone does not load imports. Select only programs that
+    # pass type checking in exactly the filesystem used by both native probes.
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp).resolve()
+        copy_samples(work)
+        for label, source in semantic_corpus()[0]:
+            if result(source, path=materialize(work, label, source)) is not None:
+                inputs.append((label, source))
     return inputs
 
 
 def verify(executables, inputs):
     """Compare native --borrow output and status; return accepted/rejected counts."""
-    from bootstrap.check_semantics import copy_samples, sample_path
+    from bootstrap.check_semantics import copy_samples, materialize
 
     if not executables:
         raise ValueError("provide at least one native frontend")
     ok_count = err_count = 0
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
+        work = Path(tmp).resolve()
         copy_samples(work)
         for label, source in inputs:
-            path = sample_path(work, label) or work / "source.lf"
-            path.write_text(source, encoding="utf8")
+            path = materialize(work, label, source)
             expected = result(source, path=path)
             if expected is None:
                 raise AssertionError(f"{label}: input failed type checking")

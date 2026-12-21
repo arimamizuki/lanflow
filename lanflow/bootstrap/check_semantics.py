@@ -59,6 +59,13 @@ def copy_samples(work: Path) -> None:
     shutil.copytree(ROOT / "bootstrap/frontend", work / "bootstrap/frontend")
 
 
+def materialize(work: Path, label: str, source: str) -> Path:
+    # Extracted snippets must not see modules next to real entry files.
+    path = sample_path(work, label) or work / "source.lf"
+    path.write_text(source, encoding="utf8")
+    return path
+
+
 def verify(executables, cases):
     """Compare each executable's --check output and status against the host."""
     if not executables:
@@ -69,9 +76,7 @@ def verify(executables, cases):
         work = Path(tmp).resolve()
         copy_samples(work)
         for label, source in cases:
-            # Extracted snippets must not see modules next to real entry files.
-            path = sample_path(work, label) or work / "source.lf"
-            path.write_text(source, encoding="utf8")
+            path = materialize(work, label, source)
             expected = host(source, path=path)
             expected_stdout = "ok" if expected == "ok" else "err " + expected
             expected_status = 0 if expected == "ok" else 1
