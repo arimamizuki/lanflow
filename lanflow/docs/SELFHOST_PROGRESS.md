@@ -68,6 +68,22 @@ python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime b
 
 完整日志保留在 `build/phase46/{windows-x86_64,linux-x86_64}/`。其中 `verified` 对应 `bdf5ca9`，`m1` 对应 `bd79271`。Linux 文件通过离线虚拟机串口取回并校验 SHA-256。表格只含用例和结果，不含机器路径。
 
+## Phase 47　整数与数据布局
+
+提交 `205f751`、`fef250b`、`663d591` 和 `c815432` 依次增加测试、窄整数和完整 UInt64。以同一组工具链在双平台干净克隆实测。Windows 三份 IR 的 SHA-256 均为 `0afa9b7eb8550c595c2bbc7f690a4a0e91c9642c59271911dd368483b7301404`，Linux 为 `28a4e0bdb96b22a9d3f29e624d0c6eea1b35ee984930a778b393a56ab7a4990f`，后者另通过 opt 验证。
+
+- [新增用例](../bootstrap/width_cases.py)覆盖四种无符号宽度。每个宽度五种程序覆盖动态赋值、回绕、最高位和超宽移位、函数泛型、容器键、跨模块导入。每个平台的 20 行在 8 列全部通过。UInt64 键 1 和 4294967297 必须共存。比较完整十进制输出，避免进程状态截断。
+- [109 行矩阵](matrix/phase47-c815432.csv)按 CSV 单元格验证两端相同。解释器与直接 O0、O3 各通过 109。强制 FastVM 通过 59、明确拒绝 50。宿主三条原生路径各通过 88、明确拒绝 21。自举 C11 通过 93、明确拒绝 16。完整命令因拒绝项返回 1，无错值、崩溃、超时或链接失败。
+- 每端分别通过 91 项专项、42 个精确诊断、118 次基础运行、58 次边界运行、90 次通道压力，以及 16 次直接后端除零或取余陷阱。最后一项只验证 x86-64 上的实际非法指令退出。未验证其他端序、架构或第三方 C 的布局兼容性。
+- 两端全量初测各 457 通过、1 失败、4 跳过。`bootstrap/check_codegen.py` 仍期待合法 UInt64 被拒绝。提交 `c279aec` 增加最大值及回绕的 C11 实际运行，将反例改成超过最大值的字面量。重新克隆构建后两端摘要与上面相同，各 **458 通过、4 跳过**。跳过项需要 Zig 或 Wasmtime。原始记录在 `build/phase47/{windows-x86_64,linux-x86_64}/{c815432,c279aec}/`。
+
+在 Phase 44 构建之后追加执行。完整矩阵、压力、反例和全量重跑命令见上节。
+
+```sh
+python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --widths-only --jobs 2 --output build/proof/widths
+python -m bootstrap.check_integer_traps --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --output build/proof/traps.json
+```
+
 ## 阶段边界
 
-Phase 47 整数宽度正在双平台复验。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
+Phase 48 正在验证异步接口和泛型实例。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
