@@ -19,7 +19,10 @@ fn localPath(path: Text, name: Text) -> Text {
 }
 // Allocate disjoint line ranges on first visit. Declaration order remains
 // dependency-first even when several files share a dependency.
-record Sources { seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool, merged: Map<Int32,Text> }
+record Sources {
+    seen: Map<Text, Int32>, origins: Map<Int32, Text>, trace: Bool, merged: Map<Int32,Text>,
+    args: Array<Text>, start: Int32, deps: Bool
+}
 fn recordSource(files: Sources, path: Text, lines: Int32) -> Unit {
     var seen = files.seen
     var origins = files.origins
@@ -33,14 +36,27 @@ fn loadLocal(path: Text, parts: Map<Int32,Text>, files: Sources, depth: Int32) -
     let c = indexTree("("+parts[5]+")")
     for i in 0..arity(c, 1) {
         let item = child(c, 1, i)
-        let file = localPath(path, atom(c, item, 1))
+        let name = atom(c,item,1)
+        var file = localPath(path,name)
         if map_contains(seen, file) {
             if seen[file] == 1 { print("err cyclic module import: " + file) return false }
             continue
         }
         if depth >= 128 { print("err module nesting exceeds 128") return false }
-        let data = read_file(file_cap(), file)
+        var data = read_file(file_cap(), file)
+        var k = files.start
+        while !is_ok(data) && k < len(files.args) {
+            let candidate = localPath(files.args[k+1]+"/",name)
+            let other = read_file(file_cap(),candidate)
+            if is_ok(other) { file = candidate data = other }
+            k = k+2
+        }
         if !is_ok(data) { print("err cannot read module " + file) return false }
+        if map_contains(seen,file) {
+            if seen[file] == 1 { print("err cyclic module import: " + file) return false }
+            continue
+        }
+        if files.deps { print(file) }
         let sections = Map{0:""}
         let offset = seen[""]
         let parsed = parseSections(unwrap(data),files.trace,offset,sections)

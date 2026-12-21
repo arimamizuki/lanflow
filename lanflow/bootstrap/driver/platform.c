@@ -37,7 +37,11 @@ const char *driver_path(const char *name) {
     const wchar_t *input = b_wide(name);
     wchar_t path[32768];
     DWORD n = input ? GetFullPathNameW(input, 32768, path, NULL) : 0;
-    return n && n < 32768 ? b_utf8(path).s : "";
+    if (!n || n >= 32768) return "";
+    /* Python's Path.resolve expands 8.3 aliases in the v1 package lock. */
+    wchar_t expanded[32768];
+    n=GetLongPathNameW(path,expanded,32768);
+    return b_utf8(n && n < 32768 ? expanded : path).s;
 #else
     char *path = b_alloc(PATH_MAX, 1);
     if (realpath(name, path)) return path;
@@ -92,6 +96,8 @@ int32_t driver_remove(const char *path) {
     return !!remove(path);
 #endif
 }
+
+#include "files.inc"
 
 void driver_note(const char *msg) { fprintf(stderr,"%s\n",msg); }
 int32_t driver_print(const char *name, int32_t error) {

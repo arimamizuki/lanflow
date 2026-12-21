@@ -1,0 +1,154 @@
+// Resolve local packages dependency first. The version-1 lock is shared with
+// lanflow/pkg.py, including relative POSIX names and NUL byte separators.
+fn jsonString(value: Text) -> Text {
+    let escaped = text_replace(text_replace(value,"\\","\\\\"),"\"","\\\"")
+    return "\""+text_replace(text_replace(text_replace(escaped,"\n","\\n"),"\r","\\r"),"\t","\\t")+"\""
+}
+fn absoluteName(value: Text) -> Bool {
+    if text_len(value) == 0 { return false }
+    let ch = text_byte_at(value,0)
+    return ch == 47 || ch == 92 || (text_len(value)>1 && text_byte_at(value,1) == 58)
+}
+fn resolvePath(root: Text, name: Text) -> Text {
+    if absoluteName(name) { return driver_path(name) }
+    return driver_path(root+"/"+name)
+}
+fn fileDigest(d: Driver, temp: Text, path: Text) -> Text {
+    let output = temp+"/hash.txt"
+    argument(d,d.flags["cmake"])
+    argument(d,"-E")
+    argument(d,"sha256sum")
+    argument(d,path)
+    if driver_exec(output) != 0 { return "" }
+    let result = read_file(file_cap(),output)
+    if !is_ok(result) { return "" }
+    let s = unwrap(result)
+    if text_len(s) < 65 || text_byte_at(s,64) != 32 { return "" }
+    for i in 0..64 {
+        let b = text_byte_at(s,i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return "" }
+    }
+    return text_slice(s,0,64)
+}
+fn addSources(output: Text, root: Text, dir: Text, depth: Int32) -> Bool {
+    if depth > 128 { return false }
+    var listing = ""
+    try { listing = driver_list(root+"/"+dir) } catch error { return false }
+    let entries = text_split(listing,"\n")
+    for i in 0..len(entries) {
+        let entry = entries[i]
+        if entry == "" { continue }
+        let local = dir+entry
+        let path = root+"/"+local
+        let kind = driver_kind(path)
+        if kind == 2 {
+            if !addSources(output,root,local+"/",depth+1) { return false }
+        } else if ends(entry,".lf") {
+            if kind != 1 || driver_transfer(path,output,local) != 0 { return false }
+        }
+    }
+    return true
+}
+fn packageDigest(d: Driver, temp: Text, root: Text) -> Text {
+    let stream = temp+"/input.bin"
+    cleanTemp(stream)
+    if driver_transfer(root+"/lanflow.toml",stream,"lanflow.toml") != 0 { return "" }
+    if !addSources(stream,root,"",0) { return "" }
+    return fileDigest(d,temp,stream)
+}
+fn dependencyPath(root: Text, name: Text, explicit: Text) -> Text {
+    if explicit != "" { return resolvePath(root,explicit) }
+    let local = root+"/packages/"+name
+    if driver_kind(local+"/lanflow.toml") == 1 { return driver_path(local) }
+    return driver_path(parent(root)+name)
+}
+fn lockRecord(m: Manifest, root: Text, digest: Text, deps: Text) -> Text {
+    let data = m.data
+    var result = "    {\n      \"name\": "+jsonString(data["name"])
+    result = result+",\n      \"version\": "+jsonString(data["version"])
+    result = result+",\n      \"entry\": "+jsonString(data["entry"])
+    result = result+",\n      \"path\": "+jsonString(text_replace(root,"\\","/"))
+    result = result+",\n      \"sha256\": "+jsonString(digest)
+    result = result+",\n      \"dependencies\": ["+deps
+    if deps != "" { result = result+"\n      " }
+    return result+"]\n    }"
+}
+record Graph { state: Map<Text,Int32>, data: Map<Text,Text>, temp: Text }
+fn resolvePackage(d: Driver, g: Graph, root: Text, alias: Text, constraint: Text, depth: Int32) -> Text {
+    if depth > 128 { return "package nesting exceeds 128" }
+    let path = root+"/lanflow.toml"
+    let src = read_file(file_cap(),path)
+    if !is_ok(src) { return "cannot resolve "+alias+" at "+path }
+    let m = Manifest { data:Map{"root":root}, deps:Map{0:""} }
+    if !manifest(m,unwrap(src)) { return "invalid or unsupported manifest "+path }
+    let data = m.data
+    let name = data["name"]
+    var seen = g.state
+    var graph = g.data
+    if alias != "" && alias != name { return "package name mismatch for "+alias }
+    if !satisfies(data["version"],constraint) { return "dependency "+name+" requires version "+constraint+", found "+data["version"] }
+    if map_contains(seen,name) {
+        if seen[name] == 1 { return "cyclic package dependency: "+name }
+        if graph["root:"+name] != root { return "conflicting package paths: "+name }
+        return ""
+    }
+    seen[name] = 1
+    graph["root:"+name] = root
+    let entry = resolvePath(root,data["entry"])
+    if driver_kind(entry) != 1 { return "cannot read package entry "+entry }
+    var deps = ""
+    for i in 1..len(m.deps) {
+        let dep = m.deps[i]
+        let dest = dependencyPath(root,dep,data["path:"+dep])
+        let error = resolvePackage(d,g,dest,dep,data["version:"+dep],depth+1)
+        if error != "" { return error }
+        if deps != "" { deps = deps+"," }
+        deps = deps+"\n        "+jsonString(dep)
+    }
+    var dirs = d.roots
+    let folder = parent(entry)
+    dirs[len(dirs)] = text_slice(folder,0,text_len(folder)-1)
+    dirs[len(dirs)] = root
+    let digest = packageDigest(d,g.temp,root)
+    if digest == "" { return "cannot fingerprint package "+root }
+    let row = lockRecord(m,root,digest,deps)
+    if graph["items"] != "" {
+        graph["items"] = graph["items"]+",\n"
+        graph["order"] = graph["order"]+" -> "
+    }
+    graph["items"] = graph["items"]+row
+    graph["order"] = graph["order"]+name
+    if depth == 0 {
+        graph["name"] = name
+        graph["entry"] = entry
+    }
+    seen[name] = 2
+    return ""
+}
+fn prepareProject(d: Driver, temp: Text) -> Int32 effects {io, ffi} {
+    var f = d.flags
+    let root = f["project"]
+    let g = Graph { state:Map{"":0}, data:Map{"items":"", "order":""}, temp:temp }
+    let problem = resolvePackage(d,g,root,"","*",0)
+    if problem != "" { driver_note(problem) return 1 }
+    let path = root+"/lanflow.lock"
+    let graph = g.data
+    let lock = "{\n  \"lock_version\": 1,\n  \"root\": "+jsonString(graph["name"])+",\n  \"packages\": [\n"+graph["items"]+"\n  ]\n}\n"
+    f["source"] = graph["entry"]
+    f["graph"] = lock
+    if f["cmd"] == "lock" {
+        let out = temp+"/lock.tmp"
+        if !is_ok(write_file(file_cap(),out,lock)) || publish(out,path) != 0 { return 1 }
+        print("locked: "+path)
+        return 0
+    }
+    if map_contains(f,"--locked") {
+        let recorded = read_file(file_cap(),path)
+        if !is_ok(recorded) || text_replace(unwrap(recorded),"\r\n","\n") != lock {
+            driver_note("missing or stale package lock "+path)
+            return 1
+        }
+    }
+    if f["cmd"] == "pkg-check" { print("ok: "+graph["order"]) }
+    return 0
+}

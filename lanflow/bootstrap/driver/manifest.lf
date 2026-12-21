@@ -1,0 +1,146 @@
+// A strict, offline subset of lanflow.toml. Unsupported syntax must not
+// silently change a version constraint or turn a path into a registry name.
+fn trim(s: Text) -> Text {
+    var lo = 0
+    var hi = text_len(s)
+    while lo < hi && text_byte_at(s,lo) <= 32 { lo = lo+1 }
+    while lo < hi && text_byte_at(s,hi-1) <= 32 { hi = hi-1 }
+    return text_slice(s,lo,hi)
+}
+fn findOutside(s: Text, token: Int32) -> Int32 {
+    var quote = 0
+    var escape = false
+    for i in 0..text_len(s) {
+        let ch = text_byte_at(s,i)
+        if escape { escape = false }
+        else if quote != 0 {
+            if ch == quote { quote = 0 }
+            else if quote == 34 && ch == 92 { escape = true }
+        } else if ch == 34 || ch == 39 { quote = ch }
+        else if ch == token { return i }
+    }
+    if quote != 0 { return -1 }
+    return text_len(s)
+}
+fn manifestString(s: Text) -> Text {
+    let n = text_len(s)
+    if n < 2 { return "" }
+    let q = text_byte_at(s,0)
+    if (q != 34 && q != 39) || text_byte_at(s,n-1) != q { return "" }
+    let value = text_slice(s,1,n-1)
+    var escaped = false
+    for i in 0..text_len(value) {
+        let ch = text_byte_at(value,i)
+        if escaped {
+            if ch != 92 && ch != 34 { return "" }
+            escaped = false
+        } else if ch == q || ch < 32 { return "" }
+        else if q == 34 && ch == 92 { escaped = true }
+    }
+    if escaped { return "" }
+    if q == 39 { return value }
+    return text_replace(text_replace(value,"\\\"","\""),"\\\\","\\")
+}
+fn packageName(name: Text) -> Bool {
+    if name == "" { return false }
+    for i in 0..text_len(name) {
+        let c = text_byte_at(name,i)
+        if c != 45 && c != 95 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return false }
+    }
+    return true
+}
+record Manifest { data: Map<Text,Text>, deps: Map<Int32,Text> }
+fn dependency(m: Manifest, name: Text, spec: Text) -> Bool {
+    var data = m.data
+    var keys = m.deps
+    if !packageName(name) || map_contains(data,"dep:"+name) { return false }
+    data["dep:"+name] = name
+    keys[len(keys)] = name
+    if text_len(spec) >= 2 && text_byte_at(spec,0) == 123 && ends(spec,"}") {
+        var rest = trim(text_slice(spec,1,text_len(spec)-1))
+        while rest != "" {
+            let sep = findOutside(rest,44)
+            if sep < 0 { return false }
+            let part = text_slice(rest,0,sep)
+            let eq = findOutside(part,61)
+            if eq <= 0 || eq == text_len(part) { return false }
+            let key = trim(text_slice(part,0,eq))
+            let value = manifestString(trim(text_slice(part,eq+1,text_len(part))))
+            if (key != "version" && key != "path") || value == "" || map_contains(data,key+":"+name) { return false }
+            data[key+":"+name] = value
+            if sep == text_len(rest) { break }
+            rest = trim(text_slice(rest,sep+1,text_len(rest)))
+            if rest == "" { return false }
+        }
+    } else {
+        let constraint = manifestString(spec)
+        if constraint == "" { return false }
+        data["version:"+name] = constraint
+    }
+    if !map_contains(data,"version:"+name) { data["version:"+name] = "*" }
+    if !map_contains(data,"path:"+name) { data["path:"+name] = "" }
+    return true
+}
+fn manifest(m: Manifest, src: Text) -> Bool {
+    var data = m.data
+    let lines = text_split(src,"\n")
+    var section = ""
+    for i in 0..len(lines) {
+        let raw = lines[i]
+        let end = findOutside(raw,35)
+        if end < 0 { return false }
+        let line = trim(text_slice(raw,0,end))
+        if line == "" { continue }
+        if line == "[package]" || line == "[dependencies]" {
+            if map_contains(data,line) { return false }
+            data[line] = "1"
+            section = line
+            continue
+        }
+        let eq = findOutside(line,61)
+        if eq <= 0 || eq == text_len(line) { return false }
+        let key = trim(text_slice(line,0,eq))
+        let spec = trim(text_slice(line,eq+1,text_len(line)))
+        if section == "[dependencies]" {
+            if !dependency(m,key,spec) { return false }
+        } else if section == "[package]" {
+            if key != "name" && key != "version" && key != "entry" && key != "edition" { return false }
+            let value = trim(manifestString(spec))
+            if value == "" || map_contains(data,key) { return false }
+            data[key] = value
+        } else { return false }
+    }
+    if !map_contains(data,"version") { data["version"] = "0.1.0" }
+    if !map_contains(data,"entry") { data["entry"] = "src/main.lf" }
+    return map_contains(data,"name") && packageName(data["name"])
+}
+fn versionPart(s: Text) -> Int32 {
+    if s == "" || text_len(s) > 9 { return -1 }
+    var x = 0
+    for i in 0..text_len(s) {
+        let digit = text_byte_at(s,i)-48
+        if digit < 0 || digit > 9 { return -1 }
+        x = x*10+digit
+    }
+    return x
+}
+fn satisfies(actual: Text, constraint: Text) -> Bool {
+    if constraint == "*" || constraint == "" { return true }
+    let caret = text_byte_at(constraint,0) == 94
+    if !caret && (text_len(constraint) < 2 || text_slice(constraint,0,2) != ">=") { return actual == constraint }
+    var offset = 2
+    if caret { offset = 1 }
+    let want = text_slice(constraint,offset,text_len(constraint))
+    let a = text_split(actual,".")
+    let b = text_split(want,".")
+    if len(a) != 3 || len(b) != 3 { return caret && want == actual }
+    var cmp = 0
+    for i in 0..3 {
+        let av = versionPart(a[i])
+        let bv = versionPart(b[i])
+        if av < 0 || bv < 0 { return caret && want == actual }
+        if i == 0 && caret && av != bv { return false }
+        if cmp == 0 { cmp = av-bv }
+    }
+    return cmp >= 0
+}

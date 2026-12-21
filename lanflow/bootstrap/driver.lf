@@ -1,8 +1,13 @@
+import driver.manifest
+import driver.packages
 // The native driver only invokes the direct compiler, verifier and linker.
 // Platform calls take individual arguments. No source path becomes a command.
 extern "C" fn driver_self() -> Text
 extern "C" fn driver_path(name: Text) -> Text
 extern "C" fn driver_kind(path: Text) -> Int32
+extern "C" fn driver_mkdir(path: Text) -> Int32
+extern "C" fn driver_list(root: Text) -> Text
+extern "C" fn driver_transfer(source: Text, dest: Text, label: Text) -> Int32
 extern "C" fn driver_temp(parent: Text) -> Text
 extern "C" fn driver_move(src: Text, dest: Text) -> Int32
 extern "C" fn driver_remove(path: Text) -> Int32
@@ -13,6 +18,7 @@ extern "C" fn driver_exec(output: Text) -> Int32
 
 record Driver {
     flags: Map<Text,Text>,
+    roots: Map<Int32,Text>,
     args: Array<Text>,
     home: Text,
     ext: Text,
@@ -44,11 +50,17 @@ fn usage(msg: Text) -> Int32 {
 fn parseDriver(d: Driver) -> Int32 {
     var f = d.flags
     var i = 0
+    if len(d.args) >= 2 && d.args[0] == "pkg" {
+        if d.args[1] == "lock" { f["cmd"] = "lock" }
+        else if d.args[1] == "check" { f["cmd"] = "pkg-check" }
+        else { return -1 }
+        i = 2
+    }
     while i < len(d.args) {
         let a = d.args[i]
         i = i+1
         if a == "--" { return i }
-        if a == "--via-llvm" || a == "--verbose" || a == "--release" {
+        if a == "--via-llvm" || a == "--verbose" || a == "--release" || a == "--offline" || a == "--locked" {
             f[a] = "1"
         } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" {
             if i == len(d.args) || d.args[i] == "" { return -1 }
@@ -75,6 +87,10 @@ fn front(d: Driver, mode: Text, output: Text) -> Int32 {
     argument(d,d.flags["source"])
     argument(d,mode)
     argument(d,"--locations")
+    for i in 1..len(d.roots) {
+        argument(d,"--module-path")
+        argument(d,d.roots[i])
+    }
     let status = driver_exec(output)
     if status != 0 && output != "" && driver_kind(output) == 1 { driver_print(output,1) }
     return status
@@ -110,9 +126,18 @@ fn publish(src: Text, dest: Text) -> Int32 {
     }
     return 0
 }
-fn buildAndRun(d: Driver, temp: Text) -> Int32 {
-    let cmd = d.flags["cmd"]
-    let dest = d.flags["--output"]
+fn buildAndRun(d: Driver, temp: Text) -> Int32 effects {io, ffi} {
+    var f = d.flags
+    let cmd = f["cmd"]
+    if f["project"] != "" {
+        let prepared = prepareProject(d,temp)
+        if prepared != 0 || cmd == "lock" || cmd == "pkg-check" { return prepared }
+    }
+    let source = f["source"]
+    if cmd == "build" && f["--output"] == "" {
+        f["--output"] = text_slice(source,0,text_len(source)-3)+".exe"
+    }
+    let dest = f["--output"]
     if cmd == "check" {
         let checked = front(d,"--borrow",temp+"/app.ll")
         if checked != 0 { return checked }
@@ -144,9 +169,14 @@ fn main() -> Int32 effects {io, ffi} {
     var clang = "clang"
     let defaultClang = read_file(file_cap(),parent(self)+"clang-path.txt")
     if is_ok(defaultClang) { clang = unwrap(defaultClang) }
-    var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2"}
-    var d = Driver { flags:flags, args:args, home:parent(self), ext:ext, first:0 }
+    var cmake = "cmake"
+    let defaultCmake = read_file(file_cap(),parent(self)+"cmake-path.txt")
+    if is_ok(defaultCmake) { cmake = unwrap(defaultCmake) }
+    var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2", "project":"", "cmake":cmake, "graph":""}
+    var d = Driver { flags:flags, roots:Map{0:""}, args:args, home:parent(self), ext:ext, first:0 }
     let first = parseDriver(d)
+    let pkg = flags["cmd"] == "lock" || flags["cmd"] == "pkg-check"
+    if pkg && flags["source"] == "" { flags["source"] = "." }
     if first < 0 || flags["source"] == "" { return usage("invalid command") }
     d.first = first
     if flags["cmd"] == "" { flags["cmd"] = "check" }
@@ -157,14 +187,16 @@ fn main() -> Int32 effects {io, ffi} {
     if opt != "0" && opt != "1" && opt != "2" && opt != "3" { return usage("invalid optimization level") }
     if map_contains(flags,"--release") { flags["--opt"] = "3" }
     let source = driver_path(flags["source"])
-    if driver_kind(source) != 1 || !ends(source,".lf") { return usage("expected .lf file: "+flags["source"]) }
+    if driver_kind(source) == 2 { flags["project"] = source }
+    else if pkg || map_contains(flags,"--locked") || driver_kind(source) != 1 || !ends(source,".lf") {
+        return usage("expected .lf file or project directory: "+flags["source"])
+    }
     flags["source"] = source
     if map_contains(flags,"--verbose") { driver_note("backend: selfhost SSA -> LLVM") }
 
-    if cmd == "build" && flags["--output"] == "" {
-        flags["--output"] = text_slice(source,0,text_len(source)-3)+".exe"
-    }
     var dir = "."
+    if cmd == "build" { dir = parent(source) }
+    if flags["project"] != "" && (cmd == "build" || cmd == "lock") { dir = source }
     if flags["--output"] != "" {
         let dest = driver_path(flags["--output"])
         if dest == "" || ends(dest,".lf") || driver_kind(dest) == 2 { return usage("invalid output path") }
@@ -177,6 +209,9 @@ fn main() -> Int32 effects {io, ffi} {
     cleanTemp(temp+"/app.ll")
     cleanTemp(temp+"/verify.txt")
     cleanTemp(temp+"/program"+ext)
+    cleanTemp(temp+"/input.bin")
+    cleanTemp(temp+"/hash.txt")
+    cleanTemp(temp+"/lock.tmp")
     cleanTemp(temp)
     return status
 }

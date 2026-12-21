@@ -9,7 +9,7 @@ import frontend.ssa
 import frontend.llvm
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
-    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--emit-c|--emit-llvm|--emit-stdlib] [--locations]") return 2 }
+    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--deps|--emit-c|--emit-llvm|--emit-stdlib] [--locations] [--module-path <dir> ...]") return 2 }
     let trace = len(args) > 2 && args[2] == "--locations" && args[1] != "--ast"
     let cap: FileCap = file_cap()
     let result: Result<Text, Text> = read_file(cap, args[0])
@@ -23,13 +23,23 @@ fn main() -> Int32 effects {io} {
     }
     if len(args) > 1 {
         let core = args[1] == "--emit-stdlib"
-        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || core {
-            let files = Sources { seen: Map{"": 0}, origins: Map{0: ""}, trace: trace, merged: Map{0:""} }
+        let deps = args[1] == "--deps"
+        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || core || deps {
+            var start = 2
+            if trace { start = 3 }
+            var k = start
+            while k < len(args) {
+                if args[k] != "--module-path" || k+1 == len(args) || args[k+1] == "" { print("err expected --module-path <dir>") return 2 }
+                k = k+2
+            }
+            let files = Sources { seen: Map{"": 0}, origins: Map{0: ""}, trace: trace, merged: Map{0:""}, args:args, start:start, deps:deps }
+            if deps { print(args[0]) }
             if trace { recordSource(files,args[0],s.line) }
             if sections[5] != "" {
                 if !loadLocal(args[0],sections,files,0) { return 1 }
                 sections = files.merged
             }
+            if deps { return 0 }
             var c = indexTree(programTree(sections))
             c.trace = trace
             c.origins = files.origins

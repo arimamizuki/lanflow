@@ -368,6 +368,7 @@ if(DIRECT_LLVM)
   run("${LL_CLANG}" -std=c11 -Wall -Werror -Wno-override-module -O2 ${threads}
       "${OUT}/stage3-driver.ll" "${src}/driver/platform.c" "${OUT}/llvm_runtime.o" -o "${native}")
   file(WRITE "${OUT}/clang-path.txt" "${LL_CLANG}")
+  file(WRITE "${OUT}/cmake-path.txt" "${CMAKE_COMMAND}")
   run("${native}" check "${OUT}/tests/demo.lf")
   run("${native}" "${OUT}/tests/demo.lf" build -o "${OUT}/tests/driver-demo${ext}" --verbose)
   execute_process(COMMAND "${OUT}/tests/driver-demo${ext}" OUTPUT_VARIABLE output
