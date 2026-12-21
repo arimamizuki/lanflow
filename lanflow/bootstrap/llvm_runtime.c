@@ -113,3 +113,44 @@ void lf_parallel(BV *fn,int32_t lo,int32_t hi,int32_t workers) {
     }
     for(int i=0;i<workers;i++)(void)b_await(*jobs[i]);
 }
+BV *lf_some(BV *v) { return box(b_some(*v)); }
+BV *lf_none(void) { return box(b_none()); }
+BV *lf_ok(BV *v) { return box(b_ok(*v)); }
+BV *lf_err(BV *v) { return box(b_err(*v)); }
+BV *lf_is_some(BV *v) { return box(b_is_some(*v)); }
+BV *lf_map_get(BV *v,BV *key) { return box(b_map_get(*v,*key)); }
+BV *lf_try_unwrap(BV *v) { return box(b_unwrap(*v)); }
+int32_t lf_pending(void) { return b_error!=NULL; }
+BV *lf_catch(void) {
+    const char *msg=b_error;
+    b_error=NULL;
+    return box(bt(msg));
+}
+BV *lf_float(double v) { return box(bf(v)); }
+double lf_double(BV *v) { return v->f; }
+double lf_parse_float(BV *literal) { return strtod(literal->s,NULL); }
+
+static BV lf_stage_task(BV env,BV unused) {
+    (void)unused;
+    BV args=env.items[2];
+    BV result=b_invoke(env.items[1],args);
+    for(int i=env.items[3].i;i<env.items[4].i;i++) b_close(args.items[i]);
+    return result;
+}
+BV *lf_stage(BV *fn,BV *args,int32_t start,int32_t end) {
+    BV task=b_closure(lf_stage_task,4);
+    task.items[1]=*fn;
+    task.items[2]=*args;
+    task.items[3]=bi(start);
+    task.items[4]=bi(end);
+    return box(b_launch(task));
+}
+BV *lf_bytes_slice(BV *v,BV *lo,BV *hi) { return box(b_bytes_slice(*v,*lo,*hi)); }
+BV *lf_cell(BV *v) { return box(b_cell(*v)); }
+BV *lf_access(BV *v,int32_t mode) { return box(b_access(*v,mode)); }
+BV *lf_load(BV *v) { return box(b_load(*v)); }
+void lf_store(BV *v,BV *x) { b_store(*v,*x); }
+BV *lf_member_ref(BV *v,int32_t key,int32_t mode) { return box(b_member_ref(*v,key,mode)); }
+BV *lf_index_ref(BV *v,BV *key,int32_t mode) { return box(b_index_ref(*v,*key,mode)); }
+BV *lf_text_from_utf8(BV *v) { return box(b_text_from_utf8(*v)); }
+BV *lf_write_file(BV *cap,BV *path,BV *value) { return box(b_write_file(*cap,*path,*value)); }

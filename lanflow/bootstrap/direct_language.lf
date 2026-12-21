@@ -1,0 +1,41 @@
+record Point { x: Int32, y: Int32 }
+interface Summable {
+    fn sum(self: Point) -> Int32
+}
+impl Summable for Point {
+    fn sum(self: Point) -> Int32 { return self.x + self.y }
+}
+enum Status {
+    Ready,
+    Failed,
+}
+
+fn check(s: Status) -> Int32 {
+    match s {
+        Status.Ready => { return 1 }
+        Status.Failed => { return 0 }
+    }
+}
+fn fallback() -> Int32 {
+    let empty: Option<Int32> = none()
+    try { return unwrap(empty) } catch message { return 1 }
+}
+stage produce(out: Channel<Int32>, x: Int32) capacity 2 effects {concurrency} {
+    send(out,x)
+    send(out,2)
+}
+stage consume(input: Channel<Int32>, result: Channel<Int32>) capacity 1 effects {concurrency} {
+    let a = recv(input)
+    send(result,a+recv(input))
+}
+pipeline work { produce -> consume }
+fn increment(r: &mut Int32) -> Unit { *r = *r + 1 }
+fn main() -> Int32 {
+    let result: Channel<Int32> = channel(1)
+    if 1.25 * 2.0 != 2.5 { return 1 }
+    var p = Point { x: 37, y: check(Status.Ready) }
+    increment(&mut p.x)
+    work(p.sum()+fallback(),result)
+    print(recv(result))
+    return 0
+}

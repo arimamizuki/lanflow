@@ -2605,7 +2605,11 @@ fn prepareCells(e: Emitter, n: Int32) -> Unit {
     let c = e.c
     var counters = e.counters
     counters["function"] = n
-    let body = child(c, n, 4)
+    var body = child(c, n, 4)
+    if tag(c,n) == "StageDecl" { body = child(c,n,5) }
+    if tag(c,n) == "LambdaExpr" { body = child(c,n,3) }
+    if tag(c,n) == "AsyncExpr" || tag(c,n) == "SpawnStmt" { body = child(c,n,1) }
+    if tag(c,n) == "ForStmt" { body = n }
     for i in body..c.jump[body] {
         if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
             let root = rootNode(c, child(c, i - 1, 1))
@@ -3310,6 +3314,7 @@ fn llReg(g: LL, op: Text) -> Text {
 // values cross the runtime boundary by pointer, independent of struct ABI.
 fn llBox(g: LL, ty: Text, value: Text) -> Text {
     if ty == "ptr" { return value }
+    if ty == "double" { return llReg(g,"call ptr @lf_float(double "+value+")") }
     if ty == "i32" { return llReg(g,"call ptr @lf_int(i32 "+value+")") }
     if ty == "i1" {
         let bit = llReg(g,"zext i1 "+value+" to i32")
@@ -3320,6 +3325,7 @@ fn llBox(g: LL, ty: Text, value: Text) -> Text {
 fn llUnbox(g: LL, ty: Text, value: Text) -> Text {
     if ty == "void" { return "" }
     if ty == "ptr" { return value }
+    if ty == "double" { return llReg(g,"call double @lf_double(ptr "+value+")") }
     let raw = llReg(g,"call i32 @lf_scalar(ptr "+value+")")
     if ty == "i1" { return llReg(g,"icmp ne i32 "+raw+", 0") }
     return raw
@@ -3340,7 +3346,7 @@ fn llString(g: LL, word: Text) -> Text {
         var begin = 1
         while i < text_len(word)-1 {
             var ch = text_byte_at(word,i)
-            if ch == 92 || ch < 32 || ch >= 127 {
+            if ch == 34 || ch == 92 || ch < 32 || ch >= 127 {
                 body = body + text_slice(word,begin,i)
                 if ch == 92 {
                     i = i+1
@@ -3367,9 +3373,61 @@ fn llString(g: LL, word: Text) -> Text {
     }
     return llReg(g,"call ptr @lf_text(ptr "+fact(c,key)+")")
 }
+// Keep ordinary locals in SSA. Address-taken bindings need stable storage.
+fn llCell(g: LL, name: Text, id: Int32, ty: Text, val: Text) -> Unit {
+    if needsCell(g.work,name) {
+        mark(g.c,"ll.runtime",1)
+        let value = llBox(g,ty,val)
+        save(g.c,llKey(id)+"cell",llReg(g,"call ptr @lf_cell(ptr "+value+")"))
+    }
+}
+fn llLocal(g: LL, id: Int32) -> Text {
+    let cell = fact(g.c,llKey(id)+"cell")
+    if cell == "" { return llRead(g.c,llHere(g.c),id) }
+    return llUnbox(g,fact(g.c,llKey(id)+"ty"),llReg(g,"call ptr @lf_load(ptr "+cell+")"))
+}
+fn llUpdate(g: LL, id: Int32, val: Text) -> Unit {
+    let cell = fact(g.c,llKey(id)+"cell")
+    if cell == "" { llWrite(g.c,id,val) return }
+    let boxed = llBox(g,fact(g.c,llKey(id)+"ty"),val)
+    llLine(g,"  call void @lf_store(ptr "+cell+", ptr "+boxed+")")
+}
+fn llObject(g: LL, n: Int32) -> Text {
+    let val = llExpr(g,n)
+    if isRef(concrete(g.work,n)) { return llReg(g,"call ptr @lf_load(ptr "+val+")") }
+    return val
+}
+fn llAddress(g: LL, n: Int32, mode: Text) -> Text {
+    let c = g.c
+    let kind = tag(c,n)
+    let obj = child(c,n,1)
+    var addr = ""
+    if kind == "NameExpr" {
+        addr = fact(c,llKey(number(c,"ll.name:"+atom(c,n,1)))+"cell")
+        if addr == "" { return reject(c,"direct LLVM: unaddressable binding") }
+    } else if kind == "DerefExpr" { addr = llExpr(g,obj) }
+    else if kind == "FieldExpr" {
+        var parent = ""
+        if isRef(concrete(g.work,obj)) { parent = llExpr(g,obj) }
+        else { parent = llAddress(g,obj,mode) }
+        let index = llField(g,obj,atom(c,n,2))
+        return llReg(g,"call ptr @lf_member_ref(ptr "+parent+", i32 "+index+", i32 "+mode+")")
+    } else if kind == "IndexExpr" {
+        let target = llObject(g,obj)
+        let key = llArgument(g,child(c,n,2))
+        return llReg(g,"call ptr @lf_index_ref(ptr "+target+", ptr "+key+", i32 "+mode+")")
+    } else {
+        if mode == "1" { return reject(c,"direct LLVM: mutable temporary") }
+        addr = llReg(g,"call ptr @lf_cell(ptr "+llArgument(g,n)+")")
+    }
+    return llReg(g,"call ptr @lf_access(ptr "+addr+", i32 "+mode+")")
+}
+
 fn llField(g: LL, obj: Int32, name: Text) -> Text {
     let c = g.c
-    let decl = number(c,"record:"+baseType(concrete(g.work,obj)))
+    var t = concrete(g.work,obj)
+    if isRef(t) { t = typeArg(t,0) }
+    let decl = number(c,"record:"+baseType(t))
     if decl == 0 { return reject(c,"direct LLVM: unresolved field "+name) }
     return int_to_text(fieldIndex(c,child(c,decl,2),name))
 }
@@ -3406,7 +3464,7 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
 }
 fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     mark(g.c,"ll.runtime",1)
-    if !text_contains(" program_args file_cap read_file unwrap is_ok map_contains len text_len text_byte_at text_contains text_slice int_to_text bytes_from_text bytes_at bytes_len channel send recv close atomic atomic_load atomic_store atomic_add mutex mutex_get mutex_set "," "+name+" ") {
+    if !text_contains(" ok err some none is_some map_get program_args file_cap read_file unwrap is_ok map_contains len text_len text_byte_at text_contains text_slice int_to_text bytes_from_text bytes_at bytes_len bytes_slice text_from_utf8 write_file channel send recv close atomic atomic_load atomic_store atomic_add mutex mutex_get mutex_set "," "+name+" ") {
         return reject(g.c,"direct LLVM: builtin "+name)
     }
     var values = ""
@@ -3414,14 +3472,29 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
         let arg = llArgument(g,child(g.c,args,i))
         values = appendType(values,"ptr "+arg)
     }
-    let result = llReg(g,"call ptr @lf_"+name+"("+values+")")
+    var target = name
+    if name == "unwrap" && number(g.c,"usesCatch") != 0 { target = "try_unwrap" }
+    let result = llReg(g,"call ptr @lf_"+target+"("+values+")")
     return llUnbox(g,llType(g.c,concrete(g.work,n)),result)
 }
 fn llDeclarations(g: LL) -> Unit {
+    llLine(g,"declare ptr @lf_ok(ptr)")
+    llLine(g,"declare ptr @lf_err(ptr)")
+    llLine(g,"declare ptr @lf_some(ptr)")
+    llLine(g,"declare ptr @lf_none()")
+    llLine(g,"declare ptr @lf_is_some(ptr)")
+    llLine(g,"declare ptr @lf_map_get(ptr,ptr)")
+    llLine(g,"declare ptr @lf_try_unwrap(ptr)")
+    llLine(g,"declare i32 @lf_pending()")
+    llLine(g,"declare ptr @lf_catch()")
+    llLine(g,"declare ptr @lf_float(double)")
+    llLine(g,"declare double @lf_double(ptr)")
+    llLine(g,"declare double @lf_parse_float(ptr)")
     llLine(g,"declare void @lf_parallel(ptr, i32, i32, i32)")
     llLine(g,"declare void @lf_finish()")
     llLine(g,"declare ptr @lf_closure(ptr, ptr)")
     llLine(g,"declare ptr @lf_invoke(ptr, ptr)")
+    llLine(g,"declare ptr @lf_stage(ptr, ptr, i32, i32)")
     llLine(g,"declare ptr @lf_launch(ptr, ptr)")
     llLine(g,"declare ptr @lf_await(ptr)")
     llLine(g,"declare ptr @lf_channel(ptr)")
@@ -3465,6 +3538,15 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_bytes_from_text(ptr)")
     llLine(g,"declare ptr @lf_bytes_at(ptr, ptr)")
     llLine(g,"declare ptr @lf_bytes_len(ptr)")
+    llLine(g,"declare ptr @lf_text_from_utf8(ptr)")
+    llLine(g,"declare ptr @lf_write_file(ptr, ptr, ptr)")
+    llLine(g,"declare ptr @lf_bytes_slice(ptr, ptr, ptr)")
+    llLine(g,"declare ptr @lf_cell(ptr)")
+    llLine(g,"declare ptr @lf_load(ptr)")
+    llLine(g,"declare void @lf_store(ptr, ptr)")
+    llLine(g,"declare ptr @lf_access(ptr, i32)")
+    llLine(g,"declare ptr @lf_member_ref(ptr, i32, i32)")
+    llLine(g,"declare ptr @lf_index_ref(ptr, ptr, i32)")
     llLine(g,"declare void @lf_print(ptr)")
 }
 
@@ -3473,7 +3555,8 @@ fn llType(c: Checker, ty: Text) -> Text {
     if ty == "Bool" { return "i1" }
     if ty == "Unit" { return "void" }
     let base = baseType(ty)
-    if base == "Fn" || base == "Future" || base == "Channel" || base == "Atomic" || base == "Mutex" || base == "Text" || base == "Array" || base == "Map" || base == "Bytes" || base == "FileCap" || base == "Result" || number(c,"record:"+base) != 0 {
+    if ty == "Float64" { mark(c,"ll.runtime",1) return "double" }
+    if isRef(ty) || base == "Tuple" || base == "Option" || base == "Char" || number(c,"enum:"+base) != 0 || base == "Fn" || base == "Future" || base == "Channel" || base == "Atomic" || base == "Mutex" || base == "Text" || base == "Array" || base == "Map" || base == "Bytes" || base == "FileCap" || base == "Result" || number(c,"record:"+base) != 0 {
         mark(c,"ll.runtime",1)
         return "ptr"
     }
@@ -3565,8 +3648,22 @@ fn llBinary(g: LL, n: Int32) -> Text {
     }
     let right = llExpr(g,b)
     let ty = llType(c,concrete(g.work,a))
+    if ty == "double" {
+        let floats = Map{"+":"fadd","-":"fsub","*":"fmul","/":"fdiv","==":"fcmp oeq","!=":"fcmp une","<":"fcmp olt","<=":"fcmp ole",">":"fcmp ogt",">=":"fcmp oge"}
+        if !map_contains(floats,op) { return reject(c,"direct LLVM: float operator") }
+        if op == "/" {
+            let bad = llId(c)
+            let good = llId(c)
+            llBranch(g,llReg(g,"fcmp oeq double "+right+", 0.0"),bad,good)
+            llStart(g,bad)
+            llLine(g,"  call void @llvm.trap()")
+            llLine(g,"  unreachable")
+            llStart(g,good)
+        }
+        return llReg(g,floats[op]+" double "+left+", "+right)
+    }
     if ty == "ptr" {
-        if concrete(g.work,a) != "Text" { return reject(c,"direct LLVM: unsupported aggregate operator") }
+        if concrete(g.work,a) != "Text" && concrete(g.work,a) != "Char" { return reject(c,"direct LLVM: unsupported aggregate operator") }
         if op == "+" { return llReg(g,"call ptr @lf_concat(ptr "+left+", ptr "+right+")") }
         let predicates = Map{"==":"eq","!=":"ne","<":"slt","<=":"sle",">":"sgt",">=":"sge"}
         if !map_contains(predicates,op) { return reject(c,"direct LLVM: text operator") }
@@ -3606,7 +3703,7 @@ fn llClosure(g: LL, n: Int32) -> Text {
         let variable = number(c,"ll.name:"+name)
         let ty = fact(c,llKey(variable)+"ty")
         save(c,key+"ty"+int_to_text(i),ty)
-        let value = llBox(g,ty,llRead(c,llHere(c),variable))
+        let value = llBox(g,ty,llLocal(g,variable))
         llLine(g,"  call void @lf_init(ptr "+env+", i32 "+int_to_text(i)+", ptr "+value+")")
     }
     return llReg(g,"call ptr @lf_closure(ptr @lift"+int_to_text(id)+", ptr "+env+")")
@@ -3615,11 +3712,13 @@ fn llEntryValue(g: LL, source: Text, i: Int32, name: Text, ty: Text) -> Unit {
     let ptrValue = llReg(g,"call ptr @lf_field(ptr "+source+", i32 "+int_to_text(i)+")")
     let val = llUnbox(g,ty,ptrValue)
     let id = llBind(g.c,name,ty,val)
+    llCell(g,name,id,ty,val)
     save(g.c,llKey(id)+"fixed",val)
 }
 fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     let c = g.c
     mark(c,"ll.runtime",1)
+    prepareCells(g.work,n)
     mark(c,"ll.lifted",1)
     llLine(g,"define ptr "+symbol+"(ptr %env, ptr %args) {")
     llStart(g,llId(c))
@@ -3628,7 +3727,8 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     var params = 0
     var result = "Unit"
     var signature = ""
-    if kind == "FunctionDecl" {
+    if kind == "StageDecl" { params = child(c,n,2) body = child(c,n,5) }
+    else if kind == "FunctionDecl" {
         params = child(c,n,2)
         body = child(c,n,4)
         result = subst(typeAt(c,n,3),g.work.types)
@@ -3648,7 +3748,7 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
         for i in 0..arity(c,params) {
             let p = child(c,params,i)
             var t = typeArg(signature,i)
-            if kind == "FunctionDecl" { t = subst(typeAt(c,p,2),g.work.types) }
+            if kind == "FunctionDecl" || kind == "StageDecl" { t = subst(typeAt(c,p,2),g.work.types) }
             llEntryValue(g,"%args",i,atom(c,p,1),llType(c,t))
         }
     }
@@ -3678,11 +3778,157 @@ fn llInvoke(g: LL, n: Int32, fnValue: Text, delayed: Bool) -> Text {
 }
 
 
+fn llVariant(g: LL, callee: Int32, args: Int32) -> Text {
+    let c = g.c
+    mark(c,"ll.runtime",1)
+    let decl = number(c,"enum:"+atom(c,child(c,callee,1),1))
+    let variant = fieldIndex(c,child(c,decl,2),atom(c,callee,2))
+    var count = 0
+    if args != 0 { count = arity(c,args) }
+    let obj = llReg(g,"call ptr @lf_record(i32 "+int_to_text(count+1)+")")
+    let code = llBox(g,"i32",int_to_text(variant))
+    llLine(g,"  call void @lf_init(ptr "+obj+", i32 0, ptr "+code+")")
+    for i in 0..count {
+        let arg = llArgument(g,child(c,args,i))
+        llLine(g,"  call void @lf_init(ptr "+obj+", i32 "+int_to_text(i+1)+", ptr "+arg+")")
+    }
+    return obj
+}
+fn llMatch(g: LL, n: Int32, expr: Bool) -> Text {
+    let c = g.c
+    let subject = child(c,n,1)
+    let value = llExpr(g,subject)
+    let code = llReg(g,"call ptr @lf_field(ptr "+value+", i32 0)")
+    let variant = llUnbox(g,"i32",code)
+    let decl = number(c,"enum:"+baseType(concrete(g.work,subject)))
+    let arms = child(c,n,2)
+    let join = llId(c)
+    let result = llId(c)
+    if expr { save(c,llKey(result)+"ty",llType(c,concrete(g.work,n))) }
+    for i in 0..arity(c,arms) {
+        let arm = child(c,arms,i)
+        let name = atom(c,arm,1)
+        let body = child(c,arm,2)
+        let nextArm = llId(c)
+        if name != "_" && tag(c,arm) != "_" {
+            let id = fieldIndex(c,child(c,decl,2),name)
+            let take = llId(c)
+            llBranch(g,llReg(g,"icmp eq i32 "+variant+", "+int_to_text(id)),take,nextArm)
+            llStart(g,take)
+        }
+        let bindings = child(c,child(c,n,3),i)
+        for j in 0..arity(c,bindings) {
+            let key = atom(c,bindings,j)
+            if key != "_" {
+                let t = subst(fact(c,localKey(arm,key)),g.work.types)
+                llEntryValue(g,value,j+1,key,llType(c,t))
+            }
+        }
+        if expr {
+            let item = llExpr(g,body)
+            llWrite(c,result,item)
+        } else { llBlock(g,body) }
+        llJump(g,join)
+        if number(c,llKey(nextArm)+"pred") == 0 { break }
+        llStart(g,nextArm)
+    }
+    if llHere(c) != 0 { llLine(g,"  unreachable") mark(c,"ll.current",0) }
+    if number(c,llKey(join)+"pred") != 0 { llStart(g,join) }
+    if expr { return llRead(c,join,result) }
+    return ""
+}
+fn llPropagate(g: LL) -> Unit {
+    let c = g.c
+    let handler = number(c,"ll.catch")
+    let nextBlock = llId(c)
+    let pending = llReg(g,"call i32 @lf_pending()")
+    let failed = llReg(g,"icmp ne i32 "+pending+", 0")
+    if handler != 0 { llBranch(g,failed,handler,nextBlock) }
+    else {
+        let exitBlock = llId(c)
+        llBranch(g,failed,exitBlock,nextBlock)
+        llStart(g,exitBlock)
+        let ty = fact(c,"ll.result")
+        if number(c,"ll.lifted") != 0 { llLine(g,"  ret ptr null") }
+        else if ty == "void" { llLine(g,"  ret void") }
+        else { llLine(g,"  ret "+ty+" zeroinitializer") }
+    }
+    llStart(g,nextBlock)
+}
 fn llExpr(g: LL, n: Int32) -> Text {
+    let v = llValue(g,n)
+    if number(g.c,"usesCatch") != 0 && (tag(g.c,n) == "CallExpr" || tag(g.c,n) == "AwaitExpr") { llPropagate(g) }
+    return v
+}
+
+
+fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
+    let c = g.c
+    let edges = child(c,n,2)
+    var inputs = Map{0:""}
+    for i in 0..arity(c,args) { inputs[i] = llArgument(g,child(c,args,i)) }
+    var channels = Map{0:""}
+    var e = child(c,edges,0)
+    while e != 0 {
+        let target = number(c,"stage:"+atom(c,e,1))
+        let cap = llBox(g,"i32",atom(c,target,3))
+        channels[e] = llReg(g,"call ptr @lf_channel(ptr "+cap+")")
+        e = sibling(c,e)
+    }
+    var seen = Map{"":true}
+    var jobs = Map{0:""}
+    var count = 0
+    var ext = 0
+    e = child(c,edges,0)
+    while e != 0 {
+        for side in 0..2 {
+            let title = atom(c,e,side)
+            if map_contains(seen,title) { continue }
+            seen[title] = true
+            let decl = number(c,"stage:"+title)
+            let size = arity(c,child(c,decl,2))
+            let argv = llReg(g,"call ptr @lf_array(i32 "+int_to_text(size)+")")
+            var slot = 0
+            var start = 0
+            for passIndex in 0..2 {
+                start = slot
+                var edge = child(c,edges,0)
+                while edge != 0 {
+                    if atom(c,edge,1-passIndex) == title {
+                        llLine(g,"  call void @lf_init(ptr "+argv+", i32 "+int_to_text(slot)+", ptr "+channels[edge]+")")
+                        slot = slot+1
+                    }
+                    edge = sibling(c,edge)
+                }
+            }
+            for j in slot..size {
+                llLine(g,"  call void @lf_init(ptr "+argv+", i32 "+int_to_text(j)+", ptr "+inputs[ext]+")")
+                ext = ext+1
+            }
+            let worker = llReg(g,"call ptr @lf_closure(ptr @stage"+int_to_text(decl)+", ptr null)")
+            jobs[count] = llReg(g,"call ptr @lf_stage(ptr "+worker+", ptr "+argv+", i32 "+int_to_text(start)+", i32 "+int_to_text(slot)+")")
+            count = count+1
+        }
+        e = sibling(c,e)
+    }
+    for i in 0..count { llLine(g,"  call ptr @lf_await(ptr "+jobs[i]+")") }
+    return ""
+}
+
+fn llValue(g: LL, n: Int32) -> Text {
     let c = g.c
     if c.facts["!"] != "" { return "" }
     let kind = tag(c,n)
     let word = atom(c,n,1)
+    if kind == "BorrowExpr" {
+        var mode = "0"
+        if atom(c,n,2) == "true" { mode = "1" }
+        return llAddress(g,child(c,n,1),mode)
+    }
+    if kind == "DerefExpr" {
+        let refValue = llExpr(g,child(c,n,1))
+        return llUnbox(g,llType(c,concrete(g.work,n)),llReg(g,"call ptr @lf_load(ptr "+refValue+")"))
+    }
     if kind == "LambdaExpr" { return llClosure(g,n) }
     if kind == "AsyncExpr" {
         let job = llClosure(g,n)
@@ -3693,11 +3939,31 @@ fn llExpr(g: LL, n: Int32) -> Text {
         let result = llReg(g,"call ptr @lf_await(ptr "+future+")")
         return llUnbox(g,llType(c,concrete(g.work,n)),result)
     }
-    if kind == "StringLiteral" { return llString(g,word) }
-    if kind == "RecordLiteral" || kind == "MapLiteral" || kind == "ArrayLiteral" { return llAggregate(g,n,kind) }
+    if kind == "MatchExpr" { return llMatch(g,n,true) }
+    if kind == "TryExpr" {
+        let res = llExpr(g,child(c,n,1))
+        let okValue = llReg(g,"call ptr @lf_is_ok(ptr "+res+")")
+        let success = llId(c)
+        let failure = llId(c)
+        llBranch(g,llUnbox(g,"i1",okValue),success,failure)
+        llStart(g,failure)
+        llLine(g,"  ret ptr "+res)
+        llStart(g,success)
+        let payload = llReg(g,"call ptr @lf_unwrap(ptr "+res+")")
+        return llUnbox(g,llType(c,concrete(g.work,n)),payload)
+    }
+    if kind == "FloatLiteral" {
+        let literal = llString(g,"\""+word+"\"")
+        return llReg(g,"call double @lf_parse_float(ptr "+literal+")")
+    }
+    if kind == "CharLiteral" || kind == "StringLiteral" { return llString(g,word) }
+    if kind == "TupleLiteral" || kind == "RecordLiteral" || kind == "MapLiteral" || kind == "ArrayLiteral" { return llAggregate(g,n,kind) }
     if kind == "IndexExpr" || kind == "FieldExpr" {
         let obj = child(c,n,1)
-        let target = llExpr(g,obj)
+        if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 {
+            return llVariant(g,n,0)
+        }
+        let target = llObject(g,obj)
         let key = child(c,n,2)
         var result = ""
         if kind == "FieldExpr" {
@@ -3714,7 +3980,7 @@ fn llExpr(g: LL, n: Int32) -> Text {
         return word
     }
     if kind == "BoolLiteral" { return word }
-    if kind == "NameExpr" { return llRead(c,llHere(c),number(c,"ll.name:"+word)) }
+    if kind == "NameExpr" { return llLocal(g,number(c,"ll.name:"+word)) }
     if kind == "BinaryExpr" { return llBinary(g,n) }
     if kind == "IfExpr" {
         let yes = llId(c)
@@ -3737,17 +4003,28 @@ fn llExpr(g: LL, n: Int32) -> Text {
     if kind == "UnaryExpr" {
         let value = llExpr(g,child(c,n,2))
         if word == "!" { return llReg(g,"xor i1 true, "+value) }
+        if word == "-" && concrete(g.work,n) == "Float64" { return llReg(g,"fneg double "+value) }
         if word == "-" { return llReg(g,"sub i32 0, "+value) }
     }
     if kind == "CallExpr" {
         let callee = child(c,n,1)
         let name = atom(c,callee,1)
         let args = child(c,n,2)
+        let pipelineId = number(c,"pipeline:"+name)
+        if tag(c,callee) == "NameExpr" && pipelineId != 0 { return llPipeline(g,pipelineId,args) }
         if baseType(concrete(g.work,callee)) == "Fn" {
             return llInvoke(g,n,llExpr(g,callee),false)
         }
-        if tag(c,callee) != "NameExpr" { return reject(c,"direct LLVM: indirect call") }
-        let decl = number(c,"fn:"+name)
+        var decl = number(c,"fn:"+name)
+        var receiver = ""
+        if tag(c,callee) == "FieldExpr" {
+            let obj = child(c,callee,1)
+            if tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 { return llVariant(g,callee,args) }
+            let ty = concrete(g.work,obj)
+            decl = number(c,"method:"+baseType(ty)+"."+atom(c,callee,2))
+            if decl == 0 || atom(c,decl,8) == "true" { return reject(c,"direct LLVM: unresolved or async method") }
+            receiver = llType(c,ty)+" "+llExpr(g,obj)
+        } else if tag(c,callee) != "NameExpr" { return reject(c,"direct LLVM: indirect call") }
         var symbol = "@lf"+int_to_text(decl)
         if decl != 0 {
             if arity(c,child(c,decl,5)) != 0 { symbol = "@"+instanceName(g.work,decl,args) }
@@ -3757,8 +4034,8 @@ fn llExpr(g: LL, n: Int32) -> Text {
                 return llInvoke(g,n,job,true)
             }
         }
-        if name != "print" && number(c,"fn:"+name) == 0 { return llBuiltin(g,n,name,args) }
-        var operands = ""
+        if name != "print" && decl == 0 { return llBuiltin(g,n,name,args) }
+        var operands = receiver
         for i in 0..arity(c,args) {
             let arg = child(c,args,i)
             let ty = llType(c,concrete(g.work,arg))
@@ -3769,13 +4046,16 @@ fn llExpr(g: LL, n: Int32) -> Text {
                     llLine(g,"  call i32 @puts(ptr "+str+")")
                 } else if ty == "i32" {
                     llLine(g,"  call i32 (ptr, ...) @printf(ptr @fmt, i32 "+value+")")
-                } else if concrete(g.work,arg) == "Text" { llLine(g,"  call void @lf_print(ptr "+value+")") }
+                } else if ty == "double" || concrete(g.work,arg) == "Text" || concrete(g.work,arg) == "Char" {
+                    let boxed = llBox(g,ty,value)
+                    llLine(g,"  call void @lf_print(ptr "+boxed+")")
+                }
                 else { reject(c,"direct LLVM: print type") }
                 return ""
             }
             operands = appendType(operands,ty+" "+value)
         }
-        if number(c,"fn:"+name) == 0 { return reject(c,"direct LLVM: builtin "+name) }
+        if decl == 0 { return reject(c,"direct LLVM: builtin "+name) }
         let ty = llType(c,concrete(g.work,n))
         let call = "call "+ty+" "+symbol+"("+operands+")"
         if ty == "void" { llLine(g,"  "+call) return "" }
@@ -3882,24 +4162,33 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             let val = llExpr(g,d)
             mark(c,"ll.old:"+int_to_text(item),number(c,"ll.name:"+name))
             let id = llBind(c,name,llType(c,concrete(g.work,d)),val)
+            llCell(g,name,id,fact(c,llKey(id)+"ty"),val)
             if atom(c,item,4) == "false" { save(c,llKey(id)+"fixed",val) }
         } else if kind == "IndexAssignStmt" {
-            let obj = llExpr(g,child(c,a,1))
+            let obj = llObject(g,child(c,a,1))
             let key = llArgument(g,child(c,a,2))
             let value = llArgument(g,b)
             llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+        } else if kind == "DerefAssignStmt" {
+            let refValue = llExpr(g,a)
+            let value = llArgument(g,b)
+            llLine(g,"  call void @lf_store(ptr "+refValue+", ptr "+value+")")
+        } else if kind == "FieldAssignStmt" && (tag(c,child(c,a,1)) == "DerefExpr" || isRef(concrete(g.work,child(c,a,1)))) {
+            let refValue = llAddress(g,a,"1")
+            let value = llArgument(g,b)
+            llLine(g,"  call void @lf_store(ptr "+refValue+", ptr "+value+")")
         } else if kind == "FieldAssignStmt" {
             let root = child(c,a,1)
             if tag(c,root) != "NameExpr" { reject(c,"direct LLVM: nested write") return }
             let id = number(c,"ll.name:"+atom(c,root,1))
-            let obj = llRead(c,llHere(c),id)
+            let obj = llLocal(g,id)
             let field = llField(g,root,atom(c,a,2))
             let value = llArgument(g,b)
             let updated = llReg(g,"call ptr @lf_with(ptr "+obj+", i32 "+field+", ptr "+value+")")
-            llWrite(c,id,updated)
+            llUpdate(g,id,updated)
         } else if kind == "AssignStmt" {
             let val = llExpr(g,b)
-            llWrite(c,number(c,"ll.name:"+name),val)
+            llUpdate(g,number(c,"ll.name:"+name),val)
         } else if kind == "ParallelForStmt" {
             // Bounds may have side effects. Evaluate both once in the caller.
             let rangeNode = child(c,b,2)
@@ -3935,6 +4224,25 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             if tag(c,d) == "Block" { llBlock(g,d) }
             llJump(g,join)
             if number(c,llKey(join)+"pred") > 0 { llStart(g,join) }
+        } else if kind == "MatchStmt" { llMatch(g,item,false) }
+        else if kind == "TryCatchStmt" {
+            mark(c,"ll.runtime",1)
+            let outer = number(c,"ll.catch")
+            let handler = llId(c)
+            let join = llId(c)
+            mark(c,"ll.catch",handler)
+            llBlock(g,a)
+            llJump(g,join)
+            mark(c,"ll.catch",outer)
+            if number(c,llKey(handler)+"pred") != 0 {
+                llStart(g,handler)
+                let prior = number(c,"ll.name:"+c.words[b])
+                llBind(c,c.words[b],"ptr",llReg(g,"call ptr @lf_catch()"))
+                llBlock(g,d)
+                llJump(g,join)
+                mark(c,"ll.name:"+c.words[b],prior)
+            }
+            if number(c,llKey(join)+"pred") != 0 { llStart(g,join) }
         } else if kind == "WhileStmt" || kind == "ForStmt" || kind == "DoWhileStmt" { llLoop(g,item,false) }
         else if kind == "BreakStmt" { llJump(g,number(c,"ll.break")) }
         else if kind == "ContinueStmt" { llJump(g,number(c,"ll.next")) }
@@ -3978,6 +4286,12 @@ fn llFunction(g: LL, n: Int32) -> Unit {
     }
     llLine(g,"define "+ty+" "+symbol+"("+signature+") {")
     llStart(g,entry)
+    prepareCells(g.work,n)
+    for i in 0..arity(c,params) {
+        let name = atom(c,child(c,params,i),1)
+        let paramId = number(c,"ll.name:"+name)
+        llCell(g,name,paramId,fact(c,llKey(paramId)+"ty"),"%arg"+int_to_text(i))
+    }
     llBlock(g,child(c,n,4))
     if llHere(c) != 0 {
         if ty == "void" { llLine(g,"  ret void") }
@@ -3995,7 +4309,17 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     llLine(g,"@fmt = private constant [4 x i8] c\"%d\\0A\\00\"")
     llLine(g,"@yes = private constant [5 x i8] c\"true\\00\"")
     llLine(g,"@no = private constant [6 x i8] c\"false\\00\"")
-    for index in [7,8,9,10,11,12] {
+    let stages = child(c,1,9)
+    for i in 0..arity(c,stages) {
+        let decl = child(c,stages,i)
+        llLift(g,decl,"@stage"+int_to_text(decl))
+    }
+    let impls = child(c,1,8)
+    for i in 0..arity(c,impls) {
+        let methods = child(c,child(c,impls,i),3)
+        for j in 0..arity(c,methods) { llFunction(g,child(c,methods,j)) }
+    }
+    for index in [11,12] {
         let first = child(c,child(c,1,index),0)
         if first != 0 { reject(c,"direct LLVM: unsupported declaration "+tag(c,first)) }
     }
