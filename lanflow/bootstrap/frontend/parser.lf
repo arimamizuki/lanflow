@@ -1,15 +1,16 @@
 fn advance(input: State) -> State {
     if input.bad != 0 { return input }
-    var s: State = input
-    let t: Tok = scan(s.source, s.pos, s.line)
-    s.pos = t.next
-    s.line = t.next_line
-    s.at = t.line
-    s.word = t.text
-    s.kind = t.kind
-    if t.kind > 0 && t.kind != 6 { s.count = s.count + 1 }
-    if t.kind < 0 { s.bad = t.line }
-    return s
+    // Updating a field creates a fresh immutable record in the bootstrap
+    // runtime. Construct the token's state once, keeping the previous tree.
+    let t: Tok = scan(input.source, input.pos, input.line)
+    var count = input.count
+    var bad = input.bad
+    if t.kind > 0 && t.kind != 6 { count = count + 1 }
+    if t.kind < 0 { bad = t.line }
+    return State { source: input.source, pos: t.next, line: t.next_line, at: t.line,
+        word: t.text, kind: t.kind, count: count, bad: bad, fns: input.fns,
+        records: input.records, enums: input.enums, pipelines: input.pipelines,
+        tree: input.tree, form: input.form, aux: input.aux, trace: input.trace }
 }
 
 fn fail(input: State) -> State {
@@ -33,11 +34,10 @@ fn skipEnds(input: State) -> State {
     return s
 }
 fn makeNode(input: State, label: Text, body: Text) -> State {
-    var s = input
-    s.form = label
-    s.aux = body
-    s.tree = "(" + label + " " + body + ")"
-    return s
+    return State { source: input.source, pos: input.pos, line: input.line, at: input.at,
+        word: input.word, kind: input.kind, count: input.count, bad: input.bad, fns: input.fns,
+        records: input.records, enums: input.enums, pipelines: input.pipelines,
+        tree: "(" + label + " " + body + ")", form: label, aux: body, trace: input.trace }
 }
 fn listNode(input: State, body: Text) -> State {
     var s = input
@@ -144,20 +144,39 @@ fn singleExpr(input: State) -> State {
     var s = expr(skipEnds(need(input, "{")), 0)
     return need(skipEnds(s), "}")
 }
+// The arena retains old strings for the compilation. Never concatenate a
+// growing list prefix once per element. Join short chunks as a balanced tree.
+fn sequenceText(parts: Map<Int32, Text>, first: Int32, last: Int32) -> Text {
+    if last == first { return "" }
+    if last == first + 1 { return parts[first] }
+    let middle = first + (last - first) / 2
+    return sequenceText(parts, first, middle) + sequenceText(parts, middle, last)
+}
 fn sequence(input: State, closer: Text, tupleMode: Bool) -> State {
     var s = advance(input)
     var body = ""
+    var parts = Map{0: ""}
+    var chunks = 0
+    var used = 0
     if s.word != closer {
         while s.bad == 0 {
             s = expr(s, 0)
-            if tupleMode && body == "" && s.word == ")" { return advance(s) }
+            if tupleMode && chunks == 0 && used == 0 && s.word == ")" { return advance(s) }
             body = body + " " + s.tree
+            used = used + 1
+            if used == 16 {
+                parts[chunks] = body
+                chunks = chunks + 1
+                used = 0
+                body = ""
+            }
             if s.word != "," { break }
             s = advance(s)
             if tupleMode && s.word == closer { break }
         }
     }
     s = need(s, closer)
+    if chunks != 0 { body = sequenceText(parts, 0, chunks) + body }
     if tupleMode { return makeNode(s, "TupleLiteral", "(" + body + ")") }
     return listNode(s, body)
 }

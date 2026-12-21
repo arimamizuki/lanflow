@@ -182,17 +182,50 @@ fn llField(g: LL, obj: Int32, name: Text) -> Text {
     if decl == 0 { return reject(c,"direct LLVM: unresolved field "+name) }
     return int_to_text(fieldIndex(c,child(c,decl,2),name))
 }
+// Return the width of a repeated, side-effect-free prefix, or the full
+// length. Only literal integers and non-addressed SSA bindings are eligible.
+// Never substitute a repeated call, an indexed load or a cell read.
+fn llArrayPrefix(c: Checker, first: Int32, count: Int32) -> Int32 {
+    if count < 32 { return count }
+    let initial = tag(c,first)
+    let word = atom(c,first,1)
+    var width = 1
+    var at = sibling(c,first)
+    while width < count && width <= 64 {
+        if tag(c,at) == initial && atom(c,at,1) == word { break }
+        at = sibling(c,at)
+        width = width + 1
+    }
+    if width > 64 || width > count / 2 || count % width != 0 { return count }
+    var head = first
+    for i in 0..width {
+        let kind = tag(c,head)
+        if kind == "NameExpr" {
+            let id = number(c,"ll.name:"+atom(c,head,1))
+            if id == 0 || fact(c,llKey(id)+"fixed") == "" || fact(c,llKey(id)+"cell") != "" { return count }
+        } else if kind != "IntLiteral" { return count }
+        head = sibling(c,head)
+    }
+    head = first
+    while at != 0 {
+        if tag(c,at) != tag(c,head) || atom(c,at,1) != atom(c,head,1) { return count }
+        head = sibling(c,head)
+        at = sibling(c,at)
+    }
+    return width
+}
 fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
     mark(g.c,"ll.runtime",1)
     let c = g.c
     let a = child(c,n,1)
     if kind == "MapLiteral" {
         let obj = llReg(g,"call ptr @lf_map()")
-        for i in 0..arity(c,a) {
-            let pair = child(c,a,i)
+        var pair = child(c,a,0)
+        while pair != 0 {
             let key = llArgument(g,child(c,pair,0))
             let value = llArgument(g,child(c,pair,1))
             llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            pair = sibling(c,pair)
         }
         return obj
     }
@@ -201,8 +234,12 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
     if kind == "RecordLiteral" { items = child(c,n,2) target = "record" }
     let count = arity(c,items)
     let group = llReg(g,"call ptr @lf_"+target+"(i32 "+int_to_text(count)+")")
-    for i in 0..count {
-        var item = child(c,items,i)
+    var current = child(c,items,0)
+    var width = count
+    if kind == "ArrayLiteral" { width = llArrayPrefix(c,current,count) }
+    for i in 0..width {
+        var item = current
+        current = sibling(c,current)
         var index = int_to_text(i)
         if kind == "RecordLiteral" {
             index = llField(g,n,tag(c,item))
@@ -210,6 +247,10 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
         }
         let value = llArgument(g,item)
         llLine(g,"  call void @lf_init(ptr "+group+", i32 "+index+", ptr "+value+")")
+    }
+    if width < count {
+        mark(c,"ll.repeat",1)
+        llLine(g,"  call void @lf_repeat_items(ptr "+group+", i32 "+int_to_text(width)+", i32 "+int_to_text(count)+")")
     }
     return group
 }
@@ -373,6 +414,18 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  %val = load %BV, ptr %x")
     llLine(g,"  store %BV %val, ptr %slot")
     llLine(g,"  ret void }")
+    if number(g.c,"ll.repeat") != 0 {
+        llLine(g,"define private void @lf_repeat_items(ptr %v, i32 %width, i32 %n) {")
+        llLine(g,"entry: br label %copy")
+        llLine(g,"copy: %i = phi i32 [ %width, %entry ], [ %next, %copy ]")
+        llLine(g,"  %from = sub i32 %i, %width")
+        llLine(g,"  %src = call ptr @lf_field(ptr %v, i32 %from)")
+        llLine(g,"  call void @lf_init(ptr %v, i32 %i, ptr %src)")
+        llLine(g,"  %next = add i32 %i, 1")
+        llLine(g,"  %more = icmp ult i32 %next, %n")
+        llLine(g,"  br i1 %more, label %copy, label %done")
+        llLine(g,"done: ret void }")
+    }
     llLine(g,"define private ptr @lf_with(ptr %v, i32 %i, ptr %x) {")
     llLine(g,"  %k = load i32, ptr %v")
     llLine(g,"  %lp = getelementptr %BV, ptr %v, i32 0, i32 1")

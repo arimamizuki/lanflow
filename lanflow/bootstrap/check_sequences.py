@@ -48,6 +48,7 @@ def main():
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mib", type=int, default=768)
+    parser.add_argument("--reference", action="store_true", help="run the pre-optimization compiler")
     parser.add_argument("--clang", default=shutil.which("clang"))
     args = parser.parse_args()
     build = args.build.resolve(strict=True)
@@ -73,6 +74,10 @@ def main():
             if "backend: selfhost SSA -> LLVM" not in row["steps"][0]["stderr"]:
                 raise RuntimeError("unconfirmed backend")
             row["ir_bytes"] = ir.stat().st_size
+            row["repeat"] = "call void @lf_repeat_items(" in ir.read_text(encoding="utf8")
+            expected_repeat = (case.startswith("zeros-") and case != "zeros-31") or case in ("records", "constant")
+            if not args.reference and row["repeat"] != expected_repeat:
+                raise RuntimeError("unexpected repeated-prefix lowering")
             for level in ("-O0","-O3"):
                 exe = folder/("run"+level+EXE)
                 run([args.clang,level,"-Wno-override-module",ir,build/"llvm_runtime.o",*SYSTEM,"-o",exe])
