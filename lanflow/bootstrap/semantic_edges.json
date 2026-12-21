@@ -364,5 +364,11 @@
     "source": "fn main() -> Int32 {\n    let cap = file_cap()\n    if is_ok(read_file(cap,\"fixture_broken.bin\")) { return 1 }\n    if is_ok(read_file(cap,\"fixture_nul.bin\")) { return 2 }\n    let valid = unwrap(read_file(cap,\"fixture_crlf.bin\"))\n    if text_len(valid) != 5 || text_byte_at(valid,2) != 13 { return 3 }\n    if !is_ok(write_file(cap,\"copied.txt\",valid)) { return 4 }\n    if unwrap(read_file(cap,\"copied.txt\")) != valid { return 5 }\n    return 42\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "result_extrema",
+    "source": "fn main() -> Int32 {\n    let smallest = -2147483647 - 1\n    let high: UInt64 = 18446744073709551615\n    let word: UInt32 = 4294967295\n    let a: Result<Int32,Int32> = err(smallest)\n    let b: Result<Int32,UInt64> = err(high)\n    let c: Result<Int32,UInt32> = err(word)\n    let d: Result<Int32,Bool> = err(false)\n    let e: Result<Int32,Text> = err(\"é世\")\n    try { return unwrap(a) } catch msg { print(msg) }\n    try { return unwrap(b) } catch msg { print(msg) }\n    try { return unwrap(c) } catch msg { print(msg) }\n    try { return unwrap(d) } catch msg { print(msg) }\n    try { return unwrap(e) } catch msg { print(msg) }\n    return 42\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on err: -2147483648\nunwrap called on err: 18446744073709551615\nunwrap called on err: 4294967295\nunwrap called on err: False\nunwrap called on err: é世\n"
   }
 ]
