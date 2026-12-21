@@ -4,7 +4,7 @@
 
 ## 要交付什么
 
-逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)及 [Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)。Phase 51 正在验证。各阶段缺口保留到对应验收项实测通过。
+逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)、[Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)及 [Phase 51 模块与验证器](matrix/phase51-1b66e2c.csv)。M3 的 [Phase 52 运行时](RUNTIME_PHASE52.md)已完成三批双平台复验。Phase 53 正在验证。各阶段缺口保留到对应验收项实测通过。
 
 让使用者在干净的 Windows 和 Linux 环境中，从有来源记录的种子构建 LanFlow 编译器，再用它检查、编译、链接、运行和测试自己的项目。日常路径统一为 **LanFlow 源码 → 类型与借用检查 → SSA → LLVM IR → 原生程序**。LLVM 和系统链接器继续承担机器码与链接工作。Python 宿主保留为参考实现和测试工具。
 
