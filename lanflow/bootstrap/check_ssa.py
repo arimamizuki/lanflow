@@ -69,6 +69,10 @@ EDITS = [
 
 def cases():
     yield "valid", PROGRAM, ""
+    slot = PROGRAM.replace("entry:\n", "entry:\n  %slot = alloca %BV\n", 1)
+    yield "descriptor_slot", "%BV = type { i32, i32, i64 }\n" + slot, ""
+    yield "unknown_alloca", slot.replace("alloca %BV","alloca i32"), "unsupported operation"
+    yield "variable_alloca", slot.replace("alloca %BV","alloca %BV, i32 %x"), "unsupported operation"
     wide = "define i64 @wide() {\nentry:\n  ret i64 u0xFFFFFFFFFFFFFFFF\n}\n"
     yield "uint64_hex", wide, ""
     yield "empty_hex", wide.replace("FFFFFFFFFFFFFFFF",""), "invalid constant"

@@ -1048,7 +1048,9 @@ fn llValue(g: LL, n: Int32) -> Text {
             result = llReg(g,"call ptr @lf_array_slot(ptr "+target+", i32 "+index+")")
             // A pointer to a mutable slot must never escape as a value.
             if llType(c,concrete(g.work,n)) == "ptr" {
-                let dst = llReg(g,"call ptr @lf_alloc(i64 16)")
+                var dst = ""
+                if n == number(c,"ll.local.snapshot") { dst = llReg(g,"alloca %BV") }
+                else { dst = llReg(g,"call ptr @lf_alloc(i64 16)") }
                 result = llReg(g,"call ptr @lf_snapshot(ptr "+result+", ptr "+dst+")")
             }
         } else {
@@ -1444,6 +1446,24 @@ fn llRunDefers(g: LL, targetBase: Int32) -> Unit {
     mark(c,"ll.defer.loop",loopBase)
     mark(c,"ll.defer.top",saved)
 }
+// A projected field points into the immutable record's arena-owned payload.
+// The descriptor itself must stay in the arena if it can be passed, returned,
+// captured or borrowed. Reject uncertain uses including implicit receivers.
+fn llOnlyFields(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" { return true }
+    let kind = tag(c,n)
+    if kind == "NameExpr" { return atom(c,n,1) != name }
+    if kind == "BorrowExpr" || kind == "LambdaExpr" || kind == "AsyncExpr" || kind == "SpawnStmt" || kind == "ParallelForStmt" || kind == "FieldAssignStmt" { return false }
+    let obj = child(c,n,1)
+    if kind == "CallExpr" && tag(c,obj) == "FieldExpr" { return false }
+    if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == name { return true }
+    var k = child(c,n,0)
+    while k != 0 {
+        if !llOnlyFields(c,k,name) { return false }
+        k = sibling(c,k)
+    }
+    return true
+}
 fn llBlock(g: LL, block: Int32) -> Unit {
     let c = g.c
     let items = child(c,block,1)
@@ -1464,7 +1484,13 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lfTy = typeAt(c,item,2)
             if lfTy == "" { lfTy = concrete(g.work,d) }
             else { lfTy = subst(lfTy,g.work.types) }
+            // Top-level locals only. Never emit a growing alloca in a loop.
+            let oldSnapshot = number(c,"ll.local.snapshot")
+            if block == number(c,"ll.function.body") && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
+                mark(c,"ll.local.snapshot",d)
+            }
             let val = llStored(g,lfTy,d)
+            mark(c,"ll.local.snapshot",oldSnapshot)
             let id = llBind(c,name,llType(c,lfTy),val)
             save(c,llKey(id)+"lf",lfTy)
             llCell(g,name,id,fact(c,llKey(id)+"ty"),val)
@@ -1604,7 +1630,9 @@ fn llFunction(g: LL, n: Int32) -> Unit {
         let paramId = number(c,"ll.name:"+name)
         llCell(g,name,paramId,fact(c,llKey(paramId)+"ty"),"%arg"+int_to_text(i))
     }
+    mark(c,"ll.function.body",child(c,n,4))
     llBlock(g,child(c,n,4))
+    mark(c,"ll.function.body",0)
     if llHere(c) != 0 {
         if ty == "void" { llLine(g,"  ret void") }
         else { reject(c,"direct LLVM: missing return") }

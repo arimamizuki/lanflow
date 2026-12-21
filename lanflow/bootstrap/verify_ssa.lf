@@ -211,6 +211,7 @@ fn outputType(w: Array<Text>) -> Text {
     let op = w[2]
     if op == "icmp" || op == "fcmp" { return "i1" }
     if op == "getelementptr" { return "ptr" }
+    if op == "alloca" && len(w) == 4 && w[3] == "%BV" { return "ptr" }
     if op == "select" && len(w) == 9 { return w[5] }
     if castOp(op) && len(w) == 7 { return w[6] }
     if op == "phi" || op == "call" || op == "load" || op == "fneg" || arithmetic(op) { return w[3] }
@@ -255,6 +256,7 @@ fn operands(g: Graph, pos: Int32, w: Array<Text>, result: Text, sigs: Map<Text,T
     let op = w[2]
     if op == "call" { return checkCall(g,block,pos,w,2,sigs) }
     if op == "phi" { return checkPhi(g,block,w) }
+    if op == "alloca" && n == 4 && w[3] == "%BV" { return "" }
     if op == "load" && n == 6 && w[4] == "ptr" { return operand(g,block,pos,"ptr",w[5]) }
     if op == "getelementptr" && n >= 8 && w[4] == "ptr" && n%2 == 0 {
         var j = 4
