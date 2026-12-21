@@ -1,0 +1,63 @@
+before,after,case,expected,host_before,selfhost_before,host_after,selfhost_after
+32ba6a8,a981aab,edge_break_loan,cannot write borrowed binding b,pass,pass,cannot write borrowed binding b,cannot write borrowed binding b
+32ba6a8,a981aab,edge_break_rebind,pass,pass,pass,pass,pass
+32ba6a8,a981aab,edge_break_released,pass,cannot write borrowed binding b,cannot write borrowed binding b,pass,pass
+32ba6a8,a981aab,edge_continue_back,cannot write borrowed binding b,pass,pass,cannot write borrowed binding b,cannot write borrowed binding b
+32ba6a8,a981aab,edge_continue_loan,cannot write borrowed binding b,pass,pass,cannot write borrowed binding b,cannot write borrowed binding b
+32ba6a8,a981aab,exit_catch_loan,pass,cannot write borrowed binding b,cannot write borrowed binding b,pass,pass
+32ba6a8,a981aab,exit_catch_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,exit_if_loan,pass,cannot write borrowed binding b,cannot write borrowed binding b,pass,pass
+32ba6a8,a981aab,exit_if_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,exit_loop_live,use of moved field p.x,use of moved field p.x,use of moved field p.x,use of moved field p.x,use of moved field p.x
+32ba6a8,a981aab,exit_loop_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,exit_match_loan,pass,cannot write borrowed binding b,cannot write borrowed binding b,pass,pass
+32ba6a8,a981aab,exit_match_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,exit_nested_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,exit_select_move,pass,use of moved field p.x,use of moved field p.x,pass,pass
+32ba6a8,a981aab,unwind_branch,use of moved field p.x,pass,pass,use of moved field p.x,use of moved field p.x
+32ba6a8,a981aab,unwind_field_catch,use of moved field p.x,pass,pass,use of moved field p.x,use of moved field p.x
+32ba6a8,a981aab,unwind_field_join,use of moved field p.x,pass,pass,use of moved field p.x,use of moved field p.x
+32ba6a8,a981aab,unwind_restore,pass,pass,pass,pass,pass
+32ba6a8,a981aab,unwind_sibling,pass,pass,pass,pass,pass
+32ba6a8,a981aab,unwind_whole,use of moved binding x,pass,pass,use of moved binding x,use of moved binding x
+a981aab,0f63f2a,empty_box,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_box_read,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_break,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_catch,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_continue,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_direct,cannot write borrowed binding y,cannot write borrowed binding y,cannot write borrowed binding y,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_if,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_let,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_loop,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_loop_read,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_match,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_no_loan,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_option,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_option_read,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_overwrite,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_pass,pass,pass,pass,pass,pass
+a981aab,0f63f2a,empty_restore_after,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+a981aab,0f63f2a,empty_select,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_array,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_array_ok,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_call,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_call_ok,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_deep,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_deep_ok,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_keep_sibling,cannot write borrowed binding z,cannot write borrowed binding z,cannot write borrowed binding z,cannot write borrowed binding z,cannot write borrowed binding z
+0f63f2a,1241ede,chain_map,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_map_ok,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_move_ancestor,use of partially moved binding r.child.child,use of partially moved binding r.child.child,use of partially moved binding r.child.child,use of partially moved binding r.child.child,use of partially moved binding r.child.child
+0f63f2a,1241ede,chain_move_deep,use of moved field r.child.child.child.child.child.child.child.child.n,use of moved field r.child.child.child.child.child.child.child.child.n,use of moved field r.child.child.child.child.child.child.child.child.n,use of moved field r.child.child.child.child.child.child.child.child.n,use of moved field r.child.child.child.child.child.child.child.child.n
+0f63f2a,1241ede,chain_move_restore,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_move_sibling,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_normal_pointer,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_read,cannot write borrowed binding y,cannot borrow already borrowed binding a,cannot borrow already borrowed binding a,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_read_exclusive,cannot read borrowed binding r1,cannot read borrowed binding r1,cannot read borrowed binding r1,cannot read borrowed binding r1,cannot read borrowed binding r1
+0f63f2a,1241ede,chain_read_ok,pass,cannot borrow already borrowed binding a,cannot borrow already borrowed binding a,pass,pass
+0f63f2a,1241ede,chain_read_through_parent,pass,cannot borrow already borrowed binding a,cannot borrow already borrowed binding a,pass,pass
+0f63f2a,1241ede,chain_rebind_clears,pass,cannot write borrowed binding y,cannot write borrowed binding y,pass,pass
+0f63f2a,1241ede,chain_record,cannot write borrowed binding y,pass,pass,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_record_ok,pass,pass,pass,pass,pass
+0f63f2a,1241ede,chain_whole,cannot write borrowed binding y,cannot write borrowed binding x,cannot write borrowed binding x,cannot write borrowed binding y,cannot write borrowed binding y
+0f63f2a,1241ede,chain_whole_ok,pass,cannot write borrowed binding x,cannot write borrowed binding x,pass,pass

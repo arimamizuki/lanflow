@@ -52,6 +52,14 @@ cmake "-DBUILD=$root/chain/cold" "-DWORK=$root/driver-proof" "-DLL_CLANG=$(comma
 
 固定点和程序输出已覆盖本次矩阵，未验证的语言组合仍见[进度记录](SELFHOST_PROGRESS.md)。保留原默认编译器和仓库种子。独立复核请同时检查阻塞关闭回归、升级路径和候选种子的来源。
 
+## 预览后重新引导
+
+改动自举检查器后，以 `c1397ff73f01b0dd45c79580a6045a162239c2d6` 重跑上述流程。Windows 只在核心构建进程的 PATH 中提供 LLVM-MinGW 23.1.8、CMake 3.31.10 和 System32。引导和驱动脚本均在独立检出执行，宿主上的 Python 只用于测试和外层资源限制。
+
+Windows 的三条路径分别产出了相同的 7 个 IR 文件。每一条路径的 stage2、stage3、reproduced 均为 `5e29f36ffe355645d2ccf46493f95171e48b2aafc118ee6851a746335c6dd570`。候选 C 源码将换行统一成 LF 后的 SHA-256 为 `ace417c9bda9361ca3c8ef99a671bd6369edfdcaa2880c61b7740265147bc68c`，注入错误摘要会收到 `Unexpected trial seed`。校验后未安装候选。
+
+两代驱动分别重建 5 个模块，链接独立 C 探针并执行整数记录和 Bytes 两组 O0、O3 调用。外部工程冷、热构建一致。可在 `build/m2/windows-x86_64/c1397ff/` 查阅 `tools.log`、`repro/manifest.txt`、`repro/reject.log`、`offline.log` 和 `driver/transcript.log`。第一次尝试在构建旧版本时因系统可用内存低而中断，保留为 `c1397ff-stop1/`，没有复用它的产物。
+
 ## 评审和恢复
 
 - 脚本只在本地生成候选。生成的一致性不能替代独立评审。下一位维护者应在另一干净检出重跑、逐条复查清单和错误摘要负例，再核对编译器实际输出。不可通过更换校验值来放行意外的来源。

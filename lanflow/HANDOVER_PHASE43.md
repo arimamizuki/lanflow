@@ -1,5 +1,7 @@
 # LanFlow 自举交接 · Phase 43
 
+**最新本地代码 `c1397ff`**　Windows 已通过三条引导路线、两代驱动重建和仓库外工程。已修复跨后端对照发现的 5 个程序的生成错误，并补入定向测试。先看[本轮结果与未验证项](docs/SELFHOST_PROGRESS.md#当前复验范围)和[借用误判的逐例记录](docs/matrix/ownership-1241ede.csv)。未推送，未更换默认后端或种子。本版尚无 Linux 复验和完整矩阵结论。
+
 **后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)和[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)。Phase 55 已完成双端自动复验。另见[稳定性](docs/STABILITY_PHASE56.md)和[并发报告](docs/PARALLEL_PHASE57.md)。[Phase 58](docs/OPTIMIZATION_PHASE58.md) 已复核双端光追。[Phase 59 工程验证](docs/WORKFLOW_PHASE59.md)和[实验资产登记](docs/PHASE59_ASSETS.md)已更新。[Phase 60 双端本地预览](docs/PHASE60_PREVIEW.md)仍对应 `a2e6871`。预览后的本地进展见[所有权与 C 互操作复验](docs/OWNERSHIP_ABI_FOLLOWUP.md)及[当前交接](docs/SELFHOST_PROGRESS.md)。完整语言覆盖、独立搭档复验、双人审查及最终对照实验仍待完成。下文保留 Phase 43 原始基线。
 
 [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
