@@ -21,7 +21,7 @@
 python benchmarks/cpu/probe.py --build build/native --output build/cpu-probe
 ```
 
-[运行工具](../benchmarks/cpu/probe.py)先调用 Clang 汇编，以 objcopy 抽取 22 字节输入并核对编码，原始对象只作为数据。12 组期望状态在运行前固定，覆盖循环、预算、回绕、正负位移、取指越界、操作数截断、未知设备、未支持指令及连续端口写。解释器、直接 LLVM O0 和 O3 均检查退出原因、PC、EAX、零标志、逻辑时钟、最后写值和写次数。命令与输出保存在 commands.jsonl，逐项状态保存在 states.json。两端测试编译器来自 Phase 60 试装包的源码重建。
+[运行工具](../benchmarks/cpu/probe.py)先调用 Clang 汇编，以 objcopy 抽取 22 字节输入并核对编码，原始对象只作为数据。12 组期望状态在运行前固定，覆盖循环、预算、回绕、正负位移、取指越界、操作数截断、未知设备、未支持指令及连续端口写。解释器、直接 LLVM O0 和 O3 均检查退出原因、PC、EAX、零标志、逻辑时钟、最后写值和写次数。命令与输出保存在 commands.jsonl，逐项状态保存在 states.json。首次测试使用 Phase 60 试装包里的源码重建编译器。参见[双端一致的 12 组逐项状态](matrix/cpu-32d430a.json)。在 `a2e6871` 上再次核对三条路径。两端独立运行的命令日志保存在各自的本地证据目录。
 
 ## 项目原有测试
 

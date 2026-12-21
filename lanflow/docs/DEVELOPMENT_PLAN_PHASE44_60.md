@@ -4,7 +4,7 @@
 
 ## 要交付什么
 
-逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)、[Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)及 [Phase 51 模块与验证器](matrix/phase51-1b66e2c.csv)。M3 的 [Phase 52 运行时](RUNTIME_PHASE52.md)已完成三批双平台复验。[Phase 53 驱动](NATIVE_DRIVER.md)与 [Phase 54 引导链](BOOTSTRAP_REPRODUCTION.md)已完成首轮复验。Phase 55 双平台已完成两次驱动重建，保留自举子集标识。[Phase 56](STABILITY_PHASE56.md) 已记录分配区与异常路径复验。[Phase 57](PARALLEL_PHASE57.md) 完成六组调度对照，[Phase 58](OPTIMIZATION_PHASE58.md) 已核对光追输出并重测 Linux 峰值内存。Phase 59 开始复验大型输入与工具。各阶段缺口保留到对应验收项实测通过。
+逐阶段状态、测试命令和遗留问题见[自举开发进度与交接](SELFHOST_PROGRESS.md)。M1 复验点为 `bd79271`，见[双平台结果](matrix/phase46-bd79271.csv)。M2 已记录 [Phase 47 整数](matrix/phase47-c815432.csv)、[Phase 48 泛型与异步](matrix/phase48-c5a7063.csv)、[Phase 49 所有权](matrix/phase49-b2e47f3.csv)、[Phase 50 接口与标准库](matrix/phase50-500d6d8.csv)及 [Phase 51 模块与验证器](matrix/phase51-1b66e2c.csv)。M3 的 [Phase 52 运行时](RUNTIME_PHASE52.md)已完成三批双平台复验。[Phase 53 驱动](NATIVE_DRIVER.md)与 [Phase 54 引导链](BOOTSTRAP_REPRODUCTION.md)已完成首轮复验。Phase 55 双平台已完成两次驱动重建，保留自举子集标识。[Phase 56](STABILITY_PHASE56.md) 已记录分配区与异常路径复验。[Phase 57](PARALLEL_PHASE57.md) 完成六组调度对照，[Phase 58](OPTIMIZATION_PHASE58.md) 已核对光追输出并重测 Linux 峰值内存。[Phase 59 工程](WORKFLOW_PHASE59.md)已完成开发者双端复验，已登记[实验资产](PHASE59_ASSETS.md)。[Phase 60 预览](PHASE60_PREVIEW.md)已执行本地试装与回退。Phase 49 追加存储引用的合法与非法对照，并修复两处后端错误。各阶段缺口保留到对应验收项实测通过。
 
 让使用者在干净的 Windows 和 Linux 环境中，从有来源记录的种子构建 LanFlow 编译器，再用它检查、编译、链接、运行和测试自己的项目。日常路径统一为 **LanFlow 源码 → 类型与借用检查 → SSA → LLVM IR → 原生程序**。LLVM 和系统链接器继续承担机器码与链接工作。Python 宿主保留为参考实现和测试工具。
 
@@ -88,7 +88,7 @@ python -m pytest -q
 
 - 以宿主 [borrowck.py](../lanflow/borrowck.py) 和自举检查器为对照，覆盖部分移动、分支合流、循环借用、重借用、容器扩容、字段拆借、引用逃逸和跨线程传递。
 - 为文件、套接字、通道、任务和互斥对象指定关闭责任；检查正常退出、异常退出和取消。将临时对象释放与返回值逃逸分开验证。
-- **验收**：每类规则至少有可接受与应拒绝的配对程序。拒绝路径无残留 IR。重复创建与释放后记录对象、句柄和内存变化。
+- **验收**　每类规则至少有可接受与应拒绝的配对程序。容器写入还要覆盖动态索引、经可变引用写回、投影结果再次绑定、相邻字段保留和最后使用后释放。对照程序须真实运行并检查新指针指向的值。拒绝路径无残留 IR。重复创建与释放后记录对象、句柄和内存变化。
 
 ### Phase 50 · 外部接口与标准库边界
 

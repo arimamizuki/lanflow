@@ -1,5 +1,7 @@
 # LanFlow 澜语
 
+[当前进度](docs/SELFHOST_PROGRESS.md) · [本地预览复验](docs/PHASE60_PREVIEW.md) · [搭档试装](docs/PREVIEW_INSTALL.md) · [开发期实验资产](docs/PHASE59_ASSETS.md)
+
 [搭档交接](HANDOVER_PHASE43.md) · [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
 
 **最终验收**　[Phase 61 · 开发完成后的 Rattle 对照实验](docs/PHASE61_RATTLE_EVALUATION.md)。全部开发完成后须用最终候选实测，提交原始数据与报告。
