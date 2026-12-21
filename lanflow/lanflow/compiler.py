@@ -72,6 +72,7 @@ def load_file(
     _stack: tuple[Path, ...] = (),
     search_paths: tuple[Path, ...] | None = None,
     *, origins: dict[int, tuple[str, str]] | None = None,
+    _loaded: set[Path] | None = None,
 ) -> Program:
     path = Path(path).resolve()
     if path in _stack:
@@ -80,6 +81,8 @@ def load_file(
     if search_paths is None and not _stack:
         search_paths = _discover_package_paths(path)
     active_paths = search_paths or ()
+    if _loaded is None:
+        _loaded = set()
     try:
         source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as error:
@@ -96,8 +99,12 @@ def load_file(
     externs = []
     py_imports = []
     for import_decl in program.imports:
-        imported_path = _resolve_import_path(path, import_decl.module, active_paths)
-        imported = load_file(imported_path, (*_stack, path), active_paths, origins=origins)
+        imported_path = _resolve_import_path(path, import_decl.module, active_paths).resolve()
+        if imported_path in _loaded:
+            continue
+        imported = load_file(imported_path, (*_stack, path), active_paths, origins=origins, _loaded=_loaded)
+        # Only completed imports can be skipped. Active ones must report a cycle.
+        _loaded.add(imported_path)
         functions.extend(imported.functions)
         records.extend(imported.records)
         enums.extend(imported.enums)

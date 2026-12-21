@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from collections import deque
 from dataclasses import fields, is_dataclass
 
 from .ast import CallExpr, EnumDecl, FieldExpr, FunctionDecl, MatchExpr, MatchStmt, NameExpr, Program, RecordDecl, RecordLiteral, TypeName
@@ -12,6 +13,16 @@ def _mangle_type(t: Type) -> str:
     if not t.args:
         return t.name
     return f"{t.name}_{'_'.join(_mangle_type(arg) for arg in t.args)}"
+
+
+def _unique_name(base: str, reserved: set[str]) -> str:
+    name = base
+    suffix = 0
+    while name in reserved:
+        suffix += 1
+        name = f"{base}__{suffix}"
+    reserved.add(name)
+    return name
 
 
 def _type_to_typename(t: Type, span) -> TypeName:
@@ -89,7 +100,14 @@ def monomorphize_program(program: Program) -> Program:
     generic_records = {r.name: r for r in program.records if r.type_params}
     generic_enums = {e.name: e for e in program.enums if e.type_params}
 
-    specialized: dict[str, FunctionDecl] = {}
+    # Printable names can collide, e.g. (A_B, C) and (A, B_C). Cache by
+    # declaration and structural types, reserving symbols before rewriting.
+    specialized: dict[tuple[str, tuple[Type, ...]], str] = {}
+    reserved = {fn.name for fn in (*program.functions, *program.externs)}
+    reserved.update(f"{impl.target_type.name}_{m.name}" for impl in program.impls for m in impl.methods)
+    type_symbols = {t.name for t in (*program.records, *program.enums, *program.type_aliases)}
+    pending = deque()
+    depth = 0
     specialized_order: list[FunctionDecl] = []
 
     def rewrite_call(call: CallExpr, active_subs: dict[str, Type]) -> CallExpr:
@@ -103,20 +121,21 @@ def monomorphize_program(program: Program) -> Program:
             if active_subs:
                 actual = _substitute_type_obj(actual, active_subs)
             _match_param_type(param.type_name, actual, call_subs, tp_set, call.span)
-        concrete_args = [call_subs.get(tp, ANY) for tp in template.type_params]
-        mangled = f"{template.name}__{'_'.join(_mangle_type(t) for t in concrete_args)}"
-        if mangled not in specialized:
-            placeholder = copy.deepcopy(template)
-            placeholder.name = mangled
-            placeholder.type_params = []
-            placeholder.constraints = []
-            specialized[mangled] = placeholder
-            spec_fn = _rewrite_node(placeholder, call_subs, rewrite_call)
-            specialized[mangled] = spec_fn
-            specialized_order.append(spec_fn)
+        concrete_args = tuple(call_subs.get(tp, ANY) for tp in template.type_params)
+        key = template.name, concrete_args
+        if key not in specialized:
+            if depth >= 32:
+                raise LanFlowError("generic instantiation depth exceeds 32", call.span)
+            if len(specialized) >= 1024:
+                raise LanFlowError("more than 1024 generic instances", call.span)
+            if any(len(str(t)) > 4096 for t in concrete_args):
+                raise LanFlowError("excessive generic type size", call.span)
+            base = f"{template.name}__{'_'.join(_mangle_type(t) for t in concrete_args)}"
+            specialized[key] = _unique_name(base, reserved)
+            pending.append((template, call_subs, specialized[key], depth + 1))
         rewritten_call = CallExpr(
             call.span,
-            NameExpr(call.callee.span, mangled),
+            NameExpr(call.callee.span, specialized[key]),
             call.arguments,
         )
         rewritten_call.inferred_type = call.inferred_type
@@ -133,6 +152,13 @@ def monomorphize_program(program: Program) -> Program:
         new_impl.methods = [_rewrite_node(m, {}, rewrite_call) for m in impl.methods]
         new_impls.append(new_impl)
     new_stages = [_rewrite_node(stage, {}, rewrite_call) for stage in program.stages]
+    while pending:
+        template, bindings, symbol, depth = pending.popleft()
+        instance = copy.copy(template)
+        instance.name = symbol
+        instance.type_params = []
+        instance.constraints = []
+        specialized_order.append(_rewrite_node(instance, bindings, rewrite_call))
 
     result = Program(
         program.span,
@@ -200,7 +226,7 @@ def monomorphize_program(program: Program) -> Program:
                 continue
             processed.add(key)
             name, args = key
-            mangled = f"{name}_{'_'.join(_mangle_type(arg) for arg in args)}"
+            mangled = _unique_name(f"{name}_{'_'.join(_mangle_type(arg) for arg in args)}", type_symbols)
             type_names[key] = mangled
             subs = dict(zip((generic_records.get(name) or generic_enums[name]).type_params, args))
             if name in generic_records:

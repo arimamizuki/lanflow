@@ -593,7 +593,7 @@ fn declarationType(input: State, isRecord: Bool) -> State {
 fn parseFn(input: State, mode: Text) -> State {
     var s = input
     let asynchronous = s.word == "async"
-    if mode == "FunctionDecl" && asynchronous { s = advance(s) }
+    if (mode == "FunctionDecl" || mode == "InterfaceMethod") && asynchronous { s = advance(s) }
     if mode == "ExternDecl" {
         if s.word != "\"C\"" { return fail(s) }
         s = advance(s)
@@ -615,7 +615,7 @@ fn parseFn(input: State, mode: Text) -> State {
         s = typeNode(need(s, "->"))
         result = s.tree
     }
-    if mode == "InterfaceMethod" { return makeNode(s, mode, head + result) }
+    if mode == "InterfaceMethod" { return makeNode(s, mode, head + result + " " + truth(asynchronous)) }
     if mode == "ExternDecl" { return makeNode(s, mode, head + result + " C (ffi) () ()") }
     var fx = "()"
     let effectsDeclared = s.word == "effects"
@@ -2182,6 +2182,7 @@ fn checkImpl(c: Checker, n: Int32) -> Unit {
     while m != 0 {
         let name = atom(c, m, 1)
         let proto = findItem(c, prototypes, name)
+        if proto != 0 && atom(c, proto, 4) != atom(c, m, 8) { pendingError(c, "method async mismatch for " + name) }
         let left = child(c, proto, 2)
         let right = child(c, m, 2)
         if arity(c, left) != arity(c, right) { pendingError(c, "method signature mismatch for " + name) }
@@ -2221,7 +2222,7 @@ fn checkBody(c: Checker, n: Int32) -> Unit {
     checkBlock(inner, body)
 }
 fn checkTree(c: Checker) -> Text {
-    registerList(c, 1, "fn:", "")
+    registerList(c, 1, "fn:", "duplicate function declaration")
     var n = child(c, child(c, 1, 12), 0)
     while n != 0 {
         let alias = atom(c, n, 2)
@@ -2889,8 +2890,12 @@ fn instanceName(e: Emitter, decl: Int32, args: Int32) -> Text {
     }
     var queue = e.counters
     if !map_contains(queue, key) {
+        // Cached recursive calls do not add to the chain of new instances.
+        let depth = number(c, "spec.depth:" + int_to_text(e.instance)) + 1
+        if depth > 32 { return reject(c, "generic instantiation depth exceeds 32") }
         let id = queue["count"] + 1
         if id > 1024 { return unsupported(e, "more than 1024 generic instances") }
+        mark(c, "spec.depth:" + int_to_text(id), depth)
         queue[key] = id
         queue["count"] = id
         queue["decl:" + int_to_text(id)] = decl
@@ -2990,6 +2995,7 @@ fn queueClosure(e: Emitter, n: Int32) -> Int32 {
     queue["count"] = id
     queue["decl:" + int_to_text(id)] = n
     queue[key + "parent"] = e.instance
+    mark(c, "spec.depth:" + int_to_text(id), number(c, "spec.depth:" + int_to_text(e.instance)))
     var count = 0
     for i in n..c.jump[n] {
         if c.words[i] == "(" && tag(c, i) == "NameExpr" {
@@ -4290,14 +4296,19 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     mark(c,"ll.defer.fn",prevFnDefer)
     mark(c,"ll.lifted",0)
 }
-fn llInvoke(g: LL, n: Int32, fnValue: Text, delayed: Bool) -> Text {
+fn llInvoke(g: LL, n: Int32, fnValue: Text, delayed: Bool, receiver: Text) -> Text {
     let c = g.c
     let args = child(c,n,2)
     let count = arity(c,args)
-    let values = llReg(g,"call ptr @lf_array(i32 "+int_to_text(count)+")")
+    var offset = 0
+    if receiver != "" { offset = 1 }
+    let values = llReg(g,"call ptr @lf_array(i32 "+int_to_text(count+offset)+")")
+    if offset == 1 {
+        llLine(g,"  call void @lf_init(ptr "+values+", i32 0, ptr "+receiver+")")
+    }
     for i in 0..count {
         let arg = llArgument(g,child(c,args,i))
-        llLine(g,"  call void @lf_init(ptr "+values+", i32 "+int_to_text(i)+", ptr "+arg+")")
+        llLine(g,"  call void @lf_init(ptr "+values+", i32 "+int_to_text(i+offset)+", ptr "+arg+")")
     }
     var target = "lf_invoke"
     if delayed { target = "lf_launch" }
@@ -4574,7 +4585,7 @@ fn llValue(g: LL, n: Int32) -> Text {
         let pipelineId = number(c,"pipeline:"+name)
         if tag(c,callee) == "NameExpr" && pipelineId != 0 { return llPipeline(g,pipelineId,args) }
         if baseType(concrete(g.work,callee)) == "Fn" {
-            return llInvoke(g,n,llExpr(g,callee),false)
+            return llInvoke(g,n,llExpr(g,callee),false,"")
         }
         var decl = number(c,"fn:"+name)
         var receiver = ""
@@ -4583,8 +4594,9 @@ fn llValue(g: LL, n: Int32) -> Text {
             if tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 { return llVariant(g,callee,args) }
             let ty = concrete(g.work,obj)
             decl = number(c,"method:"+baseType(ty)+"."+atom(c,callee,2))
-            if decl == 0 || atom(c,decl,8) == "true" { return reject(c,"direct LLVM: unresolved or async method") }
-            receiver = llType(c,ty)+" "+llExpr(g,obj)
+            if decl == 0 { return reject(c,"direct LLVM: unresolved method") }
+            if atom(c,decl,8) == "true" { receiver = llArgument(g,obj) }
+            else { receiver = llType(c,ty)+" "+llExpr(g,obj) }
         } else if tag(c,callee) != "NameExpr" { return reject(c,"direct LLVM: indirect call") }
         var symbol = "@lf"+int_to_text(decl)
         if decl != 0 {
@@ -4592,7 +4604,7 @@ fn llValue(g: LL, n: Int32) -> Text {
             if atom(c,decl,8) == "true" {
                 mark(c,"ll.runtime",1)
                 let job = llReg(g,"call ptr @lf_closure(ptr "+symbol+", ptr null)")
-                return llInvoke(g,n,job,true)
+                return llInvoke(g,n,job,true,receiver)
             }
         }
         if name != "print" && decl == 0 { return llBuiltin(g,n,name,args) }

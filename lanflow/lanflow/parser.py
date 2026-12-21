@@ -133,11 +133,12 @@ class Parser:
         return InterfaceDecl(keyword.span, name.lexeme, methods)
 
     def _method_signature(self) -> InterfaceMethod:
+        is_async = self._match(TokenKind.ASYNC)
         keyword = self._expect(TokenKind.FN, "expected fn in interface")
         name = self._expect(TokenKind.IDENT, "expected method name")
         params = self._parameters()
         self._expect(TokenKind.ARROW, "expected -> in method signature")
-        return InterfaceMethod(keyword.span, name.lexeme, params, self._type_name())
+        return InterfaceMethod(keyword.span, name.lexeme, params, self._type_name(), is_async)
 
     def _parameters(self) -> list[Parameter]:
         self._expect(TokenKind.LPAREN, "expected (")

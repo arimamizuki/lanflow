@@ -59,6 +59,7 @@ class InterfaceMethod(Node):
     name: str
     params: list["Parameter"]
     return_type: "TypeName"
+    is_async: bool = False
 
 
 @dataclass

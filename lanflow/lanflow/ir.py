@@ -1045,13 +1045,17 @@ class Lowerer:
             self._cur_block.instructions.append(IRInstruction("closure.make", result, (lam_name, fn_type_str, *cap_args)))
             return result
         if isinstance(expression, CallExpr):
+            if isinstance(expression.callee, FieldExpr):
+                target = expression.callee.target
+                variant = isinstance(target, NameExpr) and target.name in self.enum_names
+                if not variant:
+                    recv = self._expr(target, self._cur_block)
             args = tuple(self._expr(argument, self._cur_block) for argument in expression.arguments)
             if isinstance(expression.callee, FieldExpr):
-                if isinstance(expression.callee.target, NameExpr) and expression.callee.target.name in self.enum_names:
+                if variant:
                     result = self._tmp()
                     self._cur_block.instructions.append(IRInstruction("enum.make", result, (expression.callee.target.name, expression.callee.field_name, *args)))
                     return result
-                recv = self._expr(expression.callee.target, self._cur_block)
                 recv_type_obj = getattr(expression.callee.target, "inferred_type", None)
                 if recv_type_obj is not None and recv_type_obj.name == "PyValue":
                     result = self._tmp()

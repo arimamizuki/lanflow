@@ -960,7 +960,18 @@ class _CEmitter:
                         prelude,
                     )
                 arg_exprs = [recv_expr] + [self.expr(a, prelude) for a in expression.arguments]
-                return f"{recv_type.name}_{expression.callee.field_name}({', '.join(arg_exprs)})"
+                target = f"{recv_type.name}_{expression.callee.field_name}"
+                if prelude is not None and expression.arguments:
+                    # C leaves argument order unspecified. Sequence assignments
+                    # at the call site, including inside short-circuit operands.
+                    slots, steps = [], []
+                    for arg, code in zip([expression.callee.target, *expression.arguments], arg_exprs):
+                        slot = self._next_tmp("_lf_method_")
+                        prelude.append(f"{self.ctype(self._expr_type(arg, arg.span))} {slot};")
+                        steps.append(f"{slot} = ({code})")
+                        slots.append(slot)
+                    return f"({', '.join(steps)}, {target}({', '.join(slots)}))"
+                return f"{target}({', '.join(arg_exprs)})"
             if not isinstance(expression.callee, NameExpr):
                 callee_t = self._expr_type(expression.callee, expression.callee.span)
                 if callee_t == PY_VALUE:

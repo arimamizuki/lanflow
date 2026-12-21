@@ -161,6 +161,8 @@ class FutureValue:
                 interpreter._block(body, Environment(env))
             except ReturnSignal as signal:
                 self.value = signal.value
+            except PropagateResult as signal:
+                self.value = signal.result
             except LanFlowError as error:
                 self.error = error
             finally:
@@ -694,10 +696,7 @@ class Interpreter:
         if fn.is_async:
             if len(fn.params) != len(arguments):
                 raise LanFlowError(f"{name} expects {len(fn.params)} arguments")
-            env = Environment()
-            for parameter, argument in zip(fn.params, arguments):
-                env.define(parameter.name, argument)
-            return FutureValue(fn.body, env, self)
+            return self._launch(fn, arguments)
         compiled = self._compiled.get(name)
         if name not in self._compiled:
             compiled = try_compile_function(fn, self.enums)
@@ -1314,6 +1313,11 @@ class Interpreter:
             value = self._binary(expression.operator, expression.left, expression.right, env, bits)
             return value & ((1 << bits) - 1) if bits else value
         if isinstance(expression, CallExpr):
+            if isinstance(expression.callee, FieldExpr):
+                target = expression.callee.target
+                variant = isinstance(target, NameExpr) and target.name in self.enums
+                if not variant:
+                    receiver = self._expr(target, env)
             args = []
             for index, argument in enumerate(expression.arguments):
                 value = self._expr(argument, env)
@@ -1323,10 +1327,8 @@ class Interpreter:
                     env.find(argument.name).moved = True
                 args.append(value)
             if isinstance(expression.callee, FieldExpr):
-                if (isinstance(expression.callee.target, NameExpr)
-                        and expression.callee.target.name in self.enums):
+                if variant:
                     return EnumValue(expression.callee.target.name, expression.callee.field_name, tuple(args))
-                receiver = self._expr(expression.callee.target, env)
                 if not isinstance(receiver, (RecordValue, EnumValue)) and hasattr(receiver, expression.callee.field_name):
                     try:
                         return getattr(receiver, expression.callee.field_name)(*args)
@@ -1371,9 +1373,17 @@ class Interpreter:
             return signal.result
         return None
 
+    def _launch(self, fn, arguments):
+        env = Environment()
+        for parameter, argument in zip(fn.params, arguments):
+            env.define(parameter.name, argument)
+        return FutureValue(fn.body, env, self)
+
     def _call_method(self, method, arguments: list[object]):
         if len(method.params) != len(arguments):
             raise LanFlowError(f"method {method.name} expects {len(method.params) - 1} arguments")
+        if method.is_async:
+            return self._launch(method, arguments)
         key = (arguments[0].name if isinstance(arguments[0], RecordValue) else "", method.name)
         compiled = self._compiled_methods.get(key)
         if key not in self._compiled_methods:

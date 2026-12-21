@@ -162,6 +162,8 @@ class TypeChecker:
             self.errors.append(LanFlowError("duplicate Python import alias"))
         if "main" not in self.functions:
             self.errors.append(LanFlowError("program must define fn main()"))
+        if len({fn.name for fn in self.program.functions}) != len(self.program.functions):
+            self.errors.append(LanFlowError("duplicate function declaration"))
         if len(self.records) != len(self.program.records):
             self.errors.append(LanFlowError("duplicate record declaration"))
         if len(self.enums) != len(self.program.enums):
@@ -226,6 +228,8 @@ class TypeChecker:
             for name in set(expected) & set(actual):
                 expected_method = expected[name]
                 actual_method = actual[name]
+                if expected_method.is_async != actual_method.is_async:
+                    self.errors.append(LanFlowError(f"method async mismatch for {name}", actual_method.span))
                 if len(expected_method.params) != len(actual_method.params):
                     self.errors.append(LanFlowError(f"method signature mismatch for {name}", actual_method.span))
                     continue
