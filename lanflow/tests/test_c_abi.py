@@ -21,7 +21,7 @@ def test_unimplemented_record_layout(decl):
         check_source(src)
 
 
-@pytest.mark.parametrize("name", ["ffi_records"])
+@pytest.mark.parametrize("name", ["ffi_records", "ffi_bytes"])
 @pytest.mark.parametrize("mode", ["ast", "ssa", "llvm"])
 @pytest.mark.parametrize("level", [0, 3])
 def test_foreign_calls(tmp_path, monkeypatch, name, mode, level):

@@ -1,0 +1,7 @@
+extern "C" fn bridge_buffer(which: Int32) -> Bytes
+fn main() -> Int32 {
+    try { let a = bridge_buffer(-1) return 1 } catch msg { print(msg) }
+    try { let b = bridge_buffer(-2) return 2 } catch msg { print(msg) }
+    try { let c = bridge_buffer(-3) return 3 } catch msg { print(msg) }
+    return 42
+}

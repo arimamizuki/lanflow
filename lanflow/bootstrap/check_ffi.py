@@ -30,6 +30,8 @@ def main():
         p.error("need a C compiler, clang and a positive timeout")
     outputs = {"ffi_scalars": "-42\n", "ffi_text": "null Text from C\ninvalid UTF-8\ncopy\n"}
     outputs["ffi_records"] = ""
+    outputs["ffi_bytes"] = ""
+    outputs["ffi_bytes_errors"] = "null Bytes from C\ninvalid Bytes length from C\ninvalid Bytes length from C\n"
     negatives = {
         "reserved": ('extern "C" fn printf(x: Int32) -> Int32', "direct LLVM: conflicting C symbol printf"),
         "stdlib": ('extern "C" fn lfcore_contains(x: Int32) -> Int32',

@@ -1,0 +1,17 @@
+extern "C" fn bridge_buffer(which: Int32) -> Bytes
+extern "C" fn bridge_check(prefix: Int32, a: Bytes, b: Bytes) -> Int32
+extern "C" fn bridge_echo(source: Bytes) -> Bytes
+fn main() -> Int32 {
+    let empty = bridge_buffer(0)
+    if bytes_len(empty) != 0 { return 1 }
+    let saved = bridge_buffer(1)
+    let next = bridge_buffer(2)
+    if bytes_len(saved) != 24 || bytes_at(next, 23) != 8 { return 2 }
+    if bytes_at(saved, 0) != 255 || bytes_at(saved, 1) != 0 || bytes_at(saved, 23) != 7 { return 3 }
+    let cut = bytes_slice(saved, 1, 4)
+    if bridge_check(40, cut, bytes_from_text("µ")) != 42 { return 4 }
+    if bridge_check(0, empty, empty) != 0 { return 5 }
+    let copy = bridge_echo(cut)
+    if bytes_len(copy) != 3 || bytes_at(copy, 0) != 0 || bytes_at(copy, 2) != 254 { return 6 }
+    return 42
+}
