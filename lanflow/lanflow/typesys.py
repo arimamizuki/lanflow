@@ -67,7 +67,7 @@ ANY = Type("Any")
 PY_VALUE = Type("PyValue")
 CANCEL_TOKEN = Type("CancelToken")
 
-FFI_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT, UNIT, PY_VALUE} | UINT_TYPES
+FFI_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT, BYTES, UNIT, PY_VALUE} | UINT_TYPES
 COMPTIME_RESULT_TYPES = {INT, FLOAT, BOOL, CHAR, TEXT} | UINT_TYPES
 COMPTIME_IMPURE_BUILTINS = {
     "now_ms", "sleep_ms", "env_get", "tcp_listen", "tcp_listener_port", "tcp_accept",

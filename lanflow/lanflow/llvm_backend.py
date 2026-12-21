@@ -415,7 +415,7 @@ class _LLVMEmitter:
                 [_llvm_ty(t, self.record_names, self.payload_enums) for _, t in ext.get("params", [])],
             )
             ret, args = self.fn_sigs[ext["name"]]
-            if any(ty.startswith("%rec.") for ty in [ret, *args]):
+            if any(ty.startswith("%rec.") or ty == "%lf.bytes" for ty in [ret, *args]):
                 self.foreign_wrappers[ext["name"]] = self._foreign_wrapper(ext["name"], ret, args)
         for fn in module.functions:
             self.fn_sigs[fn.name] = (
@@ -424,8 +424,8 @@ class _LLVMEmitter:
             )
 
     def _foreign_wrapper(self, name, result, params):
-        """Keep internal record types out of C calls and zero outbound padding."""
-        if not self.target.startswith("x86_64"):
+        """Keep LanFlow aggregates private and zero outbound record padding."""
+        if any(ty.startswith("%rec.") for ty in [result, *params]) and not self.target.startswith("x86_64"):
             raise LanFlowError("C record layout requires x86-64")
         body = []
         def reg(operation):
@@ -459,6 +459,12 @@ class _LLVMEmitter:
         for i, ty in enumerate(params):
             value = f"%a{i}"
             formals.append(f"{ty} {value}")
+            if ty == "%lf.bytes":
+                data = reg(f"extractvalue {ty} {value}, 1")
+                length = reg(f"extractvalue {ty} {value}, 0")
+                foreign.extend(["ptr", "i32"])
+                operands.extend([f"ptr {data}", f"i32 {length}"])
+                continue
             if ty.startswith("%rec."):
                 ty, value = convert(ty, value, False)
             elif ty in {"i1", "i8", "i16"}:
@@ -466,7 +472,13 @@ class _LLVMEmitter:
             foreign.append(ty)
             operands.append(f"{ty} {value}")
         ret = result
-        if result.startswith("%rec."):
+        if result == "%lf.bytes":
+            slot = reg("alloca i32")
+            body.append(f"  store i32 -1, ptr {slot}")
+            ret = "ptr"
+            foreign.append("ptr")
+            operands.append(f"ptr {slot}")
+        elif result.startswith("%rec."):
             ret = f"i{integer_record(self.records[result[5:]]).bits}"
         elif result in {"i1", "i8", "i16"}:
             ret = "zeroext " + result
@@ -475,7 +487,13 @@ class _LLVMEmitter:
             body.extend(["  " + call, "  ret void"])
         else:
             raw = reg(call)
-            if result.startswith("%rec."):
+            if result == "%lf.bytes":
+                self.rt_symbols.add("external_bytes")
+                length = reg(f"load i32, ptr {slot}")
+                data = reg(f"call ptr @lf_llvm_external_bytes(ptr {raw}, i32 {length})")
+                head = reg(f"insertvalue {result} zeroinitializer, i32 {length}, 0")
+                raw = reg(f"insertvalue {result} {head}, ptr {data}, 1")
+            elif result.startswith("%rec."):
                 _, raw = convert(result, raw, True)
             body.append(f"  ret {result} {raw}")
         return [f"declare {ret} @{name}({', '.join(foreign)})",
@@ -1933,6 +1951,7 @@ class _LLVMEmitter:
             ])
         rt_decls = {
             **IO_DECLS,
+            "external_bytes": "ptr @lf_llvm_external_bytes(ptr, i32)",
             **{f"{kind}_free": f"void @lf_llvm_{kind}_free(ptr)"
                for kind in ("map", "future", "atomic", "channel", "mutex", "cancel_token")},
             "text_join_len": "i32 @lf_llvm_text_join_len(ptr, ptr)",
@@ -1975,6 +1994,10 @@ class _LLVMEmitter:
         }
         for symbol in sorted(self.rt_symbols):
             header.append("declare " + rt_decls[symbol])
+        if any("%lf.bytes" in line for line in header + fn_blocks) or any(
+            "%lf.bytes" in [result, *params] for result, params in self.fn_sigs.values()
+        ):
+            header.append("%lf.bytes = type { i32, ptr }")
         for ext in self.module.externs:
             if ext["name"] in self.foreign_wrappers:
                 header.extend(self.foreign_wrappers[ext["name"]])
@@ -1985,9 +2008,7 @@ class _LLVMEmitter:
         if self.needs_printf or self.needs_malloc or self.needs_abort or self.rt_symbols or self.module.externs:
             header.append("")
 
-        if any("%lf.bytes" in line for line in header + fn_blocks):
-            header.append("%lf.bytes = type { i32, ptr }")
-            header.extend(_BYTES_HELPERS[name] for name in sorted(self.bytes_helpers))
+        header.extend(_BYTES_HELPERS[name] for name in sorted(self.bytes_helpers))
         comparisons = [body for _, body in self.equality_helpers.values()]
         ir = "\n".join(header + comparisons + fn_blocks + self.loop_metadata).rstrip() + "\n"
         return LLVMModule(self.target, ir, [fn.name for fn in self.module.functions])

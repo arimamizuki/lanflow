@@ -15,7 +15,7 @@ from bootstrap.check_direct import EXE, HERE, find_tool
 
 GROUPS = {
     "process": "alloc start finish program_args",
-    "text": "concat compare text_contains text_slice text_split text_replace text_join int_to_text text_from_utf8 external_text",
+    "text": "concat compare text_contains text_slice text_split text_replace text_join int_to_text text_from_utf8 external_text external_bytes",
     "containers": "map put at map_contains map_get index_ref load store",
     "errors": "unwrap try_unwrap unwrap_result try_unwrap_result pending restore_error catch",
     "tasks": "closure invoke launch await stage parallel",
@@ -122,7 +122,7 @@ def inspect(build, clang, nm):
     if core == STDLIB:
         modules["errors"] = (build / "errors.ll").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="lf-symbols-") as tmp:
-        for name in ("ffi_text", "ffi_scalars", "direct_runtime_values"):
+        for name in ("ffi_text", "ffi_scalars", "ffi_bytes", "direct_runtime_values"):
             modules[name] = capture([build / ("stage3" + EXE), HERE / f"{name}.lf", "--emit-llvm"], cwd=tmp)
     declarations, calls = {}, {}
     for title, ir in modules.items():

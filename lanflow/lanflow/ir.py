@@ -100,12 +100,21 @@ class Lowerer:
         self.enum_names = {e.name for e in getattr(program, "enums", [])}
         self.enums = {e.name: e for e in getattr(program, "enums", [])}
         self.py_import_aliases = {d.alias for d in getattr(program, "py_imports", [])}
+        aliases = {alias.name: alias.target for alias in getattr(program, "type_aliases", [])}
+
+        def extern_type(ty):
+            # Validation has already rejected cyclic and generic ABI types.
+            # Preserve the concrete ABI even when a declaration uses aliases.
+            while ty.name in aliases:
+                ty = aliases[ty.name]
+            return ty.name
+
         externs = [
             {
                 "name": ext.name,
                 "abi": ext.abi,
-                "params": [(p.name, p.type_name.name) for p in ext.params],
-                "return_type": ext.return_type.name,
+                "params": [(p.name, extern_type(p.type_name)) for p in ext.params],
+                "return_type": extern_type(ext.return_type),
             }
             for ext in getattr(program, "externs", [])
         ]

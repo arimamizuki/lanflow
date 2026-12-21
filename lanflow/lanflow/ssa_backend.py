@@ -533,6 +533,8 @@ class _SSAC11Emitter:
         return False
 
     def _buffer_alloc(self, ins: IRInstruction, types: dict[str, Type]) -> bool:
+        if ins.op.startswith("call ") and self.ce.byte_externs.get(ins.op[5:]):
+            return True
         if ins.op in {"call text_from_utf8", "call tcp_read_bytes", "call text_slice"}:
             return True
         if ins.op in {"call recv", "call recv_cancel", "call select", "conc.select_take"}:
@@ -915,7 +917,12 @@ class _SSAC11Emitter:
                 self.ce.used_pipelines.add(cname)
             if cname in {"spawn", "await"}:
                 raise LanFlowError(f"C11 backend does not support {cname}")
-            expr_s = f"{cname}({', '.join(fargs)})"
+            if cname in self.ce.byte_externs:
+                if self.ce.byte_externs[cname]:
+                    fargs.append(self._bytes_arena)
+                expr_s = f"lf_cabi_{cname}({', '.join(fargs)})"
+            else:
+                expr_s = f"{cname}({', '.join(fargs)})"
         returns_owned_py = (cname == "py_from") or (cname in self.fn_sigs and self._resolve(self.fn_sigs[cname][1]) == PY_VALUE)
         if assign_to is not None:
             if returns_owned_py:

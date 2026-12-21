@@ -1008,6 +1008,7 @@ fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
 // Fixed C prototypes share the scalar register representation. Text crosses
 // this boundary as a borrowed UTF-8 pointer, never as the internal BV box.
 fn llForeignType(c: Checker, name: Text, result: Bool) -> Text {
+    if name == "Bytes" { return "ptr" }
     let bits = ffiRecordBits(c,name)
     if bits != 0 { return "i"+int_to_text(bits) }
     if name == "Char" || name == "PyValue" || !ffiType(name) {
@@ -1054,6 +1055,14 @@ fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
         let ty = typeAt(c,child(c,params,i),2)
         var v = llExpr(g,child(c,args,i))
         if number(c,"record:"+ty) != 0 { v = llForeignRecord(g,ty,v,false) }
+        if ty == "Bytes" {
+            let data = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 2")
+            let ptr = llReg(g,"load ptr, ptr "+data)
+            let size = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 1")
+            let length = llReg(g,"load i32, ptr "+size)
+            operands = appendType(operands,"ptr "+ptr+", i32 "+length)
+            continue
+        }
         if ty == "Text" {
             let slot = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 2")
             v = llReg(g,"load ptr, ptr "+slot)
@@ -1061,6 +1070,7 @@ fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
         operands = appendType(operands,llForeignType(c,ty,false)+" "+v)
     }
     let ret = typeAt(c,decl,3)
+    if ret == "Bytes" { return llReg(g,"call ptr @lf.cbytes."+atom(c,decl,1)+"("+operands+")") }
     let call = "call "+llForeignType(c,ret,true)+" @"+atom(c,decl,1)+"("+operands+")"
     if ret == "Unit" { llLine(g,"  "+call) return "" }
     let raw = llReg(g,call)
@@ -1075,9 +1085,19 @@ fn llForeignDeclarations(g: LL, externs: Int32) -> Unit {
         let name = atom(c,decl,1)
         let params = child(c,decl,2)
         var types = ""
+        var formals = ""
+        let byteResult = typeAt(c,decl,3) == "Bytes"
         for j in 0..arity(c,params) {
-            types = appendType(types,llForeignType(c,typeAt(c,child(c,params,j),2),false))
+            let ty = typeAt(c,child(c,params,j),2)
+            let abi = llForeignType(c,ty,false)
+            types = appendType(types,abi)
+            formals = appendType(formals,abi+" %a"+int_to_text(j))
+            if ty == "Bytes" {
+                types = appendType(types,"i32")
+                formals = appendType(formals,"i32 %n"+int_to_text(j))
+            }
         }
+        if byteResult { types = appendType(types,"ptr") }
         let ret = llForeignType(c,typeAt(c,decl,3),true)
         let symbol = "@"+name
         if name == "puts" && types == "ptr" && ret == "i32" { continue }
@@ -1093,6 +1113,18 @@ fn llForeignDeclarations(g: LL, externs: Int32) -> Unit {
         }
         if conflict { reject(c,"direct LLVM: conflicting C symbol "+name) return }
         llLine(g,"declare "+ret+" "+symbol+"("+types+")")
+        // Keep the out-length in the entry block of a wrapper. A call inside
+        // a loop must not allocate a new stack slot on every iteration.
+        if byteResult {
+            llLine(g,"define private ptr @lf.cbytes."+name+"("+formals+") {")
+            llLine(g,"  %length = alloca i32")
+            llLine(g,"  store i32 -1, ptr %length")
+            llLine(g,"  %raw = call ptr "+symbol+"("+appendType(formals,"ptr %length")+")")
+            llLine(g,"  %size = load i32, ptr %length")
+            llLine(g,"  %bytes = call ptr @lf_external_bytes(ptr %raw, i32 %size)")
+            llLine(g,"  ret ptr %bytes")
+            llLine(g,"}")
+        }
     }
 }
 fn llValue(g: LL, n: Int32) -> Text {
@@ -1848,6 +1880,14 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     llLine(g,"@yes = private constant [5 x i8] c\"true\\00\"")
     llLine(g,"@no = private constant [6 x i8] c\"false\\00\"")
     let externs = child(c,1,11)
+    for i in 0..arity(c,externs) {
+        if typeAt(c,child(c,externs,i),3) == "Bytes" {
+            mark(c,"ll.runtime",1)
+            mark(c,"usesCatch",1)
+            llLine(g,"declare ptr @lf_external_bytes(ptr, i32)")
+            break
+        }
+    }
     for i in 0..arity(c,externs) {
         if typeAt(c,child(c,externs,i),3) == "Text" {
             mark(c,"ll.runtime",1)

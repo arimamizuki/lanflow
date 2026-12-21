@@ -111,6 +111,12 @@ class _CEmitter:
         self.needs_unsigned_divisor = False
         self.needs_unsigned_check = False
         self.aliases = {a.name: a.target for a in program.type_aliases}
+        self.byte_externs = {
+            ext.name: self._resolve_type(ext.return_type) == BYTES
+            for ext in getattr(program, "externs", [])
+            if self._resolve_type(ext.return_type) == BYTES
+            or any(self._resolve_type(p.type_name) == BYTES for p in ext.params)
+        }
         self.tmp_counter = 0
         self.current_return: Type = UNIT
         self.use_local_arena = False
@@ -394,6 +400,8 @@ class _CEmitter:
         ]
 
     def _may_allocate(self, node) -> bool:
+        if isinstance(node, CallExpr) and isinstance(node.callee, NameExpr) and self.byte_externs.get(node.callee.name):
+            return True
         if isinstance(node, CallExpr) and isinstance(node.callee, NameExpr) and node.callee.name in {"recv", "recv_cancel", "select"}:
             t = getattr(node, "inferred_type", None)
             return bool(t and self._message_fields(t))
@@ -1298,7 +1306,12 @@ class _CEmitter:
                     err_t = TEXT if inner_t.args[1] == ANY else inner_t.args[1]
                     return f"lf_unwrap_res_{self._mangle(ok_t)}_{self._mangle(err_t)}({arg_expr})"
                 raise LanFlowError(f"C11 unwrap expects Option or Result, got {inner_t}", expression.span)
-            call_str = f"{cname}({', '.join(self.expr(a, prelude) for a in expression.arguments)})"
+            args = [self.expr(a, prelude) for a in expression.arguments]
+            if cname in self.byte_externs:
+                if self.byte_externs[cname]:
+                    args.append(self._arena_arg())
+                cname = "lf_cabi_" + cname
+            call_str = f"{cname}({', '.join(args)})"
             if getattr(expression, "inferred_type", None) == PY_VALUE:
                 return self._wrap_owned_py(call_str, prelude)
             return call_str
@@ -2542,7 +2555,7 @@ class _CEmitter:
     def _emit_helpers(self, record_defs: dict[str, tuple[list[str], list[str]]]) -> list[str]:
         lines: list[str] = []
         uses_heap = bool(
-            self.arrays or self.maps or self.uses_text_concat
+            self.arrays or self.maps or self.uses_text_concat or any(self.byte_externs.values())
             or self.any_arena_used or self.arena_needed or self.uses_python
             or any(self._message_fields(elem) for elem in self.channels.values())
             or self.native_builtins & {"text_from_utf8", "tcp_read_bytes", "tcp_write_bytes"}
@@ -3665,6 +3678,44 @@ class _CEmitter:
             lines.append("")
         return lines
 
+    def _byte_extern(self, ext) -> list[str]:
+        # Pass each LFBytes by value to keep inline storage alive through the
+        # call. The result can alias a parameter or a reusable foreign buffer.
+        params, raw, args = [], [], []
+        for i, p in enumerate(ext.params):
+            ty = self.ctype(p.type_name)
+            params.append(f"{ty} a{i}")
+            if self._resolve_type(p.type_name) == BYTES:
+                raw.extend(["const uint8_t *", "int32_t"])
+                args.extend([f"lf_bytes_data(&a{i})", f"a{i}.len"])
+            else:
+                raw.append(ty)
+                args.append(f"a{i}")
+        ret = self.ctype(ext.return_type)
+        byte_result = self.byte_externs[ext.name]
+        if byte_result:
+            params.append("LFArena *arena")
+            raw.append("int32_t *")
+            args.append("&n")
+        external = "const uint8_t *" if byte_result else ret
+        call = f"{ext.name}({', '.join(args)})"
+        lines = [
+            f"extern {external} {ext.name}({', '.join(raw)});",
+            f"static inline {ret} lf_cabi_{ext.name}({', '.join(params)}) {{",
+        ]
+        if not byte_result:
+            return lines + [f"    {'' if ret == 'void' else 'return '}{call};", "}"]
+        return lines + [
+            "    int32_t n = -1;",
+            f"    const uint8_t *src = {call};",
+            '    if (n < 0 || (n && !src)) { fputs("invalid Bytes from C\\n", stderr); exit(70); }',
+            "    if (n <= LF_BYTES_INLINE) return lf_bytes_view(src, n);",
+            "    uint8_t *copy = lf_arena_alloc(arena, (size_t)n);",
+            "    if (!copy) abort();",
+            "    return lf_bytes_view(memcpy(copy, src, (size_t)n), n);",
+            "}",
+        ]
+
     def _collect_type_defs(self) -> tuple[dict[str, tuple[list[str], list[str]]], list[str], list[str]]:
         record_defs: dict[str, tuple[list[str], list[str]]] = {}
         for r in self.program.records:
@@ -3703,6 +3754,9 @@ class _CEmitter:
                 record_defs[e.name] = (edeps, elines)
         extern_lines: list[str] = []
         for ext in getattr(self.program, "externs", []):
+            if ext.name in self.byte_externs:
+                extern_lines.extend(self._byte_extern(ext))
+                continue
             ext_params = ", ".join(f"{self.ctype(p.type_name)} {p.name}" for p in ext.params) or "void"
             ext_ret = self.ctype(ext.return_type)
             extern_lines.append(f"extern {ext_ret} {ext.name}({ext_params});")

@@ -82,6 +82,19 @@ BV *lf_external_text(const char *s) {
     return box(result.items[0]);
 }
 
+/* Borrow C's data only until copied. A zero-size result may have no data. */
+BV *lf_external_bytes(const unsigned char *data, int32_t n) {
+    if (n < 0 || (n && !data)) {
+        b_error = n < 0 ? "invalid Bytes length from C" : "null Bytes from C";
+        n = 0;
+    }
+    if (!n) return box(b_bytes_from_text(bt("")));
+    char *copy = b_alloc((size_t)n + 1, 1);
+    memcpy(copy, data, (size_t)n);
+    copy[n] = 0;
+    return box((BV){B_BYTES, n, .s=copy});
+}
+
 BV *lf_map(void) { return box(b_map()); }
 void lf_put(BV *v, BV *k, BV *x) { b_put(*v, *k, *x); }
 BV *lf_at(BV *v, BV *k) { return box(b_at(*v, *k)); }

@@ -83,14 +83,18 @@ def emit_io(lines, name, dst, ty, args, tmp, scratch_slot):
 
 def with_io_runtime(ir: str, base: str) -> str:
     used = {name for name in IO_DECLS if f"@lf_llvm_{name}(" in ir}
+    if "@lf_llvm_external_bytes(" in ir:
+        used.add("external_bytes")
     if not used:
         return base
     net = any(name.startswith("tcp_") for name in used)
     sections = ["\n".join(native_headers(net, True, False, "env_get" in used)), base]
     if "now_ms" in used:
         sections += [CLOCK_RAW_RUNTIME, NOW_RUNTIME, "int32_t lf_llvm_now_ms(void) { return lf_now_ms(); }"]
-    if net or used & {"read_file", "write_file", "env_get"}:
+    if net or used & {"read_file", "write_file", "env_get", "external_bytes"}:
         sections.append(OWNED)
+    if "external_bytes" in used:
+        sections.append(EXTERNAL_BYTES)
     if "env_get" in used:
         sections += [ENV_TYPES, ENV_RUNTIME, ENV_ADAPTER]
     if used & {"read_file", "write_file"}:
@@ -125,6 +129,16 @@ static void lf_io_own(void *data) {
     item->next = lf_io_blocks;
     lf_io_blocks = item;
     atomic_flag_clear_explicit(&lf_io_lock, memory_order_release);
+}
+'''
+
+EXTERNAL_BYTES = r'''
+void *lf_llvm_external_bytes(const unsigned char *src, int32_t n) {
+    if (n < 0 || (n && !src)) { fputs("invalid Bytes from C\n", stderr); exit(70); }
+    if (!n) return (void *)"";
+    void *copy = lf_alloc((size_t)n);
+    lf_io_own(copy);
+    return memcpy(copy, src, (size_t)n);
 }
 '''
 

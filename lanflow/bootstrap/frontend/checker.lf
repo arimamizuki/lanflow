@@ -780,6 +780,9 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
 fn ffiType(t: Text) -> Bool {
     return unsignedType(t) || text_contains(" Int32 Float64 Char Text Unit Bool PyValue ", " " + t + " ")
 }
+fn cAbiType(c: Checker, t: Text) -> Bool {
+    return ffiType(t) || t == "Bytes" || ffiRecordBits(c,t) != 0
+}
 // Natural x86-64 layout. Only small integer records with a common register
 // representation on Win64 and System V can use the target-independent IR.
 fn ffiRecordBits(c: Checker, name: Text) -> Int32 {
@@ -1679,11 +1682,11 @@ fn checkTree(c: Checker) -> Text {
         var param = child(c, child(c, n, 2), 0)
         while param != 0 {
             let ty = typeAt(c, param, 2)
-            if (!ffiType(ty) && ffiRecordBits(c,ty) == 0) || ty == "Unit" { pendingError(c, "extern " + name + " parameter " + atom(c, param, 1) + " has non-FFI type " + ty) }
+            if !cAbiType(c,ty) || ty == "Unit" { pendingError(c, "extern " + name + " parameter " + atom(c, param, 1) + " has non-FFI type " + ty) }
             param = sibling(c, param)
         }
         let result = typeAt(c, n, 3)
-        if !ffiType(result) && ffiRecordBits(c,result) == 0 { pendingError(c, "extern " + name + " returns non-FFI type " + result) }
+        if !cAbiType(c,result) { pendingError(c, "extern " + name + " returns non-FFI type " + result) }
         n = sibling(c, n)
     }
     for index in [1, 8, 9] {
