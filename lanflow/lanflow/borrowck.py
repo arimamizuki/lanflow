@@ -134,9 +134,12 @@ class Borrowck:
 
     def _arm_loans(self, node, index, active, params):
         branch = {k: list(v) for k, v in active.items()}
+        # Pattern validation can fail before types have been attached. Keep
+        # the original diagnostic when collecting additional borrow errors.
+        types = getattr(node, "binding_types", {})
         if index < len(node.arm_bindings):
             for binding in node.arm_bindings[index]:
-                if self._contains_reference(node.binding_types.get((index, binding))):
+                if self._contains_reference(types.get((index, binding))):
                     branch[binding] = [
                         _Borrow(binding, owner, mutable, local, span, path)
                         for owner, path, mutable, local, span in
