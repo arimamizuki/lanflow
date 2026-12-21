@@ -1,0 +1,28 @@
+// Cover incomplete chunks, negative and extreme Int32 bounds, old-value
+// fetch-add semantics and the generic non-word atomic fallback.
+fn main() -> Int32 {
+    let marker = atomic("initial")
+    atomic_store(marker,"ok")
+    if atomic_load(marker) != "ok" { return 1 }
+    let cell = atomic(2147483647)
+    if atomic_add(cell,1) != 2147483647 { return 2 }
+    if atomic_load(cell) != (-2147483647-1) { return 3 }
+    atomic_store(cell,0)
+    let count = atomic(0)
+    let sum = atomic(0)
+    let squares = atomic(0)
+    for lap in 0..3 {
+        parallel(7) for i in -512..513 {
+            atomic_add(count,1)
+            atomic_add(sum,i)
+            atomic_add(squares,i*i)
+        }
+        parallel(5) for i in 2147483134..2147483647 { atomic_add(cell,2147483647-i) }
+        parallel(4) for i in (-2147483647-1)..(-2147483135) { atomic_add(cell,i-(-2147483647-1)) }
+    }
+    if atomic_load(count) != 3075 || atomic_load(sum) != 0 { return 4 }
+    if atomic_load(squares) != 512*513*1025 { return 5 }
+    if atomic_load(cell) != 3*513*513 { return 6 }
+    print(42)
+    return 0
+}

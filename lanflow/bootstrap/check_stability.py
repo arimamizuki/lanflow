@@ -105,7 +105,7 @@ def batch(row, cc, work, build):
     row["status"] = "pass"
 
 
-def sanitized(row, cc, work, build, sanitizer):
+def sanitized(row, cc, work, build, sanitizer, *, runtime_flags=(), probes=PROBES):
     test = work / "empty.c"
     test.write_bytes(b"int main(void) {return 0;}\n")
     exe = work / ("test" + EXE)
@@ -124,7 +124,7 @@ def sanitized(row, cc, work, build, sanitizer):
         else:
             command(row, name, [exe], work, 0, "read=32\naccept=32\n")
     runtime = work / "runtime.o"
-    command(row, "runtime_cc", [*options, "-DLF_STDLIB", "-DLF_STDLIB_MESSAGES",
+    command(row, "runtime_cc", [*options, "-DLF_STDLIB", "-DLF_STDLIB_MESSAGES", *runtime_flags,
                                  "-c", HERE / "llvm_runtime.c", "-o", runtime], work)
     libs = [runtime]
     for name in ("stdlib", "errors"):
@@ -132,7 +132,7 @@ def sanitized(row, cc, work, build, sanitizer):
         obj = work / (name + ".o")
         command(row, name + "_cc", [*options, "-c", ir, "-o", obj], work)
         libs.append(obj)
-    for name in PROBES:
+    for name in probes:
         ir = work / (name + ".ll")
         emit = [build / ("stage3" + EXE), HERE / ("direct_" + name + ".lf"), "--emit-llvm"]
         command(row, name + "_emit", emit, work)
