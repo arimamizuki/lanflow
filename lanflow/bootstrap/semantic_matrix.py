@@ -120,6 +120,30 @@ def compare(case, args):
                 results=results)
 
 
+def collect(inputs, args):
+    """Flush each completed case before starting another single-worker case.
+
+    An interrupted run never gets a completion record. The full matrix
+    remains the authoritative output and is always generated from this run.
+    """
+    from contextlib import nullcontext
+
+    path = args.output / "progress.jsonl"
+    log = path.open("x", encoding="utf8") if args.progress else nullcontext()
+    rows = []
+    with log as stream, ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        if stream:
+            print(json.dumps(dict(event="start", target=args.target, cases=len(inputs),
+                                  modes=args.modes, jobs=args.jobs)), file=stream, flush=True)
+        for row in pool.map(lambda item: compare(item, args), inputs):
+            rows.append(row)
+            if stream:
+                print(json.dumps(dict(event="case", row=row), ensure_ascii=False), file=stream, flush=True)
+        if stream:
+            print(json.dumps(dict(event="end", cases=len(rows))), file=stream, flush=True)
+    return rows
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, required=True)
@@ -131,6 +155,8 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=30)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--progress", action="store_true",
+                        help="save per-case progress in a new output/progress.jsonl")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--edges-only", action="store_true")
     group.add_argument("--widths-only", action="store_true")
@@ -158,11 +184,12 @@ def main(argv=None):
         from bootstrap.width_cases import cases as width_cases
         for bits in (8, 16, 32, 64):
             inputs.extend(width_cases(bits))
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        rows = list(pool.map(lambda case: compare(case, args), inputs))
+    args.output.mkdir(exist_ok=True, parents=True)
+    if args.progress and (args.output / "progress.jsonl").exists():
+        parser.error("progress.jsonl exists, choose a fresh output directory")
+    rows = collect(inputs, args)
     modes = list(rows[0]["results"])
     counts = {m: Counter(row["results"][m]["result"] for row in rows) for m in modes}
-    args.output.mkdir(exist_ok=True, parents=True)
     with (args.output / "matrix.csv").open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["suite", "case", *modes])
