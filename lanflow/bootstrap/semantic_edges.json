@@ -236,5 +236,47 @@
     "source": "record Reader { code: Int32 }\ninterface Fetch { async fn fetch(self: Reader) -> Result<Int32,Text> }\nimpl Fetch for Reader {\n    async fn fetch(self: Reader) -> Result<Int32,Text> {\n        let r: Result<Int32,Text> = err(\"missing\")\n        let n = r?\n        return ok(n+self.code)\n    }\n}\nfn main() -> Int32 {\n    let obj = Reader { code: 1 }\n    let f = obj.fetch()\n    let first = await f\n    let second = await f\n    if is_ok(first) || is_ok(second) { return 1 }\n    return 42\n}\n",
     "status": 42,
     "stdout": ""
+  },
+  {
+    "name": "branch_last_read",
+    "source": "fn main() -> Int32 { var x = 40 let p = &x if true { let v = *p x = v + 2 } return x }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "branch_both_replaced",
+    "source": "fn main() -> Int32 { var x = 1 let y = 42 var p = &x if true { p = &y } else { p = &y } x = 0 return *p }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "loop_local_borrow",
+    "source": "fn main() -> Int32 { var x = 40 for i in 0..2 { let p = &x let v = *p x = v+1 } return x }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "split_record_fields",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { var pair = Pair { a:40,b:1 } let a = &pair.a pair.b = 2 return *a + pair.b }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "send_sibling",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { let q: Channel<Int32> = channel(1) let pair = Pair { a:40,b:2 } send(q,pair.a) let a = recv(q) close(q) return a + pair.b }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "mutable_reborrow_release",
+    "source": "fn main() -> Int32 { var x = 40 let p = &mut x let q = &*p let v = *q\n*p = v + 2\nreturn *p }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "mutable_reborrow_write",
+    "source": "fn main() -> Int32 { var x = 40 let p = &mut x let q = &mut *p\n*q = 42\nreturn *p }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

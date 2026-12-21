@@ -109,5 +109,75 @@
     "name": "async_ref_parameter",
     "source": "async fn read(p: &Int32) -> Int32 { return *p }\nfn forward(p: &Int32) -> Future<Int32> { return read(p) }\nfn main() -> Int32 { return 0 }\n",
     "expected": "cannot pass borrowed value to async call"
+  },
+  {
+    "name": "branch_outer_live",
+    "source": "fn main() -> Int32 { var x = 1 let p = &x if true { x = 42 } return *p }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "loop_live_next_iteration",
+    "source": "fn main() -> Int32 { var x = 1 let p = &x for i in 0..2 { print(*p) x = i } return x }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "loop_condition_live",
+    "source": "fn main() -> Int32 { var x = 1 let p = &x while *p < 2 { x = 2 } return x }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "defer_retains_borrow",
+    "source": "fn main() -> Int32 { var x = 1 let p = &x defer { print(*p) } x = 2 return x }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "branch_new_target",
+    "source": "fn main() -> Int32 { var x = 1 var y = 2 var p = &x if true { p = &y } y = 42 return *p }\n",
+    "expected": "cannot write borrowed binding y"
+  },
+  {
+    "name": "branch_still_old_target",
+    "source": "fn main() -> Int32 { var x = 1 var y = 2 var p = &x if false { p = &y } x = 42 return *p }\n",
+    "expected": "cannot write borrowed binding x"
+  },
+  {
+    "name": "field_conflict",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { var pair = Pair { a:1, b:2 } let a = &pair.a pair.a = 40 return *a }\n",
+    "expected": "cannot write borrowed binding pair"
+  },
+  {
+    "name": "send_partial_field",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { let q: Channel<Int32> = channel(1) let pair = Pair { a:40, b:2 } send(q,pair.a) return pair.a }\n",
+    "expected": "use of moved field pair.a"
+  },
+  {
+    "name": "send_partial_aggregate",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { let q: Channel<Int32> = channel(1) let pair = Pair { a:40, b:2 } send(q,pair.a) let copy = pair return copy.b }\n",
+    "expected": "use of partially moved binding pair"
+  },
+  {
+    "name": "send_borrowed_field",
+    "source": "record Pair { a: Int32, b: Int32 }\nfn main() -> Int32 { let q: Channel<Int32> = channel(1) let pair = Pair { a:40, b:2 } let p = &pair.a send(q,pair.a) return *p }\n",
+    "expected": "cannot move borrowed binding pair"
+  },
+  {
+    "name": "ref_escape_parameter_copy",
+    "source": "fn bad(x: Int32) -> &Int32 { return &x }\nfn main() -> Int32 { return 0 }\n",
+    "expected": "cannot return reference to local variable x"
+  },
+  {
+    "name": "borrow_to_channel",
+    "source": "fn main() -> Int32 { let q: Channel<Ref<Int32>> = channel(1) let x = 42 let p = &x send(q,p) return 0 }\n",
+    "expected": "cannot send borrowed value"
+  },
+  {
+    "name": "reborrow_mut_write",
+    "source": "fn main() -> Int32 { var x = 1 let p = &mut x let q = &*p\n*p = 42\nreturn *q }\n",
+    "expected": "cannot write borrowed binding p"
+  },
+  {
+    "name": "reborrow_shared_to_mut",
+    "source": "fn main() -> Int32 { let x = 1 let p = &x let q = &mut *p\n*q = 42\nreturn *q }\n",
+    "expected": "cannot mutably reborrow immutable reference"
   }
 ]
