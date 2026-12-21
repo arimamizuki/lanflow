@@ -116,6 +116,33 @@ python -m bootstrap.check_integer_traps --compiler build/selfhost/stage3 --runti
 
 线程退出时只移交尚未分配的块尾。修复后两端第 256 轮实际已分配 87488 字节，最终显式释放后剩余 0 块。驻留量为单次快照，描述符数不反映 pthread 内部存储。尚未证明长期内存有界。任意深度的字段移动、循环内改绑的固定点、并发关闭阻塞 accept 和跨容器借用仍需专项验证。上述限制继续阻止完整所有权验收。
 
+## Phase 50　外部接口及标准库
+
+复验点为 `500d6d8d72dc3bad70505f6c2f65fb6feec6e37d`。原始记录在 `build/phase50/{windows-x86_64,linux-x86_64}/500d6d8/`。两端分别从干净克隆经过种子构建，stage2、stage3 和 reproduced 的 IR 在各自平台逐字节相同。Windows 的 SHA-256 为 `89ee031203f8bdc9c1d2f6f77241cd1bdaaefc26a2cd1c0184fd29431979fd67`，Linux 为 `90c120cdba7688a207eef624bb0b05ec24b8cd5dca5ee7bcffcd29d1947869d8`。Linux 额外执行 opt 验证，Windows 无独立 opt。
+
+各平台全量 pytest 574 项通过、4 项跳过，缺少 Zig 或 Wasmtime。207 项专项、66 个精确诊断、16 个除法陷阱、90 次通道交接、两档资源探针均通过。59 个原始用例和 57 个边界用例分别在 O0 和 O3 实际链接运行。[137 行矩阵](matrix/phase50-500d6d8.csv)两端逐格一致，包含额外位宽用例。
+
+| 路径 | 通过 | 明确拒绝 |
+| --- | ---: | ---: |
+| 解释器、直接 LLVM O0、直接 LLVM O3 各自 | 137 | 0 |
+| 强制 FastVM | 72 | 65 |
+| 宿主 C、宿主 SSA 转 C、宿主 LLVM 各自 | 115 | 22 |
+| 自举 C | 117 | 20 |
+
+完整矩阵保留退出码 1。拒绝项没有回退，无错值、超时、崩溃或链接失败。复验直接 C 接口时，以下命令从项目的 `lanflow/` 子目录运行，Windows 加上可执行文件后缀。
+
+```sh
+python -m bootstrap.check_ffi --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --cc gcc --clang clang --output build/proof/ffi.json
+```
+
+- [独立 C 翻译单元](../bootstrap/ffi_probe.c)与 [标量](../bootstrap/ffi_scalars.lf)、[文本](../bootstrap/ffi_text.lf)分别编译后再链接。最初 4 次运行全失败，5 个负例仅 2 个命中。现在 Windows Clang 和 GCC、Linux GCC 三组分别通过 4 次运行与 5 个诊断。直接后端支持固定签名的 Int32、UInt8/16/32/64、Float64、Bool、Unit 返回和 Text。Text 入参是调用期内只读借用的 NUL 结尾 UTF-8。返回指针由 C 方拥有，须在复制完成前保持有效。返回空指针与非法编码进入 catch。重用静态缓冲区不改变先前的返回值。
+- 自举直接后端仍拒绝按值记录、数组、Char、PyValue 和冲突的 C 符号。尚无跨平台结构体 ABI、原始 Bytes 缓冲区协议、回调导出或非 x86-64 验证。CMake 核心命令没有引入 Python 头文件或动态库。可选互操作的独立发布包及无 Python 环境的完整构建还待验收。
+- [宿主 LLVM 适配](../lanflow/llvm_io.py)使用标量和输出指针跨 C 边界，在 IR 内构造 Result、Option 和 Bytes。Windows 使用独占监听，已占用的端口会返回失败。测试覆盖失效句柄、短读、EOF、空写、无效编码、文件能力、环境变量缺失与单调时钟。文件检查发现 Python 异常、换行翻译、C 路径接受损坏文本和 LLVM 缺少 text_byte_at，已分别修复。二进制样本带前缀以避开 Windows 的 NUL 设备名。输入包括代理项编码、嵌入零字节和 CRLF。尚未强制触发内核部分写入。宿主 LLVM 输入缓冲区暂保留到进程退出。
+
+## Phase 51　模块与诊断
+
+[模块专项](../bootstrap/check_modules.py)最初 9 项中 8 项通过，错误只报告类型。加入 `--locations` 后验证了入口、依赖、相邻模块和重复函数的错误位置。保留无开关时的诊断和 AST。Windows 的 12 项检查通过，两个不同目录和两种定位设置产生相同 IR。相对导入以当前文件所在目录为根，完成的模块只合并一次，循环依赖报错。只看得到已导入的传递依赖，声明仍在平坦命名空间内，尚无模块私有性或别名隔离。
+
 ## 阶段边界
 
-Phase 50 正在验证 C 接口与标准库。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
+Phase 51 正在拆分编译器，仍需验证 SSA 和升级链。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。

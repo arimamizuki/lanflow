@@ -1,6 +1,6 @@
 # LanFlow 自举交接 · Phase 43
 
-**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。下文保留 Phase 43 原始基线。
+**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。Phase 50 双平台复验点为 `500d6d8`，见[137 行实测矩阵](docs/matrix/phase50-500d6d8.csv)。Phase 51 在本地继续开发。下文保留 Phase 43 原始基线。
 
 [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
 
