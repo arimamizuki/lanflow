@@ -1,0 +1,21 @@
+extern "C" fn bridge_store(x: Int32) -> Unit
+extern "C" fn bridge_load() -> Int32
+extern "C" fn bridge_test(value: Bool, byte: UInt8, word: UInt16, wide: UInt32, high: UInt64) -> Bool
+extern "C" fn bridge_byte(x: UInt8) -> UInt8
+extern "C" fn bridge_word(x: UInt16) -> UInt16
+extern "C" fn bridge_wide(x: UInt32) -> UInt32
+extern "C" fn bridge_high(x: UInt64) -> UInt64
+extern "C" fn bridge_scale(x: Float64, n: Int32) -> Float64
+fn main() -> Int32 {
+    let byte: UInt8 = 255
+    let word: UInt16 = 65535
+    let wide: UInt32 = 4294967295
+    let high: UInt64 = 18446744073709551615
+    if !bridge_test(false,byte,word,wide,high) { return 1 }
+    if bridge_byte(byte) != 0 || bridge_word(word) != 0 { return 2 }
+    if bridge_wide(wide) != 0 || bridge_high(high) != 0 { return 3 }
+    if bridge_scale(1.5,-2) != -3.0 { return 4 }
+    bridge_store(-42)
+    print(bridge_load())
+    return -bridge_load()
+}

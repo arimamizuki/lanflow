@@ -85,7 +85,7 @@ def prepare(case, work):
     return src
 
 
-def check(case, args):
+def check(case, args, *, objects=()):
     rows = []
     with tempfile.TemporaryDirectory(prefix="lf-direct-") as tmp:
         work = Path(tmp)
@@ -112,7 +112,7 @@ def check(case, args):
             if problem:
                 continue
             exe = work / f"program-O{level}{EXE}"
-            cmd = [args.clang, f"-O{level}", ir.name, args.runtime, "-o", exe.name]
+            cmd = [args.clang, f"-O{level}", ir.name, args.runtime, *objects, "-o", exe.name]
             if os.name != "nt":
                 cmd.append("-pthread")
             link = row["link"] = invoke(cmd, work, args.timeout)

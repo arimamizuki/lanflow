@@ -1,0 +1,14 @@
+extern "C" fn bridge_bytes(value: Text, n: Int32) -> Int32
+extern "C" fn bridge_text(which: Int32) -> Text
+fn main() -> Int32 {
+    if bridge_bytes("",0) != 0 { return 1 }
+    if bridge_bytes("µ",2) != 181 { return 2 }
+    if bridge_bytes("abc",4) != -1 { return 3 }
+    let first = bridge_text(0)
+    let next = bridge_text(1)
+    if first != "copy" || next != "next" { return 4 }
+    try { print(bridge_text(-1)) return 5 } catch e { print(e) }
+    try { print(bridge_text(2)) return 6 } catch e { print(e) }
+    print(first)
+    return 42
+}
