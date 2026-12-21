@@ -21,6 +21,7 @@ extern "C" fn driver_exec(output: Text) -> Int32
 record Driver {
     flags: Map<Text,Text>,
     roots: Map<Int32,Text>,
+    link: Map<Int32,Text>,
     args: Array<Text>,
     home: Text,
     ext: Text,
@@ -42,15 +43,18 @@ fn ends(path: Text, suffix: Text) -> Bool {
     return n >= m && text_slice(path,n-m,n) == suffix
 }
 fn verb(name: Text) -> Bool {
-    return name == "check" || name == "emit-llvm" || name == "build" || name == "run" || name == "test"
+    return name == "check" || name == "emit-llvm" || name == "emit-stdlib" || name == "build" || name == "run" || name == "test"
 }
 fn usage(msg: Text) -> Int32 {
     driver_note(msg)
-    driver_note("usage: lanflow-native <file.lf> [check|emit-llvm|build|run|test] [-o file] [--opt 0..3] [--release] [--clang path] [--verbose] [-- args...]")
+    driver_note("usage: lanflow-native <file.lf|dir> [check|emit-llvm|emit-stdlib|build|run|test] [-o file] [--opt 0..3] [--release] [--clang path] [--verbose] [-- args...]")
+    driver_note("       lanflow-native pkg <lock|check> [dir] [--locked]")
+    driver_note("       build options: --offline --locked --cache --cache-dir dir --runtime file --c-src file -l name")
     return 2
 }
 fn parseDriver(d: Driver) -> Int32 {
     var f = d.flags
+    var extra = d.link
     var i = 0
     if len(d.args) >= 2 && d.args[0] == "pkg" {
         if d.args[1] == "lock" { f["cmd"] = "lock" }
@@ -66,7 +70,19 @@ fn parseDriver(d: Driver) -> Int32 {
             f[a] = "1"
         } else if a == "--cache" {
             if f["--cache-dir"] == "" { f["--cache-dir"] = ".lanflow-cache" }
-        } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" || a == "--cache-dir" {
+        } else if a == "--c-src" || a == "-l" || a == "--lib" {
+            if i == len(d.args) || d.args[i] == "" { return -1 }
+            let value = d.args[i]
+            if a == "--c-src" {
+                let input = driver_path(value)
+                if driver_kind(input) != 1 || !(ends(input,".c") || ends(input,".o") || ends(input,".obj") || ends(input,".a")) { return -1 }
+                extra[len(extra)] = input
+            } else {
+                if !packageName(value) { return -1 }
+                extra[len(extra)] = "-l"+value
+            }
+            i = i+1
+        } else if a == "-o" || a == "--output" || a == "--opt" || a == "--clang" || a == "--cache-dir" || a == "--runtime" {
             if i == len(d.args) || d.args[i] == "" { return -1 }
             var key = a
             if key == "-o" { key = "--output" }
@@ -101,7 +117,9 @@ fn front(d: Driver, mode: Text, output: Text) -> Int32 {
 }
 fn generate(d: Driver, temp: Text) -> Int32 {
     let ir = temp+"/app.ll"
-    let status = front(d,"--emit-llvm",ir)
+    var mode = "--emit-llvm"
+    if d.flags["cmd"] == "emit-stdlib" { mode = "--emit-stdlib" }
+    let status = front(d,mode,ir)
     if status != 0 { return status }
     argument(d,d.home+"verify-ssa"+d.ext)
     argument(d,ir)
@@ -118,7 +136,8 @@ fn linkApp(d: Driver, temp: Text) -> Int32 {
     if d.ext == "" { argument(d,"-pthread") }
     if map_contains(f,"--release") { argument(d,"-s") }
     argument(d,temp+"/app.ll")
-    argument(d,d.home+"llvm_runtime.o")
+    argument(d,f["--runtime"])
+    for i in 1..len(d.link) { argument(d,d.link[i]) }
     argument(d,"-o")
     argument(d,temp+"/program"+d.ext)
     return driver_exec("")
@@ -147,7 +166,7 @@ fn buildAndRun(d: Driver, temp: Text) -> Int32 effects {io, ffi} {
         if checked != 0 { return checked }
         return driver_print(temp+"/app.ll",0)
     }
-    if cmd == "emit-llvm" {
+    if cmd == "emit-llvm" || cmd == "emit-stdlib" {
         let rc = generate(d,temp)
         if rc != 0 { return rc }
         if dest == "" { return driver_print(temp+"/app.ll",0) }
@@ -177,7 +196,7 @@ fn main() -> Int32 effects {io, ffi} {
     let defaultCmake = read_file(file_cap(),parent(self)+"cmake-path.txt")
     if is_ok(defaultCmake) { cmake = unwrap(defaultCmake) }
     var flags = Map{"source":"", "cmd":"", "--output":"", "--clang":clang, "--opt":"2", "project":"", "cmake":cmake, "graph":"", "--cache-dir":""}
-    var d = Driver { flags:flags, roots:Map{0:""}, args:args, home:parent(self), ext:ext, first:0 }
+    var d = Driver { flags:flags, roots:Map{0:""}, link:Map{0:""}, args:args, home:parent(self), ext:ext, first:0 }
     let first = parseDriver(d)
     let pkg = flags["cmd"] == "lock" || flags["cmd"] == "pkg-check"
     if pkg && flags["source"] == "" { flags["source"] = "." }
@@ -185,14 +204,23 @@ fn main() -> Int32 effects {io, ffi} {
     d.first = first
     if flags["cmd"] == "" { flags["cmd"] = "check" }
     let cmd = flags["cmd"]
+    let native = cmd == "build" || cmd == "run" || cmd == "test"
+    if !native && (len(d.link) > 1 || map_contains(flags,"--runtime")) { return usage("unexpected link options") }
+    if native {
+        if !map_contains(flags,"--runtime") { flags["--runtime"] = d.home+"llvm_runtime.o" }
+        let runtime = driver_path(flags["--runtime"])
+        if driver_kind(runtime) != 1 { driver_note("missing runtime "+flags["--runtime"]) return 1 }
+        flags["--runtime"] = runtime
+    }
     if flags["--cache-dir"] != "" {
-        if cmd != "build" && cmd != "run" && cmd != "test" { return usage("cache requires build, run or test") }
+        if !native { return usage("cache requires build, run or test") }
+        if len(d.link) > 1 { return usage("cache does not track external headers or libraries") }
         let cache = driver_path(flags["--cache-dir"])
         if cache == "" { return usage("invalid cache directory") }
         flags["--cache-dir"] = cache
     }
     if first < len(args) && cmd != "run" && cmd != "test" { return usage("arguments require run or test") }
-    if flags["--output"] != "" && cmd != "emit-llvm" && cmd != "build" { return usage("unexpected output") }
+    if flags["--output"] != "" && cmd != "emit-llvm" && cmd != "emit-stdlib" && cmd != "build" { return usage("unexpected output") }
     let opt = flags["--opt"]
     if opt != "0" && opt != "1" && opt != "2" && opt != "3" { return usage("invalid optimization level") }
     if map_contains(flags,"--release") { flags["--opt"] = "3" }

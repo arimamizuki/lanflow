@@ -31,10 +31,11 @@ fn cacheKey(d: Driver, temp: Text) -> Text {
     }
     let digest = fileDigest(d,temp,tool)
     if digest == "" || !is_ok(write_file(file_cap(),meta,digest)) || driver_transfer(meta,input,"clang") != 0 { return "" }
-    let tools = ["lanflow-native"+d.ext,"lanflow-front"+d.ext,"verify-ssa"+d.ext,"llvm_runtime.o"]
+    let tools = ["lanflow-native"+d.ext,"lanflow-front"+d.ext,"verify-ssa"+d.ext]
     for i in 0..len(tools) {
         if driver_transfer(d.home+tools[i],input,tools[i]) != 0 { return "" }
     }
+    if driver_transfer(f["--runtime"],input,f["--runtime"]) != 0 { return "" }
     let paths = text_split(text_replace(unwrap(sources),"\r\n","\n"),"\n")
     for i in 0..len(paths) {
         let path = paths[i]
