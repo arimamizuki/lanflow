@@ -10,6 +10,7 @@ from .ast import (
     BorrowExpr, DerefExpr, DerefAssignStmt,
 )
 from .errors import LanFlowError, enrich_error
+from .c_abi import integer_record
 from .numeric import UINT_BITS
 from .token import Span
 
@@ -278,10 +279,10 @@ class TypeChecker:
                 self.errors.append(LanFlowError(f"extern {ext.name} conflicts with a LanFlow function", ext.span))
             for param in ext.params:
                 ptype = self._convert_type(param.type_name)
-                if ptype not in FFI_TYPES or ptype == UNIT:
+                if ptype == UNIT or (ptype not in FFI_TYPES and not integer_record(self.records.get(ptype.name))):
                     self.errors.append(LanFlowError(f"extern {ext.name} parameter {param.name} has non-FFI type {ptype}", ext.span))
             rtype = self._convert_type(ext.return_type)
-            if rtype not in FFI_TYPES:
+            if rtype not in FFI_TYPES and not integer_record(self.records.get(rtype.name)):
                 self.errors.append(LanFlowError(f"extern {ext.name} returns non-FFI type {rtype}", ext.span))
 
     def _comptime_impure_reason(self, node, visiting: set[str]) -> str | None:

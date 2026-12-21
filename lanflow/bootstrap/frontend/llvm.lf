@@ -1008,6 +1008,8 @@ fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
 // Fixed C prototypes share the scalar register representation. Text crosses
 // this boundary as a borrowed UTF-8 pointer, never as the internal BV box.
 fn llForeignType(c: Checker, name: Text, result: Bool) -> Text {
+    let bits = ffiRecordBits(c,name)
+    if bits != 0 { return "i"+int_to_text(bits) }
     if name == "Char" || name == "PyValue" || !ffiType(name) {
         return reject(c,"direct LLVM: unsupported C ABI type "+name)
     }
@@ -1018,6 +1020,32 @@ fn llForeignType(c: Checker, name: Text, result: Bool) -> Text {
     }
     return ty
 }
+fn llForeignRecord(g: LL, name: Text, value: Text, incoming: Bool) -> Text {
+    let c = g.c
+    let fields = child(c,number(c,"record:"+name),2)
+    let whole = llForeignType(c,name,incoming)
+    var out = "0"
+    if incoming { out = llReg(g,"call ptr @lf_record(i32 "+int_to_text(arity(c,fields))+")") }
+    for i in 0..arity(c,fields) {
+        let field = child(c,fields,i)
+        let offset = number(c,"abi.offset:"+int_to_text(field))
+        let ty = typeAt(c,field,2)
+        let word = llType(c,ty)
+        var item = value
+        if incoming {
+            if offset != 0 { item = llReg(g,"lshr "+whole+" "+item+", "+int_to_text(offset)) }
+            if word != whole { item = llReg(g,"trunc "+whole+" "+item+" to "+word) }
+            let boxed = llBoxAs(g,ty,item)
+            llLine(g,"  call void @lf_init(ptr "+out+", i32 "+int_to_text(i)+", ptr "+boxed+")")
+        } else {
+            item = llUnbox(g,word,llReg(g,"call ptr @lf_field(ptr "+value+", i32 "+int_to_text(i)+")"))
+            if word != whole { item = llReg(g,"zext "+word+" "+item+" to "+whole) }
+            if offset != 0 { item = llReg(g,"shl "+whole+" "+item+", "+int_to_text(offset)) }
+            out = llReg(g,"or "+whole+" "+out+", "+item)
+        }
+    }
+    return out
+}
 fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
     let c = g.c
     var operands = ""
@@ -1025,6 +1053,7 @@ fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
     for i in 0..arity(c,params) {
         let ty = typeAt(c,child(c,params,i),2)
         var v = llExpr(g,child(c,args,i))
+        if number(c,"record:"+ty) != 0 { v = llForeignRecord(g,ty,v,false) }
         if ty == "Text" {
             let slot = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 2")
             v = llReg(g,"load ptr, ptr "+slot)
@@ -1035,6 +1064,7 @@ fn llForeignCall(g: LL, decl: Int32, args: Int32) -> Text {
     let call = "call "+llForeignType(c,ret,true)+" @"+atom(c,decl,1)+"("+operands+")"
     if ret == "Unit" { llLine(g,"  "+call) return "" }
     let raw = llReg(g,call)
+    if number(c,"record:"+ret) != 0 { return llForeignRecord(g,ret,raw,true) }
     if ret == "Text" { return llReg(g,"call ptr @lf_external_text(ptr "+raw+")") }
     return raw
 }

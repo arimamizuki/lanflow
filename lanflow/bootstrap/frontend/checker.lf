@@ -780,6 +780,33 @@ fn inferInner(c: Checker, n: Int32, expected: Text) -> Text {
 fn ffiType(t: Text) -> Bool {
     return unsignedType(t) || text_contains(" Int32 Float64 Char Text Unit Bool PyValue ", " " + t + " ")
 }
+// Natural x86-64 layout. Only small integer records with a common register
+// representation on Win64 and System V can use the target-independent IR.
+fn ffiRecordBits(c: Checker, name: Text) -> Int32 {
+    let decl = number(c,"record:"+name)
+    if decl == 0 || arity(c,child(c,decl,3)) != 0 { return 0 }
+    var field = child(c,child(c,decl,2),0)
+    var size = 0
+    var alignment = 1
+    while field != 0 {
+        let ty = typeAt(c,field,2)
+        var width = 0
+        if ty == "Int32" || ty == "UInt32" { width = 4 }
+        else if ty == "UInt8" { width = 1 }
+        else if ty == "UInt16" { width = 2 }
+        else if ty == "UInt64" { width = 8 }
+        else { return 0 }
+        if width > alignment { alignment = width }
+        size = (size+width-1)/width*width
+        mark(c,"abi.offset:"+int_to_text(field),size*8)
+        size = size+width
+        if size > 8 { return 0 }
+        field = sibling(c,field)
+    }
+    size = (size+alignment-1)/alignment*alignment
+    if size == 1 || size == 2 || size == 4 || size == 8 { return size*8 }
+    return 0
+}
 fn marshalable(t: Text) -> Bool {
     if t == "Any" || ffiType(t) { return true }
     if baseType(t) == "Array" && typeCount(t) == 1 { return marshalable(typeArg(t, 0)) }
@@ -1652,11 +1679,11 @@ fn checkTree(c: Checker) -> Text {
         var param = child(c, child(c, n, 2), 0)
         while param != 0 {
             let ty = typeAt(c, param, 2)
-            if !ffiType(ty) || ty == "Unit" { pendingError(c, "extern " + name + " parameter " + atom(c, param, 1) + " has non-FFI type " + ty) }
+            if (!ffiType(ty) && ffiRecordBits(c,ty) == 0) || ty == "Unit" { pendingError(c, "extern " + name + " parameter " + atom(c, param, 1) + " has non-FFI type " + ty) }
             param = sibling(c, param)
         }
         let result = typeAt(c, n, 3)
-        if !ffiType(result) { pendingError(c, "extern " + name + " returns non-FFI type " + result) }
+        if !ffiType(result) && ffiRecordBits(c,result) == 0 { pendingError(c, "extern " + name + " returns non-FFI type " + result) }
         n = sibling(c, n)
     }
     for index in [1, 8, 9] {

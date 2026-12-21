@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from .ast import Program
+from .c_abi import integer_record
 from .monomorph import monomorphize_program
 from .errors import LanFlowError
 from .numeric import UINT_BITS
@@ -407,16 +408,79 @@ class _LLVMEmitter:
         self.task_structs: list[tuple[str, str]] = []
         self.tmp_idx = 0
         self.fn_sigs: dict[str, tuple[str, list[str]]] = {}
+        self.foreign_wrappers = {}
         for ext in module.externs:
             self.fn_sigs[ext["name"]] = (
                 _llvm_ty(ext.get("return_type", "Int32"), self.record_names, self.payload_enums),
                 [_llvm_ty(t, self.record_names, self.payload_enums) for _, t in ext.get("params", [])],
             )
+            ret, args = self.fn_sigs[ext["name"]]
+            if any(ty.startswith("%rec.") for ty in [ret, *args]):
+                self.foreign_wrappers[ext["name"]] = self._foreign_wrapper(ext["name"], ret, args)
         for fn in module.functions:
             self.fn_sigs[fn.name] = (
                 _llvm_ty(fn.return_type, self.record_names, self.payload_enums),
                 [_llvm_ty(t, self.record_names, self.payload_enums) for _, t in fn.params],
             )
+
+    def _foreign_wrapper(self, name, result, params):
+        """Keep internal record types out of C calls and zero outbound padding."""
+        if not self.target.startswith("x86_64"):
+            raise LanFlowError("C record layout requires x86-64")
+        body = []
+        def reg(operation):
+            var = f"%v{len(body)}"
+            body.append(f"  {var} = {operation}")
+            return var
+
+        def convert(ty, value, incoming):
+            layout = integer_record(self.records[ty[5:]])
+            if not layout:
+                raise LanFlowError(f"unsupported C record layout {ty}")
+            whole = f"i{layout.bits}"
+            out = "zeroinitializer" if incoming else "0"
+            for index, (offset, width) in enumerate(layout.fields):
+                word = f"i{width}"
+                if incoming:
+                    part = reg(f"lshr {whole} {value}, {offset}") if offset else value
+                    if word != whole:
+                        part = reg(f"trunc {whole} {part} to {word}")
+                    out = reg(f"insertvalue {ty} {out}, {word} {part}, {index}")
+                else:
+                    part = reg(f"extractvalue {ty} {value}, {index}")
+                    if word != whole:
+                        part = reg(f"zext {word} {part} to {whole}")
+                    if offset:
+                        part = reg(f"shl {whole} {part}, {offset}")
+                    out = reg(f"or {whole} {out}, {part}")
+            return whole, out
+
+        formals, foreign, operands = [], [], []
+        for i, ty in enumerate(params):
+            value = f"%a{i}"
+            formals.append(f"{ty} {value}")
+            if ty.startswith("%rec."):
+                ty, value = convert(ty, value, False)
+            elif ty in {"i1", "i8", "i16"}:
+                ty += " zeroext"
+            foreign.append(ty)
+            operands.append(f"{ty} {value}")
+        ret = result
+        if result.startswith("%rec."):
+            ret = f"i{integer_record(self.records[result[5:]]).bits}"
+        elif result in {"i1", "i8", "i16"}:
+            ret = "zeroext " + result
+        call = f"call {ret} @{name}({', '.join(operands)})"
+        if ret == "void":
+            body.extend(["  " + call, "  ret void"])
+        else:
+            raw = reg(call)
+            if result.startswith("%rec."):
+                _, raw = convert(result, raw, True)
+            body.append(f"  ret {result} {raw}")
+        return [f"declare {ret} @{name}({', '.join(foreign)})",
+                f"define internal {result} @lf.c.{name}({', '.join(formals)}) {{",
+                "entry:", *body, "}"]
 
     def _equality_helper(self, raw: str) -> str:
         """Build one typed comparison per reachable payload, including nested arrays."""
@@ -1627,6 +1691,8 @@ class _LLVMEmitter:
                         lines.append(f"  {ins.result} = insertvalue {opt_ty} {opt_tmp}, {elem_ty} {val}, 1")
                     else:
                         sig_ret, sig_params = self.fn_sigs.get(callee, ("i32", []))
+                        if callee in self.foreign_wrappers:
+                            callee = "lf.c." + callee
                         typed_args = []
                         for i, a in enumerate(ins.args):
                             aty, av = load_val(a, val_types)
@@ -1910,6 +1976,9 @@ class _LLVMEmitter:
         for symbol in sorted(self.rt_symbols):
             header.append("declare " + rt_decls[symbol])
         for ext in self.module.externs:
+            if ext["name"] in self.foreign_wrappers:
+                header.extend(self.foreign_wrappers[ext["name"]])
+                continue
             er = _llvm_ty(ext.get("return_type", "Int32"))
             ep = ", ".join(_llvm_ty(t) for _, t in ext.get("params", []))
             header.append(f"declare {er} @{ext['name']}({ep})")
