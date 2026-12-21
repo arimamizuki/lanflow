@@ -1,0 +1,73 @@
+# 自举开发进度与交接
+
+开发分支为 `v2-dev`。当前起点为 `0399d915b991791b3665afd7bcc97b6293d67253`，包含 Phase 43 代码基线 `a86892a` 及两份规划。以下均为本地验证，未推送。当前编译器仍属于自举子集。种子、默认后端、历史报告和发布标签保持原样。
+
+## Phase 44　双平台复验
+
+构建入口为 `bootstrap/selfhost.cmake`。在仓库的 `lanflow/` 子目录中运行。Windows 使用独立 LLVM-MinGW 工具链，将下方编译器参数改为 `-DCC=clang -DLL_CLANG=clang`，可执行文件名加 `.exe`。Python 仅参与测试。Python 3.10 环境需安装项目声明的 tomli。
+
+```sh
+git status -sb
+git rev-parse HEAD
+cmake -DCC=gcc -DLL_CLANG="$(command -v clang)" -DDIRECT_LLVM=ON -DOUT=build/selfhost -P bootstrap/selfhost.cmake
+sha256sum build/selfhost/stage2.ll build/selfhost/stage3.ll build/selfhost/reproduced.ll
+python -m pytest -q tests/test_selfhost_semantics.py tests/test_phase43_selfhost.py tests/test_integer_divrem.py
+python -m pytest -q tests/test_check_direct.py
+python -m bootstrap.check_direct --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --clang clang --opt 0 3 --jobs 2 --timeout 45 --output build/proof/direct.json
+python -m pytest -q -ra
+```
+
+直接测试工具从 `bootstrap/codegen_cases.json` 和 `benchmarks/backend_matrix.py` 读取预期。仅运行可信代码。每例独立临时目录，示例保留相对导入。按实际内容识别直接 IR，提供 `--verifier /path/to/opt` 可显式运行 LLVM 验证器。缺失验证器标记为 `unavailable`。生成、验证、链接任一步失败时后续步骤标记为 `not_run`，不运行旧文件。每例的 stdout 仅统一 CRLF，严格比对末尾换行、退出码和空 stderr。原始结果留在本机构建目录，包含工具与临时路径，不随源码上传。
+
+| 环境 | 基线实测 | 证据 |
+| --- | --- | --- |
+| Windows 10 x86-64，CMake 3.31.10，LLVM-MinGW Clang 23.1.8，GCC 8.1，Python 3.10.6 | 三份 IR 一致，原生 O0、O3 和专项 9 项通过。45 个生成用例和 14 个示例共 118 次通过。无独立 opt | `build/phase44/0399d91/windows-x86_64/` |
+| Alpine Linux 3.22.8 x86-64，CMake 3.31.7，GCC 14.2，Clang 20.1.8，Python 3.12.16 | 独立 Hyper-V 客体，离线安装工具，在客体本地文件系统从 Git bundle 克隆。固定点、原生 O0/O3、专项 9 项、59 例 opt 验证和 118 次原生运行通过 | `build/phase44/0399d91/linux-x86_64/` |
+
+Linux 的三份 IR 摘要均为 `e316463901ee0c9038a0cd368c4679119b522a50f96b6732e2fedd0d6607265d`。客体使用 3 个虚拟处理器和 3 GiB 固定内存。这里验证了 Linux 构建，未执行 Phase 61 递归启动实验。
+
+Windows 三份 IR 的 SHA-256 均为 `3c81607cfc49e82fda4b3ad5edda0b542c70119db5d3f05dccb9d1408286a6fb`。本次故意把算术用例的预期改为错误文本，实际打印 34，工具退出 1。缩短生成超时后，工具退出 1，记录 timeout，未运行二进制。单独测试覆盖上述故障路径和非零期望退出码，6 项通过。
+
+Windows 全量基线发现工具链测试无法读取项目清单。Python 3.10 没有内置 tomllib，已为该版本声明 tomli 并测试原失败用例。新工作流在合并检查中运行短测，在周期任务或手动执行时运行完整矩阵和全量测试。尚未在远端运行。
+
+**原始故障和复验**　Windows 初次全量 374 通过、2 失败、4 跳过，Linux 371 通过、5 失败、4 跳过。Linux 有 4 项来自 Python 互操作测试缺少开发头，安装匹配的 python3-dev 后通过。两端旧的前端测试还暴露出大文件自解析超时，以及把含导入的文件复制成独立字符串导致模块无法解析。自举扫描器改用一次构造的字节视图，语义对照保留相邻模块并按文件加载。没有调高原有超时。复测两端各 382 通过、4 跳过。Windows 记录在 `pytest-updated.log`，Linux 在 `pytest-next.log`。对应提交为 `d07bbaf`、`2ef4704`、`bd7ec67`。
+
+## Phase 45–46　七条路径和高风险组合
+
+当前约定和用例索引见[语义说明](SEMANTICS_PHASE45.md)。以 `bd79271` 为里程碑复验点。两端 89 行 CSV 逐格一致，见[实测明细](matrix/phase46-bd79271.csv)。每项状态按实际测到的行为填入。比较程序保留非零返回码，防止包含拒绝的矩阵被误读成全部通过。
+
+| 路径 | 通过 | 明确拒绝 | 错值、崩溃、超时或链接失败 |
+| --- | ---: | ---: | ---: |
+| 解释器 | 89 | 0 | 0 |
+| 强制 FastVM | 39 | 50 | 0 |
+| 宿主 C11 | 68 | 21 | 0 |
+| 宿主 SSA→C11 | 68 | 21 | 0 |
+| 宿主 SSA→LLVM | 68 | 21 | 0 |
+| 自举 C11 | 72 | 17 | 0 |
+| 自举直接 LLVM O0 | 89 | 0 | 0 |
+| 自举直接 LLVM O3 | 89 | 0 | 0 |
+
+Windows 三份 IR 的 SHA-256 为 `1de14bb2cf0de7fd52938b90fdbf913e62a797045c1e88ebb7b98f8eb9513e98`，Linux 为 `6baeca08d9f086b2fca4b247ef374d524c926679eed47ac77b355fce56941884`。每端分别通过 63 项专项和 26 个拒绝诊断。Linux 全量 430 通过、4 跳过。之前 `bdf5ca9` 两端全量均为 411 通过、4 跳过。跳过项依赖 Zig 或 Wasmtime。所有结果按对应提交记录。新源码不继承旧版本的通过数。
+
+### 复现与修复
+
+1. 原先的八组比较中，`cleanup_throws` 多打印 1，`outer_cleanup_on_return` 多打印 inner，`cleanup_replaces` 与 `nested_result` 缺少错误前缀。两个优化级别均可重现。详见 Windows 基线的 `comparison-before.txt` 和 `edges-before.txt`。后续还发现问号传播漏清理、同作用域多执行、嵌套清理相互覆盖。自举前端按作用域连接清理项，保存注册时的变量、处理器和循环目标。运行时按静态类型区分 err 与 none。提交 `55eb9ba`、`da518a3`、`5a541bd`。
+2. 通道容量为零时解释器原先拒绝，原生轮询看不到待交付的值。现在发送者必须等待接收确认。两个发送者各发 32 个值，允许任意交错。程序分别报告超时、重复、乱序、计数错、关闭错和取消错。通过记录含 30 次解释器、30 次直接 O0、30 次直接 O3。Windows 记录在 `build/phase46/windows-x86_64/verified/rendezvous.json`，Linux 在 `build/phase46/linux-x86_64/m1/m1-stress.json`。提交 `ef3bc2e`、`bd79271`。
+3. 宿主的 UInt32 有符号运算、移位、打印和 SSA 常量替换，Map 借用跨扩容失效，嵌套字段、文本分割拼接以及带载荷枚举比较均补了原生编译回归。解释器浮点输出与原生 %g 对齐。提交 `26d2525`、`10d98cd`、`f82a075`、`20bae9b`、`f26ee98`。
+4. 失败的消费者曾让上游永久阻塞，上游错误也可能被后续成功任务覆盖。现在在出错时关闭内部边，等待任务后保留原始错误。自举 C11 对尚未实现的管道调用明确拒绝，避免产生引用未声明符号的 C。另修复了 FastVM 在已关闭 Int32 通道返回空值、宿主 LLVM 借用 Text 时错误解引用、宿主通道取消和零容量发送。提交 `8357e8c`、`a9a5372`、`bd79271`。
+5. 共享引用被局部闭包捕获后，借用持续到闭包最后一次使用。五个原先被错误接受的写入、闭包逃逸及跨线程捕获用例现在有明确诊断。提交 `15f1d9b`、`5221e64`、`bdf5ca9`。仍需完善可重借用、嵌套模式绑定和跨线程生命周期。
+
+在上述构建目录运行，Windows 为编译器文件名补上 `.exe`。不指定 `--modes` 将运行全部路径。新增阶段会增加默认输入数量，历史数字须在对应提交复验。
+
+```sh
+python -m bootstrap.check_rejections --compiler build/selfhost/stage3 --output build/proof/negative.json
+python -m bootstrap.check_rendezvous --build build/selfhost --runs 30 --output build/proof/stress.json
+python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --jobs 3 --timeout 40 --output build/proof/semantics
+python -m bootstrap.semantic_matrix --compiler build/selfhost/stage3 --runtime build/selfhost/llvm_runtime.o --edges-only --modes interpreter direct --jobs 3 --output build/proof/edges
+```
+
+完整日志保留在 `build/phase46/{windows-x86_64,linux-x86_64}/`。其中 `verified` 对应 `bdf5ca9`，`m1` 对应 `bd79271`。Linux 文件通过离线虚拟机串口取回并校验 SHA-256。表格只含用例和结果，不含机器路径。
+
+## 阶段边界
+
+Phase 47 整数宽度正在双平台复验。后续验证由编译器维护者执行，交叉复核待搭档完成。尚无完整自举或发布验收。Phase 61 按实验规划等开发完成、候选冻结后再调研和实测，保持历史数据独立。
