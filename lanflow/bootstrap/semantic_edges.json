@@ -472,5 +472,29 @@
     "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..3 { send(q,p.inner.pair.x) p.inner.pair.x=recv(q) } close(q) let a=p return a.inner.pair.x+5\n}\n",
     "stdout": "",
     "status": 42
+  },
+  {
+    "name": "move_cycle_break",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    while true { send(q,p.inner.pair.x) break } let v=recv(q) close(q) return v+5\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "move_cycle_fresh_local",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { let local = i send(q,local) let x=recv(q) } close(q) return 42\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "move_cycle_continue_restored",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { send(q,p.inner.pair.x) p.inner.pair.x=recv(q) continue } close(q) return p.inner.pair.x+5\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "move_cycle_write_first",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { let local=i p.inner.pair.x=local send(q,p.inner.pair.x) } let a=recv(q) let b=recv(q) close(q) return a+b+41\n}\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

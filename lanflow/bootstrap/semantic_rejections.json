@@ -359,5 +359,40 @@
     "name": "move_nested_loan_conflict",
     "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    let v=&p.inner.pair.x send(q,p.inner.pair.x) return *v\n}\n",
     "expected": "cannot move borrowed binding p"
+  },
+  {
+    "name": "move_cycle_for_repeat",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { send(q,p.inner.pair.x) } return 42\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_while_repeat",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    while p.tag>0 { send(q,p.inner.pair.x) p.tag=p.tag-1 } return 42\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_do_repeat",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    do { send(q,p.inner.pair.x) p.tag=p.tag-1 } while p.tag>0 return 42\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_continue_before_restore",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { send(q,p.inner.pair.x) if i==0 { continue } p.inner.pair.x=recv(q) } return 42\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_break_before_restore",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    for i in 0..2 { send(q,p.inner.pair.x) if i==0 { break } p.inner.pair.x=recv(q) } return p.inner.pair.x\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_condition_after_move",
+    "source": "record Pair { x: Int32, xx: Int32 }\nrecord Inner { pair: Pair, tail: Int32 }\nrecord Packet { inner: Inner, tag: Int32 }\nfn main() -> Int32 {\n    var p = Packet { inner: Inner { pair: Pair { x: 37, xx: 2 }, tail: 1 }, tag: 2 }\n    let q: Channel<Int32> = channel(2)\n    while p.inner.pair.x>0 { send(q,p.inner.pair.x) } return 42\n}\n",
+    "expected": "use of moved field p.inner.pair.x"
+  },
+  {
+    "name": "move_cycle_local_name",
+    "source": "fn main() -> Int32 { let q: Channel<Int32> = channel(2) var x=1 for i in 0..2 { send(q,x) } return 0 }",
+    "expected": "use of moved binding x"
   }
 ]
