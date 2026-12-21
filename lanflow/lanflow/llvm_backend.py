@@ -783,7 +783,9 @@ class _LLVMEmitter:
             """Read an SSA operand, loading the current value of mutable places."""
             ty, value = self._op_arg(arg, val_types)
             slot = storage_slots.get(arg)
-            if slot is not None and ty != "ptr":
+            # A pointer-valued binding can itself be reassigned via &mut.
+            # Its slot holds the current pointer, just like a scalar's slot.
+            if slot is not None:
                 tmp = self._next_tmp()
                 current_lines.append(f"  {tmp} = load {ty}, ptr {slot}")
                 return ty, tmp

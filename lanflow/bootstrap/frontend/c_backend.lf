@@ -495,7 +495,8 @@ fn emitFieldAssign(e: Emitter, a: Int32, b: Int32) -> Unit {
     var nodes: Map<Int32, Int32> = Map{0: 0}
     var depth = 0
     var cur = a
-    while tag(c, cur) == "FieldExpr" && !isRef(concrete(e, cur)) {
+    // The leaf is replaced. Only dereference an intermediate record pointer.
+    while tag(c, cur) == "FieldExpr" && (cur == a || !isRef(concrete(e, cur))) {
         nodes[depth] = cur
         depth = depth + 1
         cur = child(c, cur, 1)

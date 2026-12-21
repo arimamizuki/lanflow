@@ -1359,7 +1359,9 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     var nodes: Map<Int32, Int32> = Map{0: 0}
     var depth = 0
     var cur = a
-    while tag(c,cur) == "FieldExpr" && !isRef(concrete(g.work,cur)) {
+    // Assign the leaf itself even when it stores a reference. Only a
+    // reference higher in the projection path designates the containing record.
+    while tag(c,cur) == "FieldExpr" && (cur == a || !isRef(concrete(g.work,cur))) {
         nodes[depth] = cur
         depth = depth + 1
         cur = child(c,cur,1)

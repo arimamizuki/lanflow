@@ -136,5 +136,107 @@
     "source": "fn main() -> Int32 { let x = 5 let r = &x spawn { print(*r) } return 0 }",
     "expected": "cannot capture borrowed binding r in spawn",
     "origin": "Phase 46"
+  },
+  {
+    "name": "store_return_slot_local",
+    "source": "fn leak() -> &Int32 { var x=1 var y=2 var r=&x let p=&mut r\n*p=&y return *p } fn main() -> Int32 { return 0 }",
+    "expected": "cannot return reference to local variable y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_store_external",
+    "source": "fn leak(a: &mut Array<&Int32>) -> Unit { var y=2 a[0]=&y } fn main() -> Int32 { return 0 }",
+    "expected": "cannot store borrowed value through unresolved reference",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_rebind_conflict",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var yref=&x let p=&mut yref\n*p=&y y=3 return *yref }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_slot_conflict",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let p=&mut a[0]\n*p=&y y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_array_alias",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let t=&y a[0]=t y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_array_direct",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x] a[0]=&y y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_record",
+    "source": "record R { p: &Int32, q: &Int32 }\nfn main() -> Int32 { var x=1 var y=2 var z=4 var a=R { p:&x, q:&z } let t=&y a.p=t y=3 return *a.p }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_map",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=Map{0:&x,1:&z} let t=&y a[0]=t y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_sibling_live",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] a[0]=&y z=3 return *a[1] }",
+    "expected": "cannot write borrowed binding z",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_project_after",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let t=&y a[0]=t let p=a[0] y=3 return *p }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_through_mut",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x] let p=&mut a p[0]=&y y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_explicit_deref",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let p=&mut a let t=&y\n(*p)[0]=t y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_in_branch",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x] if x>0 { a[0]=&y } y=3 return *a[0] }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_project_mut",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let p=&mut a p[0]=&y let v=p[0] y=3 return *v }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_project_field",
+    "source": "record R { p: &Int32, q: &Int32 }\nfn main() -> Int32 { var x=1 var y=2 var z=4 var a=R { p:&x, q:&z } let p=&mut a p.p=&y let v=p.p y=3 return *v }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_while_borrowed",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x] let p=&a a[0]=&y return *p[0] }",
+    "expected": "cannot write borrowed binding a",
+    "origin": "Phase 49"
+  },
+  {
+    "name": "store_project_deref",
+    "source": "fn main() -> Int32 { var x=1 var y=2 var z=4 var a=[&x,&z] let p=&mut a p[0]=&y let v=(*p)[0] y=3 return *v }",
+    "expected": "cannot write borrowed binding y",
+    "origin": "Phase 49"
   }
 ]

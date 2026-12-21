@@ -60,7 +60,7 @@ fn placeOf(c: Checker, l: Loans, n: Int32, resolve: Bool) -> Place {
     let a = child(c, n, 1)
     if kind == "NameExpr" {
         let name = c.words[a]
-        if resolve {
+        if resolve && isRef(inferred(c,n)) {
             let id = loanFind(l, name)
             if id != 0 && text_byte_at(l.roots[id], 0) != 35 {
                 var j = l.next[id]
@@ -153,7 +153,7 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
         if tag(c,a) == "DerefExpr" && tag(c,child(c,a,1)) == "NameExpr" {
             return loanAdd(out,"",atom(c,child(c,a,1),1),"",force || c.words[b] == "true")
         }
-        var p = placeOf(c, l, a, true)
+        var p = placeOf(c, l, a, tag(c,a) != "NameExpr")
         if p.owner == "" { p.owner = "#" + int_to_text(n) p.path = "" }
         return loanAdd(out, "", p.owner, p.path, force || c.words[b] == "true")
     }
@@ -174,8 +174,23 @@ fn origins(c: Checker, l: Loans, n: Int32, acc: Loans, force: Bool) -> Loans {
             out = origins(c,l,value,out,force)
             item = sibling(c,item)
         }
-    } else if (kind == "FieldExpr" || kind == "IndexExpr") && loanCarrier(c,inferred(c,n)) {
-        out = origins(c,l,a,out,force)
+    } else if (kind == "FieldExpr" || kind == "IndexExpr" || kind == "DerefExpr") && loanCarrier(c,inferred(c,n)) {
+        // p[i] or (*p)[i] loads the origins in the container, not p's loan.
+        if tag(c,a) == "NameExpr" && isRef(inferred(c,a)) {
+            var ptr = l.head
+            while ptr != 0 {
+                if l.refs[ptr] == atom(c,a,1) {
+                    var stored = l.head
+                    while stored != 0 {
+                        if l.refs[stored] == l.roots[ptr] {
+                            out = loanAdd(out,"",l.roots[stored],l.paths[stored],force || l.exclusive[stored])
+                        }
+                        stored = l.next[stored]
+                    }
+                }
+                ptr = l.next[ptr]
+            }
+        } else { out = origins(c,l,a,out,force) }
     } else if kind == "IfExpr" {
         out = origins(c, l, b, out, force)
         out = origins(c, l, child(c, n, 3), out, force)
@@ -235,7 +250,14 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
     let b = child(c, n, 2)
     if escape {
         if kind == "LambdaExpr" { captureLoans(c,l,n,l,"return") return }
-        if kind == "DerefExpr" { return }
+        if kind == "DerefExpr" {
+            var empty = l
+            empty.head = 0
+            let loaded = origins(c,l,n,empty,false)
+            var id = loaded.head
+            while id != 0 { escapeLoan(c,l,loaded.roots[id]) id = loaded.next[id] }
+            return
+        }
         if (kind == "CallExpr" || kind == "FieldExpr" || kind == "IndexExpr") && !l.returnsRef && !loanCarrier(c,inferred(c,n)) { return }
         if kind == "BorrowExpr" { let p = placeOf(c, l, a, false) escapeLoan(c, l, p.owner) return }
         if kind == "NameExpr" {
@@ -275,7 +297,7 @@ fn loanExpr(c: Checker, l: Loans, n: Int32, allow: Bool, escape: Bool) -> Unit {
             return
         }
         if kind == "DerefExpr" || kind == "FieldExpr" {
-            if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 {
+            if tag(c, a) == "NameExpr" && loanFind(l, atom(c, a, 1)) != 0 && isRef(inferred(c,a)) {
                 loanAccess(c,l,atom(c,a,1),"","read")
                 return
             }
@@ -362,6 +384,34 @@ fn loanCount(l: Loans) -> Int32 {
     while i != 0 { count = count+1 i = l.next[i] }
     return count
 }
+// Partial stores keep other members' possible origins. Through a local
+// mutable reference, attach the new loan to the original storage.
+fn storeLoans(c: Checker, l: Loans, target: Int32, value: Int32, whole: Bool) -> Loans {
+    var empty = l
+    empty.head = 0
+    let list = origins(c,l,value,empty,false)
+    if list.head == 0 { return l }
+    var obj = target
+    while tag(c,obj) == "FieldExpr" || tag(c,obj) == "IndexExpr" || tag(c,obj) == "DerefExpr" {
+        if baseType(inferred(c,obj)) == "MutRef" { break }
+        obj = child(c,obj,1)
+    }
+    if tag(c,obj) == "NameExpr" {
+        let name = atom(c,obj,1)
+        if baseType(inferred(c,obj)) != "MutRef" { return registerLoans(c,l,list,name,false,false) }
+        let id = loanFind(l,name)
+        if id != 0 && l.exclusive[id] {
+            let owner = l.roots[id]
+            var rest = l
+            rest.head = l.next[id]
+            if loanFind(rest,name) == 0 && !map_contains(c.ids,"param"+int_to_text(l.params)+":"+owner) {
+                return registerLoans(c,l,list,owner,whole && l.paths[id] == "",false)
+            }
+        }
+    }
+    reject(c,"cannot store borrowed value through unresolved reference")
+    return l
+}
 fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
     if c.trace { visitSite(c,n) }
     let kind = tag(c, n)
@@ -395,16 +445,15 @@ fn loanStatement(c: Checker, l: Loans, n: Int32, live: Text) -> Loans {
             }
         }
         loanExpr(c, l, b, false, false)
+        return storeLoans(c,l,a,b,true)
     }
     if kind == "IndexAssignStmt" || kind == "FieldAssignStmt" {
         if kind == "IndexAssignStmt" { loanExpr(c, l, child(c, a, 2), false, false) }
         let obj = child(c, a, 1)
-        if tag(c, obj) == "DerefExpr" { loanExpr(c, l, obj, false, false) }
-        else {
-            let p = placeOf(c, l, a, true)
-            if p.owner != "" { loanAccess(c, l, p.owner, p.path, "write") }
-        }
+        let p = placeOf(c, l, a, false)
+        if p.owner != "" { loanAccess(c, l, p.owner, p.path, "write") }
         loanExpr(c, l, b, false, false)
+        return storeLoans(c,l,obj,b,false)
     }
     if kind == "WhileStmt" || kind == "IfStmt" || kind == "MatchStmt" { loanExpr(c, l, a, false, false) }
     if kind == "ForStmt" || kind == "DoWhileStmt" { loanExpr(c, l, b, false, false) }

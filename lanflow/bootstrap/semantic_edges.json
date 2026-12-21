@@ -400,5 +400,35 @@
     "source": "fn main() -> Int32 {\n    let smallest = -2147483647 - 1\n    let high: UInt64 = 18446744073709551615\n    let word: UInt32 = 4294967295\n    let a: Result<Int32,Int32> = err(smallest)\n    let b: Result<Int32,UInt64> = err(high)\n    let c: Result<Int32,UInt32> = err(word)\n    let d: Result<Int32,Bool> = err(false)\n    let e: Result<Int32,Text> = err(\"é世\")\n    try { return unwrap(a) } catch msg { print(msg) }\n    try { return unwrap(b) } catch msg { print(msg) }\n    try { return unwrap(c) } catch msg { print(msg) }\n    try { return unwrap(d) } catch msg { print(msg) }\n    try { return unwrap(e) } catch msg { print(msg) }\n    return 42\n}\n",
     "status": 42,
     "stdout": "unwrap called on err: -2147483648\nunwrap called on err: 18446744073709551615\nunwrap called on err: 4294967295\nunwrap called on err: False\nunwrap called on err: é世\n"
+  },
+  {
+    "name": "stored_array_ref",
+    "source": "fn main() -> Int32 { var x=1 var y=42 var z=4 var a=[&x] let t=&y a[0]=t let b=*a[0] y=3 return b }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "stored_map_ref",
+    "source": "fn main() -> Int32 { var x=1 var y=42 var z=4 var a=Map{0:&x,1:&z} a[0]=&y let b=*a[0] y=3 return b }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "stored_record_ref",
+    "source": "record R { p: &Int32, q: &Int32 }\nfn main() -> Int32 { var x=1 var y=42 var z=4 var a=R { p:&x, q:&z } let p=&mut a p.p=&y let v=p.p return *v }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "stored_alias_ref",
+    "source": "fn main() -> Int32 { var x=1 var y=42 var z=4 var a=[&x] let p=&mut a p[0]=&y let v=p[0] let b=*v y=3 return b }\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "stored_rebind",
+    "source": "fn main() -> Int32 { var x=1 var y=42 var z=4 var r=&x let p=&mut r\n*p=&y x=3 return *r }\n",
+    "status": 42,
+    "stdout": ""
   }
 ]

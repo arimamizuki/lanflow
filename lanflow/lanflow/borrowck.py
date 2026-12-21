@@ -113,6 +113,9 @@ class Borrowck:
 
     def _register_derived_borrows(self, ref_name: str, expr, params, active, records, facts, replace: bool = False) -> bool:
         origins = self._extract_borrow_origins(expr, active, params)
+        return self._register_origins(ref_name, origins, active, records, facts, replace)
+
+    def _register_origins(self, ref_name, origins, active, records, facts, replace=False):
         if replace:
             active.pop(ref_name, None)
         if not origins:
@@ -135,7 +138,7 @@ class Borrowck:
             if isinstance(expr.operand, DerefExpr) and isinstance(expr.operand.operand, NameExpr):
                 ref = expr.operand.operand.name
                 return [(ref, (), expr.mutable, ref not in params, expr.span)]
-            owner, path = self._place(expr.operand, active)
+            owner, path = self._place(expr.operand, None if isinstance(expr.operand, NameExpr) else active)
             eff_owner = owner or f"<temp@{expr.span.line}:{expr.span.column}>"
             return [(eff_owner, path if owner else (), expr.mutable, (owner is None) or (owner not in params), expr.span)]
         if isinstance(expr, NameExpr) and expr.name in active:
@@ -143,8 +146,17 @@ class Borrowck:
         if isinstance(expr, (ArrayLiteral, TupleLiteral, MapLiteral, RecordLiteral)):
             return [entry for value in self._direct_expr_children(expr)
                     for entry in self._extract_borrow_origins(value, active, params)]
-        if isinstance(expr, (FieldExpr, IndexExpr)) and self._contains_reference(getattr(expr,"inferred_type",None)):
-            base = expr.target if isinstance(expr, FieldExpr) else expr.collection
+        if isinstance(expr, (FieldExpr, IndexExpr, DerefExpr)) and self._contains_reference(getattr(expr,"inferred_type",None)):
+            if isinstance(expr, DerefExpr):
+                base = expr.operand
+            else:
+                base = expr.target if isinstance(expr, FieldExpr) else expr.collection
+            # The reference loaded through a pointer belongs to the stored
+            # value. Do not copy the pointer's own exclusive loan.
+            if (isinstance(base, NameExpr)
+                    and self._resolve_type_name(base.inferred_type) in {"Ref", "MutRef"}):
+                return [(b.owner, b.path, b.mutable, b.origin_local, expr.span)
+                        for ptr in active.get(base.name, ()) for b in active.get(ptr.owner, ())]
             return self._extract_borrow_origins(base, active, params)
         if isinstance(expr, IfExpr):
             return (
@@ -181,6 +193,35 @@ class Borrowck:
             self._violate(facts, f"cannot capture borrowed binding {ref} in {kind}", node.span)
             break
 
+    def _store_borrows(self, target, value, params, active, records, facts, whole=False):
+        """Keep stored origins until the last use of the containing binding."""
+        origins = self._extract_borrow_origins(value, active, params)
+        if not origins:
+            return
+        # A projection may leave other members intact, or alias a dynamic index.
+        # Keep their possible owners. A mutable reference is a route to the
+        # storage, not the binding responsible for keeping the stored loan live.
+        while isinstance(target, (FieldExpr, IndexExpr, DerefExpr)):
+            if self._resolve_type_name(getattr(target, "inferred_type", None)) == "MutRef":
+                break
+            if isinstance(target, FieldExpr):
+                target = target.target
+            elif isinstance(target, IndexExpr):
+                target = target.collection
+            else:
+                target = target.operand
+        if isinstance(target, NameExpr):
+            name = target.name
+            if self._resolve_type_name(getattr(target, "inferred_type", None)) != "MutRef":
+                self._register_origins(name, origins, active, records, facts)
+                return
+            loans = active.get(name, ())
+            if len(loans) == 1 and loans[0].mutable and loans[0].owner not in params:
+                self._register_origins(loans[0].owner, origins, active, records, facts,
+                                       replace=whole and not loans[0].path)
+                return
+        self._violate(facts, "cannot store borrowed value through unresolved reference", value.span)
+
     def _statement(self, stmt, active, records, facts, fn_name, return_name, params, live_out):
         if isinstance(stmt, SpawnStmt):
             self._check_thread_captures(stmt, active, facts, "spawn")
@@ -201,27 +242,19 @@ class Borrowck:
                 if any(not b.mutable for b in active[stmt.target.name]):
                     self._violate(facts, "cannot assign through immutable reference", stmt.span)
             self._check_expr(stmt.value, active, facts)
+            self._store_borrows(stmt.target, stmt.value, params, active, records, facts, whole=True)
             return
-        if isinstance(stmt, FieldAssignStmt):
-            if isinstance(stmt.target.target, DerefExpr):
-                self._check_expr(stmt.target.target, active, facts)
-                self._check_expr(stmt.value, active, facts)
-                return
-            owner, path = self._place(stmt.target, active)
+        if isinstance(stmt, (FieldAssignStmt, IndexAssignStmt)):
+            if isinstance(stmt, IndexAssignStmt):
+                self._check_expr(stmt.target.index, active, facts)
+                base = stmt.target.collection
+            else:
+                base = stmt.target.target
+            owner, path = self._place(stmt.target)
             if owner:
                 self._check_direct_place(owner, path, active, stmt.span, facts, "write")
             self._check_expr(stmt.value, active, facts)
-            return
-        if isinstance(stmt, IndexAssignStmt):
-            self._check_expr(stmt.target.index, active, facts)
-            if isinstance(stmt.target.collection, DerefExpr):
-                self._check_expr(stmt.target.collection, active, facts)
-                self._check_expr(stmt.value, active, facts)
-                return
-            owner, path = self._place(stmt.target, active)
-            if owner:
-                self._check_direct_place(owner, path, active, stmt.span, facts, "write")
-            self._check_expr(stmt.value, active, facts)
+            self._store_borrows(base, stmt.value, params, active, records, facts)
             return
         if isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
@@ -278,6 +311,11 @@ class Borrowck:
                 self._violate(facts, f"cannot return closure capturing borrowed binding {borrow.owner}", expr.span)
             return
         if isinstance(expr, DerefExpr):
+            for owner, _, _, local, span in self._extract_borrow_origins(expr, active, params):
+                if local:
+                    message = ("cannot return reference to temporary value" if owner.startswith("<temp")
+                               else f"cannot return reference to local variable {owner}")
+                    self._violate(facts, message, span)
             return
         if (isinstance(expr, CallExpr) and return_name not in {"Ref", "MutRef"}
                 and not self._contains_reference(getattr(expr,"inferred_type",None))):
@@ -371,7 +409,9 @@ class Borrowck:
                 self._register_derived_borrows("#member",value,set(),combined,[],facts)
             return
         if isinstance(expr, FieldExpr):
-            if isinstance(expr.target, NameExpr) and expr.target.name in active:
+            if (isinstance(expr.target, NameExpr) and expr.target.name in active
+                    and self._resolve_type_name(expr.target.inferred_type) in {"Ref", "MutRef"}):
+                self._check_expr(expr.target, active, facts)
                 return
             owner, path = self._place(expr, active)
             if owner:
@@ -438,7 +478,8 @@ class Borrowck:
 
     def _place(self, expr, active=None) -> tuple[str | None, tuple[str, ...]]:
         if isinstance(expr, NameExpr):
-            if active and expr.name in active and len(active[expr.name]) == 1:
+            if (active and expr.name in active and len(active[expr.name]) == 1
+                    and self._resolve_type_name(expr.inferred_type) in {"Ref", "MutRef"}):
                 b = active[expr.name][0]
                 if not b.owner.startswith("<temp"):
                     return b.owner, b.path
