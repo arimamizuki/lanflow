@@ -7,6 +7,7 @@ name = "lanflow"
 version = "0.1.0"
 description = "LanFlow language prototype with lexer, parser, type checker, ownership checks, and interpreter"
 requires-python = ">=3.10"
+dependencies = ["tomli>=2; python_version < '3.11'"]
 
 [project.scripts]
 lanflow = "lanflow.cli:main"

@@ -7,9 +7,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
-    import tomllib  # type: ignore[attr-defined]
-except ModuleNotFoundError:  # pragma: no cover - Python 3.11+ provides tomllib
-    tomllib = None
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 from .errors import LanFlowError
 
@@ -74,12 +74,10 @@ class PackageManifest:
 
 
 def _parse_toml(text: str, source_path: Path) -> dict:
-    if tomllib is not None:
-        try:
-            return tomllib.loads(text)
-        except Exception as exc:
-            raise LanFlowError(f"{source_path}: invalid TOML manifest: {exc}") from exc
-    raise LanFlowError("Python tomllib is required to parse lanflow.toml")
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise LanFlowError(f"{source_path}: invalid TOML manifest: {exc}") from exc
 
 
 def _hash_package_tree(root: Path) -> str:
