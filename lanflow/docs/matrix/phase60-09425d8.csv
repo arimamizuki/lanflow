@@ -1,0 +1,14 @@
+suite,case,interpreter,host-c,host-ssa-c,host-llvm,direct-O0,direct-O3
+edge,flow_match_released,pass,pass,pass,pass,pass,pass
+edge,flow_enum_unwrap,pass,pass,pass,pass,pass,pass
+edge,map_ref_write,pass,pass,pass,pass,pass,pass
+edge,map_ref_read,pass,pass,pass,pass,pass,pass
+edge,map_ref_entry,pass,pass,pass,pass,pass,pass
+edge,source_read_only,pass,pass,pass,pass,pass,pass
+edge,source_relay,pass,pass,pass,pass,pass,pass
+edge,source_alias_spare,pass,pass,pass,pass,pass,pass
+edge,source_ret_read,pass,pass,pass,pass,pass,pass
+edge,source_two_target,pass,pass,pass,pass,pass,pass
+edge,call_store_map_read,pass,pass,pass,pass,pass,pass
+edge,chain_map_ok,pass,pass,pass,pass,pass,pass
+edge,chain_rebind_clears,pass,pass,pass,pass,pass,pass

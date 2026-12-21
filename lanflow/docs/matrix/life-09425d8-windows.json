@@ -1,0 +1,39 @@
+{
+  "compiler": "09425d833a38e0c4303af44fb9298d6b692e2e7c",
+  "system": "Windows-10-10.0.19045-SP0",
+  "seed": 17,
+  "rows": 64,
+  "columns": 64,
+  "generations": 200,
+  "purpose": "correctness only",
+  "inputs": {
+    "bin/lanflow-front.exe": "da425a0a592fd2c156cf151c78b9a203f689c61e380147f451f66d53d67a723d",
+    "bin/lanflow-native.exe": "23f080642ebfb15619217e9f392ebec84732c449180a9b5dac2d262d1887ee65",
+    "bin/llvm_runtime.o": "bc16a7cb3bc91638b701049317137d96f4cc694d29b63416d48a5b9f9001644e",
+    "bin/verify-ssa.exe": "1a28706c77745981297e793d9bca8d51d8af33ebaed5d7183db38ca6efb55d3a",
+    "manifest.json": "a712d346b6b9e03810fe2bcf4ada3e8aab2431d7ad8f729e5b1a7d91ed81f5df",
+    "life.lf": "74d662dce1eaf3aff90a331f5cc9dd1089d5056deb8768d3c3f0c8423b12a717",
+    "life.c": "296e3703a63a08e7589bfbc76536202a46c9eee659b59471aff7ee668232d7ea",
+    "life.cpp": "296e3703a63a08e7589bfbc76536202a46c9eee659b59471aff7ee668232d7ea",
+    "life.rs": "56371c73b6ce2e1bf1d3caa00935df621463ff7d327b382b415d576efb2cff57",
+    "life.py": "23438189241bd74d0a72488e0ebb4da9c0d8010516205ef8541115e5180696ad"
+  },
+  "tools": {
+    "clang.EXE": "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "clang++.EXE": "clang version 23.1.8 (https://github.com/llvm/llvm-project.git 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3)",
+    "rustc.EXE": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "python.exe": "Python 3.10.6"
+  },
+  "results": {
+    "LanFlow": "pass",
+    "C": "pass",
+    "C++": "pass",
+    "Rust": "pass",
+    "Python": "pass"
+  },
+  "initial": "a7f3d52aca7ef561ff7088a2448deeaf65c52d296ab0c2f608ea43310e8f843d",
+  "initial_live": 2053,
+  "final": "20e552eccc646d8c1edca783f05cecec30c0adde4874d2c8ec1cc87b280d5048",
+  "final_live": 418,
+  "checksum": 983886
+}

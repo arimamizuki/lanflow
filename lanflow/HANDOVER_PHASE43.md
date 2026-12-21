@@ -1,12 +1,12 @@
 # LanFlow 自举交接 · Phase 43
 
-**最新本地代码 `c1397ff`**　Windows 已通过三条引导路线、两代驱动重建和仓库外工程。已修复跨后端对照发现的 5 个程序的生成错误，并补入定向测试。先看[本轮结果与未验证项](docs/SELFHOST_PROGRESS.md#当前复验范围)和[借用误判的逐例记录](docs/matrix/ownership-1241ede.csv)。未推送，未更换默认后端或种子。本版尚无 Linux 复验和完整矩阵结论。
+**最新本地代码 `09425d8`**　两个检查器都已按参数追踪函数写回和返回的引用。先看[本轮结果与未验证项](docs/SELFHOST_PROGRESS.md#当前提交的定向复验)和[历史误判及修复规则](docs/OWNERSHIP_ABI_FOLLOWUP.md)。本次采用针对改动的验证，保留原来的种子、默认后端和发布记录。尚未推送，远端检出不含这些提交。
 
-**后续进度**　请从[双平台复验与当前交接](docs/SELFHOST_PROGRESS.md)查看最新实测、未通过的检查和下一步。已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)和[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)。Phase 55 已完成双端自动复验。另见[稳定性](docs/STABILITY_PHASE56.md)和[并发报告](docs/PARALLEL_PHASE57.md)。[Phase 58](docs/OPTIMIZATION_PHASE58.md) 已复核双端光追。[Phase 59 工程验证](docs/WORKFLOW_PHASE59.md)和[实验资产登记](docs/PHASE59_ASSETS.md)已更新。[Phase 60 双端本地预览](docs/PHASE60_PREVIEW.md)仍对应 `a2e6871`。预览后的本地进展见[所有权与 C 互操作复验](docs/OWNERSHIP_ABI_FOLLOWUP.md)及[当前交接](docs/SELFHOST_PROGRESS.md)。完整语言覆盖、独立搭档复验、双人审查及最终对照实验仍待完成。下文保留 Phase 43 原始基线。
+**后续进度**　已记录[运行时迁移](docs/RUNTIME_PHASE52.md)、[原生驱动](docs/NATIVE_DRIVER.md)、[引导链复验](docs/BOOTSTRAP_REPRODUCTION.md)、[稳定性](docs/STABILITY_PHASE56.md)、[并发报告](docs/PARALLEL_PHASE57.md)和[双端光追](docs/OPTIMIZATION_PHASE58.md)。另见[Phase 59 工程验证](docs/WORKFLOW_PHASE59.md)、[实验资产登记](docs/PHASE59_ASSETS.md)及[Phase 60 预览与复核](docs/PHASE60_PREVIEW.md)。完整语言覆盖、独立搭档复验、双人审查及最终对照实验仍待完成。下文保留 Phase 43 原始基线。
 
 [完整开发规划 · Phase 44–61](docs/DEVELOPMENT_PLAN_PHASE44_60.md) · [首批任务与分工](docs/DEVELOPMENT_PLAN_PHASE44_60.md#首批任务)
 
-**最终验收**　[Phase 61 · 开发完成后的 Rattle 对照实验](docs/PHASE61_RATTLE_EVALUATION.md)。全部开发完成后须用最终候选实测，提交原始数据与报告。
+**当前交接**　Windows 与 Linux 已各通过 78 项定向对照、两代驱动重建和本地包试装回退。已进入 [Phase 61 实验准备](docs/PHASE61_RATTLE_EVALUATION.md#五语言正确性预跑)，生命游戏五语言逐格核对通过。仍需独立搭档复验、双人复核和冻结候选。全部开发完成后须用最终候选实测，提交原始数据与报告。
 
 **代码基线** [a86892a](https://github.com/arimamizuki/lanflow/commit/a86892a9eb2f9f68f012ef7f6c7e265fe4249246) · **开发分支** `v2-dev` · **主线** LanFlow → SSA → LLVM → 原生程序
 

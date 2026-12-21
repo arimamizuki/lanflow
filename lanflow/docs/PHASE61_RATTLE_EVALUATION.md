@@ -1,8 +1,22 @@
 # Phase 61 · 开发完成后的 Rattle 对照实验
 
-**状态：待执行。** 这是 [完整开发规划](DEVELOPMENT_PLAN_PHASE44_60.md) 的最后一道验收。Phase 44–60 的开发、缺陷修复与发布候选构建全部完成后，固定候选提交，再用最终版 LanFlow 实际执行。开发期间可以准备输入和测试工具，预跑数据单独存放。正式实验报告经搭档复核后再决定发布。
+**状态为准备中。** `09425d8` 已完成下述五语言正确性预跑，正式性能采样尚未开始。这是[完整开发规划](DEVELOPMENT_PLAN_PHASE44_60.md)的最后一道验收。Phase 44–60 的开发、缺陷修复与发布候选构建全部完成后，固定候选提交，再用最终版 LanFlow 实际执行。开发期间可以准备输入和测试工具，预跑数据单独存放。正式实验报告经搭档复核后再决定发布。
 
 Phase 59 的[来源与版本记录](PHASE59_ASSETS.md)、[光追验证](OPTIMIZATION_PHASE58.md)、[并发样本](PARALLEL_PHASE57.md)和[CPU 逐步状态](matrix/cpu-32d430a.json)仅用于准备实验。候选冻结后要重新核对上游提交、许可证、可用输入和方法差异。Linux 构建虚拟机、指令探针和客体内核启动是三种不同证据。主机虚拟机测试不能计作 LanFlow 启动 Linux。
+
+## 五语言正确性预跑
+
+Windows 以 [Phase 60 本地包](SELFHOST_PROGRESS.md#当前提交的定向复验)中的驱动和运行时执行了项目原有的生命游戏。使用 64 行、64 列的环形网格，种子为 17，按相同的邻居计数规则同步更新 200 代。LanFlow 走自举 SSA 到 LLVM，另四组为 C11、C++17、Rust 和 Python。C 和 C++ 使用同一份兼容两种语言的内核，分别编译。独立参考实现按坐标取模生成邻居表，逐格检查五组程序的初始和最终网格。
+
+**五组均通过。** 初始活细胞 2,053 个，第 200 代为 418 个，位置加权校验值 983,886。各组的两次网格输出共 8,192 个格值全部匹配。见[输入摘要、工具版本与结果](matrix/life-09425d8-windows.json)和[生成与校验脚本](../benchmarks/phase61_life_check.py)。打印网格改变了运行成本，本次数据只用于验证正确性。这项工作负载来自 LanFlow 的历史用例，尚未对照上游复核，未生成 Rattle 分数。
+
+从 `lanflow/` 下运行，指定已解压并校验的本地包和空缺的输出目录。PATH 中需包含 clang、clang++ 和 rustc。Windows 使用 GNU 目标的 Rust 和 LLVM-MinGW。
+
+```sh
+python -m benchmarks.phase61_life_check --package build/m2/windows-x86_64/09425d8/install/next --output build/phase61-preflight/windows-x86_64/replay --mib 384
+```
+
+本机证据在 `build/phase61-preflight/windows-x86_64/09425d8/`，包括五份生成源码、直接 IR、初始和最终字节网格、每个进程的命令与输出、汇总。外层作业上限 512 MiB，峰值 202 MiB。正式实验需要冻结版本并重新运行。光追、多线程和虚拟 CPU 客体启动均未纳入本次预跑。
 
 ## 第一步：核对参考实验
 
