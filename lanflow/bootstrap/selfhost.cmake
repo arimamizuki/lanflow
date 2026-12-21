@@ -172,6 +172,14 @@ if(DIRECT_LLVM)
           "${src}/runtime_${probe}_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/${probe}-${level}${ext}")
       run("${OUT}/${probe}-${level}${ext}")
     endforeach()
+    run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads} -DLF_STDLIB
+        "${src}/runtime_socket_close.c" "${OUT}/llvm_runtime.o" -o "${OUT}/close-${level}${ext}")
+    execute_process(COMMAND "${OUT}/close-${level}${ext}" RESULT_VARIABLE rc
+      OUTPUT_VARIABLE shutdown_report OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 20)
+    if(NOT rc STREQUAL "0" OR NOT shutdown_report STREQUAL "read=32\naccept=32")
+      message(FATAL_ERROR "Concurrent close at O${level}: ${rc}, ${shutdown_report}")
+    endif()
+    message(STATUS "Concurrent close O${level}: ${shutdown_report}")
   endforeach()
 endif()
 
@@ -362,7 +370,7 @@ if(DIRECT_LLVM)
       message(FATAL_ERROR "Features check failed at O${level}: ${rc} / ${actual}")
     endif()
   endforeach()
-  foreach(probe IN ITEMS regressions rendezvous)
+  foreach(probe IN ITEMS regressions rendezvous shutdown)
     execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_${probe}.lf" --emit-llvm
       OUTPUT_FILE "${OUT}/${probe}.ll" RESULT_VARIABLE rc TIMEOUT 30)
     if(NOT rc STREQUAL "0")

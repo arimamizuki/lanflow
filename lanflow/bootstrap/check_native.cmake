@@ -81,7 +81,7 @@ foreach(tag IN ITEMS first second)
 endforeach()
 set(driver "${previous}/lanflow-native${ext}")
 foreach(opt IN ITEMS 0 3)
-  foreach(unit IN ITEMS tasks language features regressions rendezvous)
+  foreach(unit IN ITEMS tasks language features regressions rendezvous shutdown)
     probe("${unit}-O${opt}" 0 "42\n" "backend: selfhost SSA -> LLVM"
           "${driver}" "${src}/direct_${unit}.lf" run --opt "${opt}" --verbose)
   endforeach()

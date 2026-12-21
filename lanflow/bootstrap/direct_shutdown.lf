@@ -1,0 +1,32 @@
+// The C companion also checks the reference count before triggering close.
+fn main() -> Int32 {
+    for i in 0..8 {
+        let listener = unwrap(tcp_listen("127.0.0.1",0))
+        let peer = unwrap(tcp_connect("127.0.0.1",tcp_listener_port(listener)))
+        let active = unwrap(tcp_accept(listener))
+        let ready: Channel<Int32> = channel(0)
+        let reading = async {
+            send(ready,1)
+            let bytes = tcp_read_bytes(active,1)
+            if is_ok(bytes) { return bytes_len(unwrap(bytes)) }
+            return 0
+        }
+        if recv(ready) != 1 { return 1 }
+        sleep_ms(5)
+        tcp_close(active)
+        if await reading != 0 { return 2 }
+        tcp_close(peer)
+        let accepting = async {
+            send(ready,2)
+            if is_ok(tcp_accept(listener)) { return 1 }
+            return 0
+        }
+        if recv(ready) != 2 { return 3 }
+        sleep_ms(5)
+        tcp_close(listener)
+        if await accepting != 0 { return 4 }
+        close(ready)
+    }
+    print(42)
+    return 0
+}

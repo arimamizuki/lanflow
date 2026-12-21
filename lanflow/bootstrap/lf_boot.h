@@ -586,6 +586,9 @@ typedef struct {
     int (__stdcall *fn_send)(uintptr_t, const char *, int, int);
     int (__stdcall *fn_close)(uintptr_t);
     int (__stdcall *fn_shutdown)(uintptr_t, int);
+    int (__stdcall *fn_ioctl)(uintptr_t, long, u_long *);
+    int (__stdcall *fn_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+    int (__stdcall *fn_error)(void);
     uint16_t (__stdcall *fn_htons)(uint16_t);
     uint16_t (__stdcall *fn_ntohs)(uint16_t);
     uint32_t (__stdcall *fn_inet_addr)(const char *);
@@ -605,10 +608,13 @@ static inline int b_net_load(void){
             B_LOAD(fn_recv,"recv");B_LOAD(fn_send,"send");
             B_LOAD(fn_close,"closesocket");B_LOAD(fn_htons,"htons");
             B_LOAD(fn_shutdown,"shutdown");
+            B_LOAD(fn_ioctl,"ioctlsocket");B_LOAD(fn_select,"select");
+            B_LOAD(fn_error,"WSAGetLastError");
             B_LOAD(fn_ntohs,"ntohs");B_LOAD(fn_inet_addr,"inet_addr");
             #undef B_LOAD
             char wsa[512];
-            if(b_net.wsa_startup&&b_net.fn_socket&&b_net.fn_close&&b_net.fn_shutdown&&b_net.wsa_startup(0x0202,wsa)==0)b_net.ready=1;
+            if(b_net.wsa_startup&&b_net.fn_socket&&b_net.fn_close&&b_net.fn_shutdown&&
+               b_net.fn_ioctl&&b_net.fn_select&&b_net.fn_error&&b_net.wsa_startup(0x0202,wsa)==0)b_net.ready=1;
         }
     }
     int ok=b_net.ready;
@@ -631,17 +637,26 @@ typedef struct BSocket {
     BSocketFD fd;
     int32_t id;
     size_t refs;
+    int closing;
 } BSocket;
 static BSocket *b_socks;
 static uint32_t b_next_sock=1;
 static inline BV b_sock_register(BSocketFD fd){
+#ifdef _WIN32
+    /* shutdown alone does not interrupt an outstanding Winsock accept or
+       receive. Keep the descriptor alive for its users but bound their wait. */
+    u_long enabled=1;
+    if(b_net.fn_ioctl(fd,FIONBIO,&enabled)) {
+        b_native_close(fd);return b_err(bt("socket configuration failed"));
+    }
+#endif
     BSocket *entry=malloc(sizeof *entry);
     b_lock();
     if(!entry || b_next_sock>INT32_MAX){
         b_unlock();free(entry);b_native_close(fd);return b_err(bt("socket table full"));
     }
     int32_t id=(int32_t)b_next_sock++;
-    *entry=(BSocket){b_socks,fd,id,1};
+    *entry=(BSocket){b_socks,fd,id,1,0};
     b_socks=entry;
     b_unlock();
     return b_ok(bi(id));
@@ -662,7 +677,7 @@ static inline BV b_tcp_close(BV fd){
     BSocket **link=&b_socks;
     while(*link && (*link)->id!=fd.i)link=&(*link)->next;
     BSocket *entry=*link;
-    if(entry)*link=entry->next;
+    if(entry){entry->closing=1;*link=entry->next;}
     int active=entry && entry->refs>1;
     b_unlock();
     if(active)b_native_shutdown(entry->fd);
@@ -673,6 +688,22 @@ static inline void b_sock_drain(void){
     while(b_socks)b_tcp_close(bi(b_socks->id));
 }
 #ifdef _WIN32
+static inline int b_sock_retry(BSocket *s,int writing){
+    if(b_net.fn_error()!=WSAEWOULDBLOCK)return 0;
+    for(;;){
+        b_lock();int stop=s->closing;b_unlock();
+        if(stop)return 0;
+        fd_set ready;
+        ready.fd_count=1;ready.fd_array[0]=s->fd;
+        struct timeval timeout={0,10000};
+        int rc=b_net.fn_select(0,writing?NULL:&ready,writing?&ready:NULL,NULL,&timeout);
+        if(rc<0)return 0;
+        if(rc>0){
+            b_lock();stop=s->closing;b_unlock();
+            return !stop;
+        }
+    }
+}
 static inline uint32_t b_parse_ipv4(const char *host){
     if(!host||!host[0]||strcmp(host,"0.0.0.0")==0)return 0u;
     if(strcmp(host,"localhost")==0)host="127.0.0.1";
@@ -702,7 +733,9 @@ static inline BV b_tcp_listener_port(BV fd){
 }
 static inline BV b_tcp_accept(BV fd){
     BSocket *s=b_sock_acquire(fd.i);if(!s)return b_err(bt("tcp_accept failed"));
-    uintptr_t c=b_net.fn_accept(s->fd,NULL,NULL);
+    uintptr_t c;
+    do { c=b_net.fn_accept(s->fd,NULL,NULL); }
+    while(c==~(uintptr_t)0 && b_sock_retry(s,0));
     b_sock_release(s);
     if(c==~(uintptr_t)0)return b_err(bt("tcp_accept failed"));
     return b_sock_register(c);
@@ -719,14 +752,16 @@ static inline BV b_tcp_connect(BV host,BV port){
 static inline BV b_tcp_read_bytes(BV fd,BV maxb){
     BSocket *s=maxb.i>0?b_sock_acquire(fd.i):NULL;if(!s)return b_err(bt("tcp_read_bytes failed"));
     char *buf=b_alloc((size_t)maxb.i+1,1);
-    int n=b_net.fn_recv(s->fd,buf,maxb.i,0);
+    int n;
+    do { n=b_net.fn_recv(s->fd,buf,maxb.i,0); } while(n<0 && b_sock_retry(s,0));
     b_sock_release(s);
     if(n<0)return b_err(bt("tcp_read_bytes failed"));
     return b_ok((BV){B_BYTES,n,.s=buf});
 }
 static inline BV b_tcp_write_bytes(BV fd,BV data){
     BSocket *s=b_sock_acquire(fd.i);if(!s)return b_err(bt("tcp_write_bytes failed"));
-    int n=b_net.fn_send(s->fd,data.s,data.len,0);
+    int n;
+    do { n=b_net.fn_send(s->fd,data.s,data.len,0); } while(n<0 && b_sock_retry(s,1));
     b_sock_release(s);
     if(n<0)return b_err(bt("tcp_write_bytes failed"));
     return b_ok(bi(n));
