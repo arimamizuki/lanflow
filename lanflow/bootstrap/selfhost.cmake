@@ -82,6 +82,14 @@ file(WRITE "${OUT}/stage0-input.lf" "${flat}${driver}")
 message(STATUS "Stage0 compiler modules: ${parts}")
 emit(stage0 "${OUT}/stage0-input.lf" stage1)
 compile("${OUT}/stage1.c" stage1)
+function(emit_stdlib compiler name)
+  execute_process(COMMAND "${OUT}/${compiler}${ext}" "${src}/stdlib/text.lf" --emit-stdlib
+    OUTPUT_FILE "${OUT}/${name}.ll" RESULT_VARIABLE rc TIMEOUT 60)
+  if(NOT rc STREQUAL "0")
+    file(READ "${OUT}/${name}.ll" diagnostic LIMIT 512)
+    message(FATAL_ERROR "${compiler} failed to emit stdlib: ${diagnostic}")
+  endif()
+endfunction()
 set(suffix c)
 if(DIRECT_LLVM)
   find_program(LL_CLANG NAMES clang-20 clang REQUIRED)
@@ -90,7 +98,12 @@ if(DIRECT_LLVM)
   if(UNIX)
     set(threads -pthread)
   endif()
-  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} -c
+  # Preserve the single runtime object accepted by the linker on both COFF
+  # and ELF. The LanFlow code has no dependencies on platform or C helpers.
+  emit_stdlib(stage1 stdlib)
+  run("${LL_CLANG}" -O2 -emit-llvm -c "${OUT}/stdlib.ll" -o "${OUT}/stdlib.bc")
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} -c -DLF_STDLIB
+      -Xclang -mlink-bitcode-file -Xclang "${OUT}/stdlib.bc"
       "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.o")
   execute_process(COMMAND "${OUT}/stage1${ext}" "${src}/verify_ssa.lf" --emit-llvm
     OUTPUT_FILE "${OUT}/verify-ssa.ll" RESULT_VARIABLE rc TIMEOUT 90)
@@ -107,6 +120,12 @@ function(verify_direct name)
 endfunction()
 if(DIRECT_LLVM)
   verify_direct(verify-ssa)
+  verify_direct(stdlib)
+  foreach(level IN ITEMS 0 3)
+    run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
+        "${src}/runtime_text_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/text-${level}${ext}")
+    run("${OUT}/text-${level}${ext}")
+  endforeach()
 endif()
 
 function(self_emit compiler target)
@@ -161,6 +180,12 @@ if(NOT status STREQUAL "1" OR NOT diagnostic MATCHES "^err cyclic module import:
 endif()
 # Exercise the IR emitted by LanFlow itself, with no C translation of the probe.
 if(DIRECT_LLVM)
+  foreach(compiler IN ITEMS stage2 stage3)
+    emit_stdlib("${compiler}" "${compiler}-stdlib")
+    run("${CMAKE_COMMAND}" -E compare_files "${OUT}/stdlib.ll" "${OUT}/${compiler}-stdlib.ll")
+  endforeach()
+  file(SHA256 "${OUT}/stdlib.ll" stdlib_digest)
+  message(STATUS "Standard library fixed point: ${stdlib_digest}")
   execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/verify_ssa.lf" --emit-llvm
     OUTPUT_FILE "${OUT}/reproduced-verify.ll" RESULT_VARIABLE rc TIMEOUT 90)
   if(NOT rc STREQUAL "0")

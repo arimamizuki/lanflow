@@ -1,9 +1,9 @@
 /* Minimal C runtime for the direct LLVM backend.
    Value boxing, unboxing, record/array/option/result construction, field/byte
    access, text/bytes/array/map length, and basic reference projections are
-   emitted directly as LLVM IR by lanflow_front.lf using the 16-byte BV layout
-   verified below. Only arena allocation, hash maps, string algorithms, threads,
-   channels/select/cancel, sync cells, error state, and OS I/O stay here. */
+   emitted directly as LLVM IR using the 16-byte BV layout verified below.
+   The direct build links the LanFlow standard library into this object.
+   The standalone C path remains available for bootstrap comparisons. */
 #include "lf_boot.h"
 
 _Static_assert(sizeof(BV) == 16, "BV must be 16 bytes");
@@ -35,13 +35,25 @@ BV *lf_program_args(void) { return &b_args; }
 
 BV *lf_concat(BV *a, BV *b) { return box(b_concat(*a, *b)); }
 int32_t lf_compare(BV *a, BV *b) { return b_cmp(*a, *b); }
+#ifdef LF_STDLIB
+extern int32_t lfcore_contains(const BV *, const BV *);
+extern int32_t lfcore_utf8_error(const BV *);
+BV *lf_text_contains(BV *x, BV *part) { return box(bb(lfcore_contains(x,part))); }
+static BV checked_text(BV value) {
+    int32_t error = lfcore_utf8_error(&value);
+    if (error) return b_err(bt(error == 1 ? "NUL byte" : "invalid UTF-8"));
+    return b_ok(b_text_slice(value, bi(0), bi(value.len)));
+}
+#else
 BV *lf_text_contains(BV *x, BV *part) { return box(b_text_contains(*x, *part)); }
+static BV checked_text(BV value) { return b_text_from_utf8(value); }
+#endif
 BV *lf_text_slice(BV *x, BV *a, BV *b) { return box(b_text_slice(*x, *a, *b)); }
 BV *lf_text_split(BV *x, BV *sep) { return box(b_text_split(*x, *sep)); }
 BV *lf_text_replace(BV *x, BV *old_s, BV *new_s) { return box(b_text_replace(*x, *old_s, *new_s)); }
 BV *lf_text_join(BV *parts, BV *sep) { return box(b_text_join(*parts, *sep)); }
 BV *lf_int_to_text(BV *x) { return box(b_int_to_text(*x)); }
-BV *lf_text_from_utf8(BV *v) { return box(b_text_from_utf8(*v)); }
+BV *lf_text_from_utf8(BV *v) { return box(checked_text(*v)); }
 /* Foreign Text returns are borrowed NUL-terminated UTF-8. Validate and copy
    immediately, including when the C implementation reuses a static buffer. */
 BV *lf_external_text(const char *s) {
@@ -49,7 +61,7 @@ BV *lf_external_text(const char *s) {
         b_error = "null Text from C";
         return box(bt(""));
     }
-    BV result = b_text_from_utf8(bt(s));
+    BV result = checked_text(bt(s));
     if (result.kind != B_OK) {
         b_error = result.items[0].s;
         return box(bt(""));

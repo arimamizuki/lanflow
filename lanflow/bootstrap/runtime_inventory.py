@@ -56,13 +56,16 @@ def analyze(ir):
 
 def c_helpers(src):
     entries = {}
-    for match in re.finditer(r"^(?:void|BV|int32_t) \*?(lf_\w+)\([^)]*\) \{", src, re.M):
+    for match in re.finditer(r"^(?:static )?(?:void|BV|int32_t) \*?(lf_\w+|checked_text)\([^)]*\) \{", src, re.M):
         start = match.end()
         end = src.index("}", start)
         if src[start:start+1] == "\n":
             end = src.index("\n}", start)
         body = src[start:end]
-        entries[match[1]] = sorted(set(re.findall(r"\b(?:b_\w+|b[ibt]|box|lf_\w+)\b", body)))
+        names = set(re.findall(r"\b(?:b_\w+|b[ibt]|box|lf(?:core)?_\w+|checked_text)\b", body))
+        if "checked_text" in names:
+            names.update(entries["checked_text"])
+        entries[match[1]] = sorted(names)
     return entries
 
 
@@ -79,8 +82,13 @@ def abi_definitions(ir):
 def inspect(build, clang, nm):
     obj = build / "llvm_runtime.o"
     source = HERE / "llvm_runtime.c"
-    c_abi = abi_definitions(capture([clang, "-std=c11", "-O0", "-S", "-emit-llvm", source, "-o", "-"]))
-    helpers = c_helpers(source.read_text(encoding="utf-8"))
+    definitions = symbols(nm, obj, "--defined-only")
+    core = [s for s in definitions if s.startswith("lfcore_")]
+    if core and core != ["lfcore_contains", "lfcore_utf8_error"]:
+        raise ValueError(f"unexpected stdlib exports: {core}")
+    flags = [clang, "-std=c11", *(["-DLF_STDLIB"] if core else [])]
+    c_abi = abi_definitions(capture([*flags, "-O0", "-S", "-emit-llvm", source, "-o", "-"]))
+    helpers = c_helpers(capture([*flags, "-E", "-P", source]))
     modules = {name: (build / f"{name}.ll").read_text(encoding="utf-8") for name in DIRECT}
     with tempfile.TemporaryDirectory(prefix="lf-symbols-") as tmp:
         for name in ("ffi_text", "ffi_scalars", "direct_runtime_values"):
@@ -91,16 +99,17 @@ def inspect(build, clang, nm):
         for name, signature in decls.items():
             if declarations.setdefault(name, signature) != signature:
                 raise ValueError(f"ABI drift for {name} in {title}")
-    exported = {s for s in symbols(nm, obj, "--defined-only") if s.startswith("lf_")}
+    exported = {s for s in definitions if s.startswith("lf_")}
     rows = []
     for name in sorted(set(declarations) | exported | POLICY.keys()):
+        impl = "LanFlow + C" if set(core).intersection(helpers.get(name, ())) else "C"
         rows.append(dict(symbol=name, group=POLICY.get(name), declared=declarations.get(name),
-                         exported=name in exported, implementation="C", definition=c_abi.get(name),
+                         exported=name in exported, implementation=impl, definition=c_abi.get(name),
                          helpers=" ".join(helpers.get(name, [])),
                          callers=" ".join(k for k, used in calls.items() if name in used)))
     return dict(platform=platform.platform(), target=capture([clang, "-dumpmachine"]).strip(),
                 object_sha256=hashlib.sha256(obj.read_bytes()).hexdigest(),
-                imports=symbols(nm, obj, "--undefined-only"), rows=rows)
+                core=core, imports=symbols(nm, obj, "--undefined-only"), rows=rows)
 
 
 def main():

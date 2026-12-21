@@ -215,6 +215,9 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
 }
 fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     let c = g.c
+    if number(c,"ll.core") != 0 && !text_contains(" bytes_at bytes_len text_byte_at text_len "," "+name+" ") {
+        return reject(c,"stdlib: disallowed dependency "+name)
+    }
     mark(c,"ll.runtime",1)
     if name == "file_cap" { return llReg(g,"call ptr @lf_int(i32 0)") }
     if name == "is_ok" || name == "is_some" {
@@ -267,6 +270,20 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     }
     let result = llReg(g,"call ptr @lf_"+target+"("+values+")")
     return llUnbox(g,llType(c,concrete(g.work,n)),result)
+}
+fn llByteAccess(g: LL) -> Unit {
+    llLine(g,"define private i32 @lf_byte_at(ptr %x, i32 %i) {")
+    llLine(g,"  %lp = getelementptr %BV, ptr %x, i32 0, i32 1")
+    llLine(g,"  %len = load i32, ptr %lp")
+    llLine(g,"  %ok = icmp ult i32 %i, %len")
+    llLine(g,"  br i1 %ok, label %good, label %oob")
+    llLine(g,"oob: ret i32 -1")
+    llLine(g,"good: %sp = getelementptr %BV, ptr %x, i32 0, i32 2")
+    llLine(g,"  %s = load ptr, ptr %sp")
+    llLine(g,"  %bp = getelementptr i8, ptr %s, i32 %i")
+    llLine(g,"  %b = load i8, ptr %bp")
+    llLine(g,"  %r = zext i8 %b to i32")
+    llLine(g,"  ret i32 %r }")
 }
 fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_alloc(i64)")
@@ -393,18 +410,7 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  store %BV %val, ptr %p")
     llLine(g,"  store i32 3, ptr %p")
     llLine(g,"  ret ptr %p }")
-    llLine(g,"define private i32 @lf_byte_at(ptr %x, i32 %i) {")
-    llLine(g,"  %lp = getelementptr %BV, ptr %x, i32 0, i32 1")
-    llLine(g,"  %len = load i32, ptr %lp")
-    llLine(g,"  %ok = icmp ult i32 %i, %len")
-    llLine(g,"  br i1 %ok, label %good, label %oob")
-    llLine(g,"oob: ret i32 -1")
-    llLine(g,"good: %sp = getelementptr %BV, ptr %x, i32 0, i32 2")
-    llLine(g,"  %s = load ptr, ptr %sp")
-    llLine(g,"  %bp = getelementptr i8, ptr %s, i32 %i")
-    llLine(g,"  %b = load i8, ptr %bp")
-    llLine(g,"  %r = zext i8 %b to i32")
-    llLine(g,"  ret i32 %r }")
+    llByteAccess(g)
     llLine(g,"define private ptr @lf_bytes_slice(ptr %x, i32 %lo, i32 %hi) {")
     llLine(g,"  %lp = getelementptr %BV, ptr %x, i32 0, i32 1")
     llLine(g,"  %len = load i32, ptr %lp")
@@ -1080,6 +1086,7 @@ fn llValue(g: LL, n: Int32) -> Text {
             else { receiver = llType(c,ty)+" "+llExpr(g,obj) }
         } else if tag(c,callee) != "NameExpr" { return reject(c,"direct LLVM: indirect call") }
         var symbol = "@lf"+int_to_text(decl)
+        if number(c,"ll.core") != 0 && decl != 0 { return reject(c,"stdlib: unexpected call "+name) }
         if decl != 0 {
             if tag(c,decl) == "ExternDecl" { return llForeignCall(g,decl,args) }
             if arity(c,child(c,decl,5)) != 0 { symbol = "@"+instanceName(g.work,decl,args) }
@@ -1530,6 +1537,7 @@ fn llFunction(g: LL, n: Int32) -> Unit {
         return
     }
     var symbol = "@lf"+int_to_text(n)
+    if number(c,"ll.core") != 0 { symbol = "@lfcore_"+atom(c,n,1) }
     if arity(c,child(c,n,5)) != 0 {
         if g.work.instance == 0 { return }
         symbol = "@g_"+int_to_text(g.work.instance)+"_"+atom(c,n,1)
@@ -1576,11 +1584,48 @@ fn llFunction(g: LL, n: Int32) -> Unit {
     llLine(g,"}")
     mark(c,"ll.defer.fn",prevFnDefer)
 }
+// Leaf algorithms use only scalar operations and read-only BV byte access.
+// Fix both exported signatures before producing any output for the linker.
+fn llCoreEntry(g: LL, name: Text, count: Int32, param: Text) -> Unit {
+    let c = g.c
+    let n = number(c,"fn:"+name)
+    if n == 0 { reject(c,"stdlib: missing "+name) return }
+    let params = child(c,n,2)
+    if arity(c,params) != count || typeAt(c,n,3) != "Int32" || arity(c,child(c,n,5)) != 0 || atom(c,n,8) == "true" {
+        reject(c,"stdlib: bad signature "+name)
+        return
+    }
+    for i in 0..count {
+        if typeAt(c,child(c,params,i),2) != param { reject(c,"stdlib: bad signature "+name) return }
+    }
+    llFunction(g,n)
+}
+fn llCoreProgram(g: LL) -> Int32 effects {io} {
+    let c = g.c
+    if arity(c,child(c,1,1)) != 2 { reject(c,"stdlib: unexpected function list") }
+    for i in 2..13 {
+        if i != 4 && i != 5 && arity(c,child(c,1,i)) != 0 { reject(c,"stdlib: unsupported declaration") }
+    }
+    llByteAccess(g)
+    if c.facts["!"] == "" { llCoreEntry(g,"contains",2,"Text") }
+    if c.facts["!"] == "" { llCoreEntry(g,"utf8_error",1,"Bytes") }
+    llResolve(g)
+    for i in 0..number(c,"ll.size") {
+        let code = g.lines[i]
+        if text_contains(code,"call ") && !text_contains(code,"call i32 @lf_byte_at(") {
+            reject(c,"stdlib: unexpected runtime dependency")
+        }
+    }
+    if c.facts["!"] != "" { print("err "+describeError(c,c.facts["!"])) return 1 }
+    for i in 0..number(c,"ll.size") { print(g.lines[i]) }
+    return 0
+}
 fn llProgram(c: Checker) -> Int32 effects {io} {
     let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
     let g = LL { c:c, lines:work.lines, work:work }
     llLine(g,"; LanFlow direct SSA")
     llLine(g,"%BV = type { i32, i32, i64 }")
+    if number(c,"ll.core") != 0 { return llCoreProgram(g) }
     llLine(g,"declare i32 @printf(ptr, ...)")
     llLine(g,"declare i32 @puts(ptr)")
     llLine(g,"declare void @llvm.trap()")

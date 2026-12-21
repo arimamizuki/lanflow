@@ -1,11 +1,16 @@
 /* Keep the seed algorithms as a separate oracle. The symbols under test
    are linked from the same object that the compiler and applications use. */
+#ifdef LF_TEXT_AUDIT
+/* Use one visible arena to audit both sets of allocations at exit. */
+#include "llvm_runtime.c"
+#else
 #include "lf_boot.h"
 
 extern void lf_start(int argc, char **argv);
 extern void lf_finish(void);
 extern BV *lf_text_contains(BV *, BV *);
 extern BV *lf_text_from_utf8(BV *);
+#endif
 
 static int decodes, searches;
 static uint32_t state = UINT32_C(0x51c07e);
@@ -86,6 +91,14 @@ int main(int argc,char **argv) {
     contains(x,y);
     printf("decodes=%d searches=%d\n",decodes,searches);
     lf_finish();
+#ifdef LF_TEXT_AUDIT
+    int blocks = 0;
+    for (BBlock *p=b_blocks;p;p=p->prev) blocks++;
+#endif
     b_finish();
+#ifdef LF_TEXT_AUDIT
+    printf("combined_blocks=%d after_cleanup=%d\n",blocks,b_blocks != NULL);
+    if (b_blocks || b_heap || b_idle) return 2;
+#endif
     return 0;
 }

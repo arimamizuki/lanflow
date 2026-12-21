@@ -1526,7 +1526,7 @@ fn checkTree(c: Checker) -> Text {
         save(c, "py:" + alias, "PyValue")
         n = sibling(c, n)
     }
-    if number(c, "fn:main") == 0 { pendingError(c, "program must define fn main()") }
+    if number(c, "fn:main") == 0 && number(c,"ll.core") == 0 { pendingError(c, "program must define fn main()") }
     registerList(c, 2, "record:", "duplicate record declaration")
     registerList(c, 3, "enum:", "duplicate enum declaration")
     registerList(c, 6, "alias:", "duplicate type alias")
