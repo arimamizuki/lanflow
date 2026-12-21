@@ -484,6 +484,11 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_map()")
     llLine(g,"declare void @lf_put(ptr, ptr, ptr)")
     llLine(g,"declare ptr @lf_at(ptr, ptr)")
+    llLine(g,"define private ptr @lf_proven_slot(ptr %v, i32 %i) {")
+    llLine(g,"  %ip = getelementptr %BV, ptr %v, i32 0, i32 2")
+    llLine(g,"  %items = load ptr, ptr %ip")
+    llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %i")
+    llLine(g,"  ret ptr %slot }")
     // Keep the runtime's precise failure and exit status on the cold path.
     // A successful scalar read can unbox the element without either allocation.
     llLine(g,"define private ptr @lf_array_slot(ptr %v, i32 %i) {")
@@ -569,6 +574,29 @@ fn llType(c: Checker, ty: Text) -> Text {
         return "ptr"
     }
     return reject(c, "direct LLVM: unsupported type " + ty)
+}
+// Fixed-size array literals with an immutable binding have a known length.
+// Only accept an exact decimal index. Never infer a bound from a prior read.
+fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
+    if tag(c,key) != "IntLiteral" { return false }
+    var size = 0
+    if tag(c,obj) == "NameExpr" {
+        let id = number(c,"ll.name:"+atom(c,obj,1))
+        size = number(c,llKey(id)+"array.length")
+    } else if tag(c,obj) == "ArrayLiteral" {
+        size = arity(c,child(c,obj,1))
+    }
+    if size <= 0 { return false }
+    let literal = atom(c,key,1)
+    let hi = size-1
+    var index = 0
+    for i in 0..text_len(literal) {
+        let digit = text_byte_at(literal,i)-48
+        if digit < 0 || digit > 9 { return false }
+        if index > hi/10 || (index == hi/10 && digit > hi%10) { return false }
+        index = index*10+digit
+    }
+    return text_len(literal) > 0
 }
 fn llBinary(g: LL, n: Int32) -> Text {
     let c = g.c
@@ -1045,7 +1073,9 @@ fn llValue(g: LL, n: Int32) -> Text {
             result = llReg(g,"call ptr @lf_field(ptr "+target+", i32 "+field+")")
         } else if baseType(targetType(concrete(g.work,obj))) == "Array" {
             let index = llExpr(g,key)
-            result = llReg(g,"call ptr @lf_array_slot(ptr "+target+", i32 "+index+")")
+            var slot = "@lf_array_slot"
+            if llKnownSlot(c,obj,key) { slot = "@lf_proven_slot" }
+            result = llReg(g,"call ptr "+slot+"(ptr "+target+", i32 "+index+")")
             // A pointer to a mutable slot must never escape as a value.
             if llType(c,concrete(g.work,n)) == "ptr" {
                 var dst = ""
@@ -1495,6 +1525,9 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             save(c,llKey(id)+"lf",lfTy)
             llCell(g,name,id,fact(c,llKey(id)+"ty"),val)
             if atom(c,item,4) == "false" { save(c,llKey(id)+"fixed",val) }
+            if tag(c,d) == "ArrayLiteral" && atom(c,item,4) == "false" && !needsCell(g.work,name) {
+                mark(c,llKey(id)+"array.length",arity(c,child(c,d,1)))
+            }
         } else if kind == "IndexAssignStmt" {
             let obj = llObject(g,child(c,a,1))
             let key = llArgument(g,child(c,a,2))
