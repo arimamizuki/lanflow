@@ -365,8 +365,18 @@ fn resolveEffects(c: Checker) -> Unit {
 }
 fn subst(t: Text, values: Map<Text, Text>) -> Text {
     if map_contains(values, t) { return values[t] }
+    // Every substitution environment contains a reserved non-type sentinel.
+    // No concrete type needs parsing or rebuilding when it is the only entry.
+    if len(values) == 1 && map_contains(values, "#") { return t }
+    if !text_contains(t, "<") { return t }
     var args = ""
-    for i in 0..typeCount(t) { args = appendType(args, subst(typeArg(t, i), values)) }
+    var i = 0
+    var arg = typeArg(t, i)
+    while arg != "" {
+        args = appendType(args, subst(arg, values))
+        i = i + 1
+        arg = typeArg(t, i)
+    }
     return applied(baseType(t), args)
 }
 fn unify(c: Checker, want: Text, got: Text, paramsNode: Int32, mapping: Map<Text, Text>) -> Unit {

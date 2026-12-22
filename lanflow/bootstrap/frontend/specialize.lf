@@ -9,17 +9,19 @@ fn instanceName(e: Emitter, decl: Int32, args: Int32) -> Text {
     let params = child(c, decl, 5)
     let count = arity(c, params)
     if count == 0 { return "f_" + atom(c, decl, 1) }
-    var key = "spec:" + int_to_text(decl)
-    var types = Map{"#": ""}
+    // Canonical type arguments are already delimited by the type grammar.
+    // Keep just the signature on cache hits; no transient type map is needed.
+    var signature = ""
+    let actualKey = "actual:" + int_to_text(args) + ":"
     for i in 0..count {
         let param = atom(c, params, i)
-        let actual = fact(c, "actual:" + int_to_text(args) + ":" + param)
+        let actual = fact(c, actualKey + param)
         if actual == "" { return unsupported(e, "unresolved generic parameter " + param) }
         let ty = subst(actual, e.types)
         if text_len(ty) > 4096 { return unsupported(e, "excessive generic type size") }
-        types[param] = ty
-        key = key + ":" + ty
+        signature = appendType(signature, ty)
     }
+    let key = applied("spec:" + int_to_text(decl), signature)
     var queue = e.counters
     if !map_contains(queue, key) {
         // Cached recursive calls do not add to the chain of new instances.
@@ -31,9 +33,12 @@ fn instanceName(e: Emitter, decl: Int32, args: Int32) -> Text {
         queue[key] = id
         queue["count"] = id
         queue["decl:" + int_to_text(id)] = decl
+        let prefix = "inst:" + int_to_text(id) + ":"
         for i in 0..count {
             let param = atom(c, params, i)
-            save(c, "inst:" + int_to_text(id) + ":" + param, types[param])
+            var ty = signature
+            if count != 1 { ty = typeArg(key, i) }
+            save(c, prefix + param, ty)
         }
     }
     return "g_" + int_to_text(queue[key]) + "_" + atom(c, decl, 1)
