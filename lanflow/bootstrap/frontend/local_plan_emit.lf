@@ -415,12 +415,18 @@ fn v2Find(c: Checker) -> Bool {
     var anySite = false
     for i in 0..arity(c,graphs) {
         let graph = child(c,graphs,i)
-        if v2Graph(g,graph) && planLocalSites(c,graph) {
+        if v2Graph(g,graph) { mark(c,"plan.graph.safe:"+int_to_text(graph),1) }
+        mark(c,"ll.size",start)
+        mark(c,"ll.id",rid)
+    }
+    // The caller may legitimately invoke two different closed graphs.
+    // Do not assume purity of any sibling whose callbacks failed the proof.
+    for i in 0..arity(c,graphs) {
+        let graph = child(c,graphs,i)
+        if number(c,"plan.graph.safe:"+int_to_text(graph)) != 0 && planLocalSites(c,graph) {
             mark(c,"v2.graph:"+int_to_text(graph),1)
             anySite = true
         }
-        mark(c,"ll.size",start)
-        mark(c,"ll.id",rid)
     }
     return anySite
 }

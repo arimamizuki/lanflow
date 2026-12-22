@@ -1,0 +1,48 @@
+// V2 has three independent concepts: physical byte size, loop item count,
+// and immutable scalar captures. None is inferred from a filename or layout.
+fn sample(raw: Bytes, i: Int32) -> Int32 {
+    return bytes_at(raw,i*2+1)
+}
+stage feed(dst: Channel<Int32>,raw: Bytes,n: Int32,bias: Int32) capacity 2 effects {concurrency} {
+    for i in 0..n {
+        let b = sample(raw,i)
+        send(dst,b+bias)
+    }
+}
+stage relay(src: Channel<Int32>,dst: Channel<Int32>,n: Int32,bias: Int32) capacity 3 effects {concurrency} {
+    for i in 0..n {
+        let x = recv(src)
+        send(dst,x*3-bias)
+    }
+    close(dst)
+}
+stage tally(src: Channel<Int32>,n: Int32,bias: Int32,total: Atomic<Int32>,count: Atomic<Int32>) capacity 1 effects {concurrency} {
+    var acc: Int32 = 0
+    var hits: Int32 = 0
+    for i in 0..n {
+        let x: Int32 = recv(src)
+        acc = acc+x
+        if x >= bias { hits = hits+1 }
+    }
+    atomic_store(total,acc)
+    atomic_store(count,hits)
+}
+pipeline fold { feed -> relay
+                relay -> tally }
+fn measure(raw: Bytes,n: Int32,k: Int32) -> Int32 effects {io,concurrency} {
+    let total = atomic(0)
+    let hits = atomic(0)
+    fold(raw,n,k,n,k,n,k,total,hits)
+    print(atomic_load(hits))
+    return atomic_load(total)
+}
+fn main() -> Int32 effects {io,concurrency} {
+    let args = program_args()
+    if len(args) < 1 { return 2 }
+    let bytes = bytes_from_text(args[0])
+    let n = bytes_len(bytes)
+    print(measure(bytes,n+2,7))
+    print(measure(bytes,0-n-1,31))
+    print(measure(bytes,n+1,2))
+    return 0
+}

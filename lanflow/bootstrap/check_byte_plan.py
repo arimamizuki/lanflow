@@ -78,18 +78,32 @@ def main():
                     r1=run([planned,*argv],w);r2=run([native,*argv],w)
                     assert r1.returncode!=0 and (r1.returncode,r1.stdout,r1.stderr)==(r2.returncode,r2.stdout,r2.stderr),(name,argv,r1,r2)
             print(name,"matches regular LLVM at O0/O3")
+        # Six R7 denials are now safe in the independent v2 contract. Check
+        # their result against both native threads and a bytes_at(-1) oracle;
+        # never drop an old negative without a stronger positive assertion.
+        upgrades = {"source_index_plus","source_index_stride","source_second_observation",
+                    "alias_extent","call_twice","compute_count"}
         for name,src in negatives():
             ordinary=emit(src,"--emit-llvm")
+            if name in upgrades:
+                planned=emit(src,"--emit-pipeline-plan")
+                assert b"call i32 @lf_plan_run_v2(" in planned and emit(src,"--probe-pipeline-plan")==planned
+                for lv in ("0","3"):
+                    pexe=link(planned,"plan",lv); nexe=link(ordinary,"normal",lv)
+                    for data in ("","A","abcde","0123456789"*17):
+                        raw=data.encode()
+                        def byte(i): return raw[i] if 0<=i<len(raw) else -1
+                        amount=len(raw)+(name=="compute_count")
+                        val=sum(6*byte(i) if name=="source_second_observation" else
+                                3*(1+byte(i+1 if name=="source_index_plus" else i*2 if name=="source_index_stride" else i))
+                                for i in range(amount))
+                        assert int(ok([pexe,data],w).strip())==int(ok([nexe,data],w).strip())==val,(name,data,lv,val)
+                print(name,"promoted to locally-proved v2 (checked oracle)")
+                continue
             bad=run([front,lf,"--emit-pipeline-plan"],w)
             assert bad.returncode!=0 and b"unsupported experimental pipeline plan" in bad.stdout and b"define " not in bad.stdout,(name,bad.stdout[:260])
             probe=run([front,lf,"--probe-pipeline-plan"],w)
             assert (probe.returncode,probe.stdout)==(3,b""),(name,probe.returncode,probe.stdout[:256])
-            if name=="source_index_plus":
-                for lv in ("0","3"):
-                    # bytes_at returns -1 for the last out-of-bounds read;
-                    # it does not trap like an ordinary array subscript.
-                    exe=link(ordinary,"normal",lv)
-                    assert int(ok([exe,"A"],w).strip())==0
             print(name,"refused")
         lf.write_text("fn main() -> Int32 { return missing }")
         probe=run([front,lf,"--probe-pipeline-plan"],w)
