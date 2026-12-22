@@ -141,6 +141,12 @@ fn planLocalBlock(c:Checker,blk:Int32,graph:Int32,env:Map<Text,Text>,work:Map<In
             if tag(c,call)=="CallExpr" && inputNamed(c,child(c,call,1),atom(c,graph,1)) {
                 if !planLocalInvoke(c,graph,child(c,call,2),m,sites) {return false}
                 m["hasGraph"]="yes"
+            } else if tag(c,call)=="CallExpr" && tag(c,child(c,call,1))=="NameExpr" && number(c,"pipeline:"+atom(c,child(c,call,1),1))!=0 {
+                let other=number(c,"pipeline:"+atom(c,child(c,call,1),1))
+                if number(c,"plan.graph.safe:"+int_to_text(other))==0 {return false}
+                var ignore=Map{0:0}
+                if !planLocalInvoke(c,other,child(c,call,2),m,ignore) {return false}
+                m["hasGraph"]="yes"
             } else if !inputOp(c,call,"print",1) || !planLocalExpr(c,child(c,child(c,call,2),0),m) {return false}
         } else {return false}
         s=sibling(c,s)
@@ -164,7 +170,12 @@ fn planOwnerCandidate(c:Checker,decl:Int32,graph:Int32,sites:Map<Int32,Int32>)->
     return planLocalBlock(c,child(c,decl,4),graph,env,sites) && map_contains(env,"hasGraph")
 }
 fn planLocalSites(c:Checker,graph:Int32)->Bool {
-    if graph==0 || arity(c,child(c,1,10))!=1 || intrinsic(atom(c,graph,1))!="" {return false}
+    if graph==0 {return false}
+    let graphs=child(c,1,10)
+    for i in 0..arity(c,graphs) {
+        let gname=atom(c,child(c,graphs,i),1)
+        if intrinsic(gname)!="" || number(c,"fn:"+gname)!=0 {return false}
+    }
     // Native direct calls can resolve an identically named user function
     // before an intrinsic. Never use a builtin proof across these overrides.
     let fs=child(c,1,1)
