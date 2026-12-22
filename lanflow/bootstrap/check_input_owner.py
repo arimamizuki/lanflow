@@ -57,6 +57,11 @@ def main():
         d=Path(wd);p=d/"case.lf";ir=d/"case.ll";exe=d/("a.exe" if os.name=="nt" else "a")
         for key,code in {**POS,**NEG}.items():
             p.write_bytes(code.encode())
+            # The original proof-only harness tests v1. In production v2
+            # four formerly ineligible graphs have a stronger *different*
+            # proof; exercise them versus default instead of removing tests.
+            upgraded=not a.proof_only and key in ("different_extent","twice","two_results","unknown_helper")
+            denied=key in NEG and not upgraded
             ordinary=run([a.front,p,"--emit-llvm","--locations"])
             assert not ordinary.returncode,(key,ordinary.stdout[:300],ordinary.stderr[:200])
             mode="--emit-pipeline-plan"
@@ -64,29 +69,34 @@ def main():
             if a.plan_driver and not a.proof_only:
                 packed=d/("owner-"+key+".ll")
                 native=run([a.plan_driver,p,"emit-llvm","--pipeline-plan","-o",packed])
-                if key in NEG: assert native.returncode!=0,key
+                if denied: assert native.returncode!=0,key
                 else:
                     assert not native.returncode,(key,native.stderr)
                     assert packed.read_bytes().splitlines()==exp.stdout.splitlines(),key
-            if key in NEG:
+            if denied:
                 assert exp.returncode!=0,(key,exp.stdout[:200])
                 print("deny",key,flush=True);continue
             assert not exp.returncode,(key,exp.stdout[:300],exp.stderr[:200])
             if a.proof_only:
                 assert exp.stdout.strip()==b"accepted",key
                 print("prove",key,flush=True);continue
-            assert b"lf_plan_run_bytes" in exp.stdout
+            assert (b"lf_plan_run_v2" if upgraded else b"lf_plan_run_bytes") in exp.stdout
             data=d/"dyn.bin";data.write_bytes(bytes([65,10,66,67,68]))
             # Empty, interior NUL, offset slice, UTF-8 command line, usage and
             # missing files must observe the real main's output and status.
             empty=d/"empty";empty.write_bytes(b""); nul=d/"embedded-nul.txt";nul.write_bytes(b"A\0B")
-            calls=[[],["AZ"],[""]] if key in ("cli","return") else [[],[data],[empty],[d/"missing"],[nul]]
+            kind="cli" if upgraded else key
+            calls=[[],["AZ"],[""]] if kind in ("cli","return") else [[],[data],[empty],[d/"missing"],[nul]]
             expected=({"file":[(2,b"need path"),(0,b"281"),(0,b"0"),None,None],
                        "slice":[(2,b"need path"),(0,b"146"),(0,b"0"),None,None],
                        "cli":[(2,b"need path"),(0,b"157"),(0,b"0")],
-                       "return":[(2,b"need path"),(157,b""),(0,b"")]})[key]
-            if key=="cli":
+                       "return":[(2,b"need path"),(157,b""),(0,b"")]})[kind]
+            if kind=="cli":
                 calls.append(["é"]);expected.append((0,b"366"))
+            if key=="different_extent":
+                # count = len(other) == 1; access uses the real raw backing,
+                # whose length can be zero (-1+1=0), or high-bit UTF-8.
+                expected=[(2,b"need path"),(0,b"66"),(0,b"0"),(0,b"196")]
             rawrun=run([a.fallback,p,"emit-llvm","-o",ir]);assert not rawrun.returncode,(key,rawrun.stderr)
             baseline=ir.read_bytes()
             for opt in ["-O0","-O3"]:
