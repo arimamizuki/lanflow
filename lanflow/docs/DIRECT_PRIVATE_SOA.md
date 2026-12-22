@@ -1,4 +1,6 @@
-# Private scalar columns for local record arrays
+# Private scalar columns for local record arrays (R5)
+
+For the subsequent row value and nested-field extension, see [R6 private record arrays](DIRECT_PRIVATE_SOA_R6.md). The original R5 constraints follow.
 
 A fixed nonempty array literal of immediate record literals may get a private
 column representation when the checked element type is a single nominal record

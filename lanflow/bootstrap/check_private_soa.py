@@ -33,7 +33,7 @@ fn add()->Int32{ let a=[Row{value:20},Row{value:22}] return a[0].value+a[1].valu
 fn main()->Int32{print(add()) return 0}""",8),
 "shadow": (prog("let a=[R{x:42,y:1}] print(a[0].x)"),-1),
 "alias": (prog("var b=a b[0].x=42 print(a[0].x)"),0),
-"rowsnapshot": (prog("let old=a[0] a[0].x=2 print(old.x+2)"),0),
+"rowsnapshot": (prog("let old=a[0] a[0].x=2 print(old.x+2)"),16),
 "rebind": (prog("a=[R{x:42,y:1}] print(a[0].x)"),0),
 "captured": (prog("let f=fn()->Int32{return a[0].x+2} print(f())"),0),
 "borrow": (P+"fn read(a:&Array<R>)->Int32 {return (*a)[0].x+2} fn main()->Int32{"+SIMPLE+" print(read(&a)) return 0}",0),
@@ -58,7 +58,8 @@ def main():
             assert (marker in text)==bool(size),name
             if size:
                 assert f"call ptr @lf_alloc(i64 {size})".encode() in text,name
-                assert not re.search(rb"call ptr @lf_(?:array|record)\(i32 [0-9]+\)",text.split(b"define private")[0]),name
+                group = rb"array" if name=="rowsnapshot" else rb"(?:array|record)"
+                assert not re.search(rb"call ptr @lf_"+group+rb"\(i32 [0-9]+\)",text.split(b"define private")[0]),name
             subprocess.run([verify,ir],check=True,timeout=60)
             r=subprocess.run([front,src,"--emit-c","--locations"],capture_output=True,timeout=60)
             assert not r.returncode,(name,r.stdout[:256]); c.write_bytes(r.stdout)
