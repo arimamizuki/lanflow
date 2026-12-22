@@ -14,6 +14,11 @@ static BV producer(BV f,BV ignored){
     for(int i=1;i<=ITEMS;i++)b_send(f.items[1],bi(i+f.items[2].i));
     b_close(f.items[1]);return bi(0);
 }
+static BV half_producer(BV f,BV ignored){
+    (void)ignored;
+    for(int i=1;i<=ITEMS/2;i++)b_send(f.items[1],bi(i+f.items[2].i));
+    return bi(0);
+}
 static BV plain(BV f,BV ignored){
     (void)ignored;
     BV v;
@@ -43,16 +48,24 @@ int main(void){
     b_native_unlock(&((BChannel*)a.ptr)->mu);
     if(!independent_done || b_await(t).i || b_recv(b).i!=17)return 1;
     b_status(bi(0));b_finish();
-    for(int cycle=0;cycle<6;cycle++){
+    for(int cycle=0;cycle<12;cycle++){
         for(int i=0;i<TOTAL;i++)atomic_store(&seen[i],0);
         a=b_channel(bi(cycle%3));b=b_channel(bi((cycle+1)%3));
         /* Opposite order + duplicates exercise canonicalization. Plain
            consumers race each selector for the same offers during close. */
-        BV tasks[6];
+        BV tasks[8];
         tasks[0]=launch2(selector,a,b);tasks[1]=launch2(selector,b,a);
         tasks[2]=launch2(plain,a,bi(0));tasks[3]=launch2(plain,b,bi(0));
-        tasks[4]=launch2(producer,a,bi(0));tasks[5]=launch2(producer,b,bi(ITEMS));
-        for(int i=0;i<6;i++)if(b_await(tasks[i]).i)return 2;
+        if(cycle<6){
+            tasks[4]=launch2(producer,a,bi(0));tasks[5]=launch2(producer,b,bi(ITEMS));
+            for(int i=4;i<6;i++)if(b_await(tasks[i]).i)return 2;
+        }else{
+            for(int i=0;i<4;i++)
+                tasks[4+i]=launch2(half_producer,i<2?a:b,bi(i*(ITEMS/2)));
+            for(int i=4;i<8;i++)if(b_await(tasks[i]).i)return 2;
+            b_close(a);b_close(b);
+        }
+        for(int i=0;i<4;i++)if(b_await(tasks[i]).i)return 2;
         for(int i=0;i<TOTAL;i++)if(atomic_load(&seen[i])!=1)return 3;
         if(atomic_load(&bad) || ((BChannel*)a.ptr)->observers ||
            ((BChannel*)b.ptr)->observers || b_observers.n)return 4;

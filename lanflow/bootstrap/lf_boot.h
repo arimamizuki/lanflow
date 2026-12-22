@@ -22,7 +22,25 @@
 typedef SRWLOCK BMutex;
 static inline int b_mutex_init(BMutex *m){InitializeSRWLock(m);return 0;}
 static inline void b_mutex_free(BMutex *m){(void)m;}
-static inline void b_native_lock(BMutex *m){AcquireSRWLockExclusive(m);}
+/* A queue mutex protects short state transitions. Give a concurrently
+   running owner a bounded opportunity to release it, then block normally.
+   Cache the process-affinity hint on first contention per calling thread.
+   A later affinity change affects the hint only, never lock semantics.
+   Condition-variable waits for full/empty queues do not spin. */
+static inline void b_native_lock(BMutex *m){
+    if(TryAcquireSRWLockExclusive(m))return;
+    static _Thread_local int can_spin;
+    if(!can_spin){
+        DWORD_PTR process_mask=0,system_mask=0;
+        int ok=GetProcessAffinityMask(GetCurrentProcess(),&process_mask,&system_mask);
+        can_spin=ok && (process_mask&(process_mask-1)) ? 1 : -1;
+    }
+    if(can_spin>0)for(int i=0;i<63;i++){
+        YieldProcessor();
+        if(TryAcquireSRWLockExclusive(m))return;
+    }
+    AcquireSRWLockExclusive(m);
+}
 static inline void b_native_unlock(BMutex *m){ReleaseSRWLockExclusive(m);}
 typedef HANDLE BThread;
 static SRWLOCK b_mu=SRWLOCK_INIT;

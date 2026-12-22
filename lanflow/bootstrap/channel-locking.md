@@ -46,3 +46,15 @@ locking probe tests independently progressing channels, crossed and repeated
 cases, competing plain receivers, buffered/rendezvous channels, close, exact
 once delivery, and clean teardown. The existing notification and cancellation
 probes remain enabled.
+
+On Windows, queue-lock acquisition tries the SRW lock for a bounded number
+of processor pauses before falling back to the same blocking acquire. This
+is not a retry loop on channel readiness: a full/empty channel still parks
+on its condition variable. No thread waits indefinitely in the spin loop;
+no lock order, queue operation, condition registration or release changes.
+On first contention, a thread checks whether its process affinity mask
+permits at least two logical processors. It skips speculative retries if
+not, or if the query fails. A later affinity change cannot affect
+correctness. Under oversubscription, retries may still cost CPU. POSIX keeps
+the existing pthread acquisition. The overlap stress also runs two producers
+per queue together with multiple ordinary and selecting receivers.
