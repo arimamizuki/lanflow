@@ -30,10 +30,10 @@ static BV launch1(BV (*fn)(BV,BV),BV q){
 static int registered(BV h,unsigned writers,unsigned readers,unsigned observers) {
     BChannel *q=h.ptr;
     for(int i=0;i<5000;i++){
-        b_lock();
+        b_native_lock(&q->mu);b_lock();
         int yes=(q->waits?q->waits->send.n:0)==writers &&
                 (q->waits?q->waits->recv.n:0)==readers && b_observers.n==observers;
-        b_unlock();
+        b_unlock();b_native_unlock(&q->mu);
         if(yes)return 1;
         b_sleep_ms(bi(1));
     }
@@ -63,7 +63,7 @@ int main(void) {
         b_close(r);
         for(int i=0;i<3;i++)if(b_await(tasks[i]).i!=0)return 7;
         b_status(bi(0));b_finish();
-        if(b_channel_waits || b_blocks || b_observers.n)return 8;
+        if(b_channels || b_blocks || b_observers.n)return 8;
     }
     /* Selecting the same channel twice and another channel once must
        register all dependencies, then remove them before returning. */
@@ -72,9 +72,10 @@ int main(void) {
         BV f=b_closure(select2,2);f.items[1]=one;f.items[2]=two;
         BV task=b_launch(f);
         if(!registered(one,0,0,1))return 9;
-        b_lock();
+        BChannel *qs[]={one.ptr,two.ptr};qsort(qs,2,sizeof(*qs),b_queue_order);
+        b_queue_set_lock(qs,2);
         int valid=((BChannel *)one.ptr)->observers==2 && ((BChannel *)two.ptr)->observers==1;
-        b_unlock();
+        b_queue_set_unlock(qs,2);
         if(!valid)return 10;
         b_close(one);
         if(!closeOnly)b_send(two,bi(53));
