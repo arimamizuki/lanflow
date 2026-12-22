@@ -1888,6 +1888,34 @@ fn llMentionsSnapshot(c: Checker, n: Int32, name: Text) -> Bool {
     }
     return false
 }
+// Find the unique indexed argument that produces this value without escaping
+// through the callee. This is a proof on the checked declaration, never a
+// name-based intrinsic. Keep the real call and all argument evaluations.
+fn llForwardedSnapshot(g: LL, expr: Int32) -> Int32 {
+    let c = g.c
+    if tag(c,expr) == "IndexExpr" { return expr }
+    if tag(c,expr) != "CallExpr" { return 0 }
+    let callee = child(c,expr,1)
+    if tag(c,callee) != "NameExpr" || baseType(concrete(g.work,callee)) == "Fn" { return 0 }
+    let name = atom(c,callee,1)
+    let fnId = number(c,"fn:"+name)
+    if fnId == 0 || tag(c,fnId) != "FunctionDecl" || atom(c,fnId,8) == "true" || number(c,"pipeline:"+name) != 0 { return 0 }
+    let block = child(c,child(c,fnId,4),1)
+    if arity(c,block) != 1 { return 0 }
+    let cmd = child(c,block,0)
+    let ret = child(c,cmd,1)
+    if tag(c,cmd) != "ReturnStmt" || tag(c,ret) != "NameExpr" { return 0 }
+    let params = child(c,fnId,2)
+    let args = child(c,expr,2)
+    if arity(c,args) != arity(c,params) { return 0 }
+    for i in 0..arity(c,params) {
+        if atom(c,child(c,params,i),1) == atom(c,ret,1) {
+            let arg = child(c,args,i)
+            if tag(c,arg) == "IndexExpr" && concrete(g.work,arg) == concrete(g.work,expr) && baseType(concrete(g.work,child(c,arg,1))) == "Array" { return arg }
+        }
+    }
+    return 0
+}
 // A projected field points into the immutable record's arena-owned payload.
 // The descriptor itself must stay in the arena if it can be passed, returned,
 // captured or borrowed. Reject uncertain uses including implicit receivers.
@@ -1929,8 +1957,9 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             // A replacement of xs[i] must not change the earlier value.
             // A scoped, field-only binding can keep its descriptor on the stack.
             let oldSnapshot = number(c,"ll.local.snapshot")
-            if number(c,"ll.snapshot.entry") != 0 && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
-                mark(c,"ll.local.snapshot",d)
+            if number(c,"ll.snapshot.entry") != 0 && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) {
+                let origin = llForwardedSnapshot(g,d)
+                if origin != 0 && llOnlyFields(c,block,name) { mark(c,"ll.local.snapshot",origin) }
             }
             // Resolve the RHS before binding a same-named local (shadowing).
             var shape = 0
