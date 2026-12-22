@@ -79,9 +79,23 @@ fn llFloatConst(word: Text) -> Text {
     }
     return word + ".0"
 }
+// A module owns its immutable literal descriptors. A BV is at least 16 bytes
+// with kind/len at 0/4 and the pointer at 8 (llvm_runtime.c validates this ABI).
+// The spare word keeps a full 16 bytes readable even on a 32-bit pointer target;
+// typed pointer initializers preserve relocation and native byte order.
+fn llConstLine(g: LL, code: Text) -> Unit {
+    let id = number(g.c,"ll.globals")+1
+    var lines = g.lines
+    lines[-id] = code
+    mark(g.c,"ll.globals",id)
+}
+fn llConstObject(g: LL, sym: Text, kind: Int32, size: Int32, data: Text) -> Unit {
+    llConstLine(g,sym+" = private constant { i32, i32, ptr, i32 } { i32 "+int_to_text(kind)+", i32 "+int_to_text(size)+", ptr "+data+", i32 0 }, align 8")
+}
 fn llString(g: LL, word: Text) -> Text {
     mark(g.c,"ll.runtime",1)
     let c = g.c
+    if number(c,"ll.core") != 0 && number(c,"ll.messages") == 0 { return reject(c,"stdlib: unexpected literal in leaf module") }
     let key = "ll.literal:"+word
     if fact(c,key) == "" {
         let digits = "0123456789ABCDEF"
@@ -111,13 +125,12 @@ fn llString(g: LL, word: Text) -> Text {
         body = body + text_slice(word,begin,i)
         let id = number(c,"ll.globals")+1
         let symbol = "@str"+int_to_text(id)
-        var lines = g.lines
-        lines[-id] = symbol+" = private constant ["+int_to_text(size)+" x i8] c\""+body+"\\00\""
-        mark(c,"ll.globals",id)
-        save(c,key,symbol)
-        save(c,key+":len",int_to_text(size-1))
+        llConstLine(g,symbol+" = private constant ["+int_to_text(size)+" x i8] c\""+body+"\\00\"")
+        let value = symbol+".bv"
+        llConstObject(g,value,2,size-1,symbol)
+        save(c,key,value)
     }
-    return llReg(g,"call ptr @lf_text(ptr "+fact(c,key)+", i32 "+fact(c,key+":len")+")")
+    return fact(c,key)
 }
 // Keep ordinary locals in SSA. Address-taken bindings need stable storage.
 fn llCell(g: LL, name: Text, id: Int32, ty: Text, val: Text) -> Unit {
@@ -850,6 +863,19 @@ fn llVariant(g: LL, callee: Int32, args: Int32) -> Text {
     let variant = fieldIndex(c,child(c,decl,2),atom(c,callee,2))
     var count = 0
     if args != 0 { count = arity(c,args) }
+    if count == 0 {
+        if number(c,"ll.core") != 0 && number(c,"ll.messages") == 0 { return reject(c,"stdlib: unexpected literal in leaf module") }
+        // No payload means there is no mutable source-level field. Borrowed
+        // bindings have their own cell; assignment replaces the cell value.
+        let sym = "@lf.enum."+int_to_text(decl)+"."+int_to_text(variant)
+        if number(c,sym) == 0 {
+            let data = sym+".code"
+            llConstLine(g,data+" = private constant { i32, i32, i32, i32 } { i32 0, i32 0, i32 "+int_to_text(variant)+", i32 0 }, align 8")
+            llConstObject(g,sym,4,1,data)
+            mark(c,sym,1)
+        }
+        return sym
+    }
     let obj = llReg(g,"call ptr @lf_record(i32 "+int_to_text(count+1)+")")
     let code = llBox(g,"i32",int_to_text(variant))
     llLine(g,"  call void @lf_init(ptr "+obj+", i32 0, ptr "+code+")")
