@@ -49,7 +49,7 @@ fn usage(msg: Text) -> Int32 {
     driver_note(msg)
     driver_note("usage: lanflow-native <file.lf|dir> [check|emit-llvm|emit-stdlib|build|run|test] [-o file] [--opt 0..3] [--release] [--clang path] [--verbose] [-- args...]")
     driver_note("       lanflow-native pkg <lock|check> [dir] [--locked]")
-    driver_note("       build options: --pipeline-plan | --pipeline-auto; --lto --offline --locked --cache --cache-dir dir --runtime file --c-src file -l name")
+    driver_note("       build options: --pipeline-plan | --pipeline-auto [--pipeline-schedule serial|parallel]; --lto --offline --locked --cache --cache-dir dir --runtime file --c-src file -l name")
     return 2
 }
 fn parseDriver(d: Driver) -> Int32 {
@@ -68,6 +68,12 @@ fn parseDriver(d: Driver) -> Int32 {
         if a == "--" { return i }
         if a == "--via-llvm" || a == "--verbose" || a == "--release" || a == "--offline" || a == "--locked" || a == "--lto" || a == "--pipeline-plan" || a == "--pipeline-auto" || a == "--locations" {
             f[a] = "1"
+        } else if a == "--pipeline-schedule" {
+            if map_contains(f,a) || i == len(d.args) { return -1 }
+            let schedule = d.args[i]
+            if schedule != "serial" && schedule != "parallel" { return -1 }
+            f[a] = schedule
+            i = i+1
         } else if a == "--cache" {
             if f["--cache-dir"] == "" { f["--cache-dir"] = ".lanflow-cache" }
         } else if a == "--c-src" || a == "-l" || a == "--lib" {
@@ -119,18 +125,26 @@ fn generate(d: Driver, temp: Text) -> Int32 {
     let ir = temp+"/app.ll"
     var mode = "--emit-llvm"
     if d.flags["cmd"] == "emit-stdlib" { mode = "--emit-stdlib" }
-    if map_contains(d.flags,"--pipeline-plan") { mode = "--emit-pipeline-plan" }
-    if map_contains(d.flags,"--pipeline-auto") { mode = "--probe-pipeline-plan" }
+    let probe = map_contains(d.flags,"--pipeline-auto")
+    var plan = probe || map_contains(d.flags,"--pipeline-plan")
+    if plan {
+        if d.flags["--pipeline-schedule"] == "parallel" {
+            if probe { mode = "--probe-parallel-pipeline-plan" } else { mode = "--emit-parallel-pipeline-plan" }
+        } else {
+            if probe { mode = "--probe-pipeline-plan" } else { mode = "--emit-pipeline-plan" }
+        }
+    }
     var status = front(d,mode,ir)
     // Only a checked, unsupported plan yields 3 in the probe protocol.
     // Use a fresh compiler process and overwrite the private IR on fallback.
-    if mode == "--probe-pipeline-plan" && status == 3 {
+    if probe && status == 3 {
+        plan = false
         if map_contains(d.flags,"--verbose") { driver_note("pipeline auto: unsupported; using ordinary threads") }
         mode = "--emit-llvm"
         status = front(d,mode,ir)
     }
     if status != 0 { return status }
-    if mode == "--emit-pipeline-plan" || mode == "--probe-pipeline-plan" {
+    if plan {
         var flags = d.flags
         flags["plan-accepted"] = "1"
         // The step callback ABI uses LLVM types not understood by verify-ssa.
@@ -264,6 +278,9 @@ fn main() -> Int32 effects {io, ffi} {
     if flags["cmd"] == "" { flags["cmd"] = "check" }
     let cmd = flags["cmd"]
     let native = cmd == "build" || cmd == "run" || cmd == "test"
+    if map_contains(flags,"--pipeline-schedule") && !map_contains(flags,"--pipeline-plan") && !map_contains(flags,"--pipeline-auto") {
+        return usage("--pipeline-schedule requires --pipeline-plan or --pipeline-auto")
+    }
     if !native && (len(d.link) > 1 || map_contains(flags,"--runtime")) { return usage("unexpected link options") }
     if map_contains(flags,"--pipeline-plan") || map_contains(flags,"--pipeline-auto") {
         if map_contains(flags,"--pipeline-plan") && map_contains(flags,"--pipeline-auto") { return usage("choose one pipeline mode") }

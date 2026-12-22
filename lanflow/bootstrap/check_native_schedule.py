@@ -1,0 +1,139 @@
+"""Prove native scheduling contracts through emitted IR, actual linker inputs and final programs.
+
+Not a timing gate. No replacements for the frontend, verifier, linker, or runtime.
+"""
+import argparse
+import contextlib
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+HERE=Path(__file__).resolve().parent
+EXT=".exe" if os.name=="nt" else ""
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run(cmd, cwd, status=0):
+    cmd=list(map(str,cmd))
+    r=subprocess.run(cmd,cwd=cwd,capture_output=True,timeout=90)
+    if r.returncode!=status:
+        raise RuntimeError(f"{cmd}: expected status {status}, got {r.returncode}; "
+                           f"stdout={r.stdout[:300]!r}, stderr={r.stderr[-1400:]!r}")
+    return r.stdout.replace(b"\r\n",b"\n"),r.stderr.decode(errors="replace").splitlines()
+
+
+@contextlib.contextmanager
+def one_cpu():
+    # Only this test process and its children. Never change the machine default.
+    if os.name=="nt":
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        h=ctypes.c_void_p(-1)
+        mask,system=ctypes.c_size_t(),ctypes.c_size_t()
+        if not kernel.GetProcessAffinityMask(h,ctypes.byref(mask),ctypes.byref(system)) or not mask.value:
+            raise OSError("cannot read process affinity")
+        chosen=mask.value & -mask.value
+        if not kernel.SetProcessAffinityMask(h,ctypes.c_size_t(chosen)): raise OSError("cannot set affinity")
+        try: yield chosen.bit_length()-1
+        finally:
+            if not kernel.SetProcessAffinityMask(h,mask): raise OSError("cannot restore affinity")
+    else:
+        old=os.sched_getaffinity(0)
+        chosen=min(old)
+        os.sched_setaffinity(0,{chosen})
+        try: yield chosen
+        finally: os.sched_setaffinity(0,old)
+
+
+def host_calls(ir):
+    return {name:len(re.findall(rb"\bcall i32 @"+symbol+rb"\(",ir)) for name,symbol in (
+        ("serial",b"lf_plan_run_v2"),("parallel",b"lf_plan_run_v2_parallel"))}
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--build",required=True,type=Path)
+    p.add_argument("--clang",required=True)
+    p.add_argument("--lto",action="store_true")
+    p.add_argument("--json",type=Path)
+    args=p.parse_args()
+    b=args.build.resolve(strict=True);driver=b/("lanflow-native"+EXT)
+    products=[driver,b/("lanflow-front"+EXT),b/("verify-ssa"+EXT),b/"llvm_runtime.o",b/"plan_runtime.o"]
+    if args.lto: products += [b/"runtime-lto-toolchain.txt",b/"llvm_runtime.bc",b/"plan_runtime.bc"]
+    report={"artifacts":{x.name:digest(x) for x in products},"sources":{},"builds":[],"ir":{},
+            "clang":run([args.clang,"--version"],b)[0].decode().splitlines()[0],
+            "target":run([args.clang,"-dumpmachine"],b)[0].decode().strip()}
+    with tempfile.TemporaryDirectory(prefix="lf-native-schedule-") as tmp:
+        root=Path(tmp); exe=root/("tested"+EXT); ir=root/"module.ll"
+        mixed=HERE/"experimental_mixed_cli.lf"; legacy=HERE/"experimental_plan.lf"
+        for f in (mixed,legacy): report["sources"][f.name]=digest(f)
+        def cli(src,cmd,*opts,status=0):
+            return run([driver,src,cmd,"--clang",args.clang,"--locations","--verbose",*opts],root,status)
+        ordinary=[]; old=["--pipeline-plan"]
+        serial=old+["--pipeline-schedule","serial"]; forced=old+["--pipeline-schedule","parallel"]
+        auto=["--pipeline-auto","--pipeline-schedule","parallel"]
+        modules={}
+        for label,flags,s,pn in [("ordinary",ordinary,0,0),("old",old,1,0),("serial",serial,1,0),
+                                 ("parallel",forced,0,1),("parallel-auto",auto,0,1)]:
+            cli(mixed,"emit-llvm",*flags,"-o",ir)
+            data=ir.read_bytes();modules[label]=data
+            assert host_calls(data)=={"serial":s,"parallel":pn},(label,host_calls(data))
+            report["ir"][label]=digest(ir)
+        assert modules["serial"]==modules["old"] and modules["parallel-auto"]==modules["parallel"]
+        foo=root/"file.txt"; foo.write_bytes("ab水".encode())
+        value=sum((x+1)*3 for x in foo.read_bytes())
+        expected=b"before\n"+4*(str(value).encode()+b"\n")+b"after\n"
+        variants=[("serial",serial),("parallel",forced),("parallel-auto",auto)]
+        for label,flags in variants:
+            for opt,lto in ([("0",False),("3",False)]+([("3",True)] if args.lto else [])):
+                _,log=cli(mixed,"build",*flags,"--opt",opt,*(["--lto"] if lto else []),"-o",exe)
+                argv=[x[6:] for x in log if x.startswith("argv: ")]
+                mode={"serial":"--emit-pipeline-plan","parallel":"--emit-parallel-pipeline-plan",
+                      "parallel-auto":"--probe-parallel-pipeline-plan"}[label]
+                suf=".bc" if lto else ".o"
+                inputs=[Path(x).name for x in argv]
+                assert mode in argv and "plan_runtime"+suf in inputs and "llvm_runtime"+suf in inputs
+                assert ("-flto=full" in argv)==lto and "-O"+opt in argv
+                assert run([exe,foo],root,11)[0]==expected
+                assert run([exe],root,7)[0]==b"usage\n"
+                with one_cpu() as cpu:
+                    assert run([exe,foo],root,11)[0]==expected
+                report["builds"].append({"mode":label,"opt":opt,"lto":lto,"cpu_pinned":cpu,
+                                         "exe_sha256":digest(exe),"linked":inputs})
+        # A legacy plan may succeed in serial mode but must not pretend to be
+        # parallel. Auto falls back to ordinary LLVM on eligibility status 3 only.
+        cli(legacy,"emit-llvm","-o",ir)
+        plain=ir.read_bytes()
+        cli(legacy,"emit-llvm",*old,"-o",ir)
+        assert b"call i32 @lf_plan_run(" in ir.read_bytes()
+        _,err=cli(legacy,"emit-llvm",*auto,"-o",ir)
+        assert ir.read_bytes()==plain and any("unsupported; using ordinary threads" in x for x in err)
+        exe.write_bytes(b"old artifact")
+        cli(legacy,"build",*forced,"-o",exe,status=1)
+        assert exe.read_bytes()==b"old artifact"
+        _,logs=cli(legacy,"build",*auto,"-o",exe)
+        assert not any(x.startswith("argv: ") and Path(x[6:]).name.startswith("plan_runtime.") for x in logs)
+        run([exe],root,476 if EXT else 476%256)
+        for bad in (["--pipeline-schedule","parallel"], old+["--pipeline-schedule","guess"],
+                    forced+["--pipeline-schedule","serial"],forced+["--cache"],old+["--pipeline-auto"],
+                    old+["--pipeline-schedule"]):
+            cli(mixed,"run",*bad,status=2)
+        cli(mixed,"run",*forced,"--opt","0","--lto",status=2)
+        invalid=root/"invalid.lf";invalid.write_text("fn main() -> Int32 { return false }")
+        _,bad=cli(invalid,"run",*auto,status=1)
+        assert any("line=1" in x for x in bad) and not any("using ordinary threads" in x for x in bad)
+        invalid.write_text("fn main() -> Int32 { print(99) return 3 }")
+        assert cli(invalid,"run",*auto,status=3)[0]==b"99\n"
+        assert not list(root.glob(".lf-tmp-*"))
+    if args.json: args.json.write_text(json.dumps(report,indent=2)+"\n",encoding="utf-8")
+    print(f"{len(report['builds'])} native schedule builds passed on default and single-CPU affinity; IR/links/diagnostics verified")
+
+
+if __name__=="__main__": main()

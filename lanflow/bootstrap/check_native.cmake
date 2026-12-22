@@ -84,6 +84,10 @@ foreach(tag IN ITEMS first second)
   probe("${tag}-validate" 0 "ok\n" "^$" "${next}/lanflow-native${ext}" "${src}/lanflow_front.lf" check)
   probe("${tag}-plan-bytes" 0 "603\n" "plan_runtime[.]o" "${next}/lanflow-native${ext}"
         "${src}/experimental_byte_plan.lf" run --opt 3 --pipeline-auto --verbose -- ABC)
+  file(WRITE "${next}/sched-input" "ABC")
+  probe("${tag}-parallel-schedule" 11 "before\n603\n603\n603\n603\nafter\n" "--emit-parallel-pipeline-plan"
+        "${next}/lanflow-native${ext}" "${src}/experimental_mixed_cli.lf" run --opt 3 --pipeline-plan
+        --pipeline-schedule parallel --verbose -- "${next}/sched-input")
   foreach(opt IN ITEMS 0 3)
     foreach(abi IN ITEMS records bytes)
       probe("${tag}-ffi-${abi}-O${opt}" 42 "" "backend: selfhost SSA -> LLVM"

@@ -101,3 +101,28 @@ checked-but-not-applicable result selects the ordinary compiler in a fresh
 process. Syntax, type, borrow, verifier, tool, link, and runtime failures never
 cause replay. Use `--verbose` to inspect selection and actual link arguments.
 A supported plan still requires the plan host; an ordinary fallback does not.
+
+### Explicit serial/parallel scheduling for proven pipeline plans
+
+For a module with a supported v2 region, run the same source and arguments:
+
+```sh
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule serial -- input
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule parallel -- input
+```
+
+A schedule requires exactly one of `--pipeline-plan` (strict) or
+`--pipeline-auto` (fallback allowed). With no schedule the driver retains the
+existing serial plan behavior; with neither option it retains ordinary threads.
+Parallel targets only certified v2 regions; legacy-only/unproved programs cannot
+be compiled as parallel plans. In auto mode, only frontend status 3 (checked,
+not supported) causes a fresh ordinary-thread compilation. It does not choose a
+schedule by workload name or estimated speed. A compiler/link failure or a
+return from the application never triggers replay. The host may use the serial
+executor if worker resources are unavailable before any callback has run.
+
+Use `emit-llvm` to distinguish actual calls to `lf_plan_run_v2` and
+`lf_plan_run_v2_parallel`; these are separate functions in the same bundled
+host object (bitcode for LTO). A symbol declaration, or presence of an object
+in a link line, does not establish how many workers actually ran. The existing
+cache, custom runtime and LTO restrictions on explicit plan modes still apply.
