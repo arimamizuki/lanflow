@@ -1501,6 +1501,7 @@ fn llPrivateEdge(c: Checker, edges: Int32, e: Int32, capWord: Text) -> Bool {
 }
 fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     let c = g.c
+    if number(c,"v2.graph:"+int_to_text(n)) != 0 && number(c,"plan.site:"+int_to_text(args)) != 0 { return v2Call(g,n,args) }
     if number(c,"ll.bytes.plan") == n {
         // The other count arguments are proven to be the very same local;
         // the entire argument list consists of immutable local names.
@@ -2925,6 +2926,15 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     }
     if number(c,"ll.bytes.plan") != 0 && !planGraph(g) {
         return planIneligible(c)
+    }
+    if number(c,"ll.v2.plan") != 0 {
+        let graphs = child(c,1,10)
+        llLine(g,"declare i32 @lf_plan_run_v2(i32,ptr,ptr,i32,ptr,i32,ptr,i32,ptr)")
+        for i in 0..arity(c,graphs) {
+            let graph = child(c,graphs,i)
+            if number(c,"v2.graph:"+int_to_text(graph)) != 0 && !v2Graph(g,graph) { return planIneligible(c) }
+        }
+        mark(c,"ll.runtime",1)
     }
     if number(c,"ll.bytes.plan") == 0 {
         let stages = child(c,1,9)

@@ -10,6 +10,9 @@ import frontend.llvm
 import frontend.stage_steps
 import frontend.plan_input
 import frontend.pipeline_plan
+import frontend.plan_pure
+import frontend.plan_local
+import frontend.local_plan_emit
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
     if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--deps|--emit-c|--emit-llvm|--emit-stage-steps|--emit-pipeline-plan|--emit-stdlib] [--locations] [--module-path <dir> ...]") return 2 }

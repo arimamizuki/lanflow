@@ -353,6 +353,18 @@ fn planModule(c: Checker) -> Int32 effects {io} {
     let graphs = child(c,1,10)
     if arity(c,graphs) == 1 && planInputMain(c,child(c,graphs,0)) {
         mark(c,"ll.bytes.plan",child(c,graphs,0))
+        let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
+        let g = LL { c:c, lines:work.lines, work:work }
+        let size = number(c,"ll.size")
+        let id = number(c,"ll.id")
+        let legacy = planGraph(g)
+        mark(c,"ll.size",size)
+        mark(c,"ll.id",id)
+        if legacy { return llProgram(c) }
+        mark(c,"ll.bytes.plan",0)
+    }
+    if v2Find(c) {
+        mark(c,"ll.v2.plan",1)
         return llProgram(c)
     }
     let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }

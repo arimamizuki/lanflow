@@ -1,0 +1,426 @@
+// Repeatable synchronous closed regions. A marked call alone is replaced; its
+// caller, effects before/after the call and all other calls use ordinary LLVM.
+// The callbacks share no mutable state except their own frame / sink results.
+// Names in the environment are SSA values, except "p:" accumulator pointers.
+fn v2Expr(g: LL, n: Int32, env: Map<Text,Text>, port: Text) -> Text {
+    let c = g.c
+    let k = tag(c,n)
+    let t = inferred(c,n)
+    if k == "NameExpr" {
+        let key = atom(c,n,1)
+        if map_contains(env,"p:"+key) && t == "Int32" { return llReg(g,"load i32, ptr "+env["p:"+key]) }
+        if map_contains(env,"v:"+key) && (t == "Int32" || t == "Bytes") { return env["v:"+key] }
+        return ""
+    }
+    if k == "IntLiteral" && t == "Int32" && llNatural(c,n) >= 0 { return int_to_text(llNatural(c,n)) }
+    if k == "BinaryExpr" {
+        let left = child(c,n,1)
+        let right = child(c,n,3)
+        if inferred(c,left) != "Int32" || inferred(c,right) != "Int32" { return "" }
+        let sign = atom(c,n,2)
+        var inst = stepOp(sign)
+        if t == "Bool" {
+            if sign == "==" { inst = "icmp eq" }
+            else if sign == "!=" { inst = "icmp ne" }
+            else if sign == "<" { inst = "icmp slt" }
+            else if sign == "<=" { inst = "icmp sle" }
+            else if sign == ">" { inst = "icmp sgt" }
+            else if sign == ">=" { inst = "icmp sge" }
+            else { return "" }
+        } else if t != "Int32" { return "" }
+        if inst == "" { return "" }
+        let x = v2Expr(g,left,env,port)
+        let y = v2Expr(g,right,env,port)
+        if x == "" || y == "" { return "" }
+        return llReg(g,inst+" i32 "+x+", "+y)
+    }
+    if k != "CallExpr" || t != "Int32" { return "" }
+    let callee = child(c,n,1)
+    let args = child(c,n,2)
+    if tag(c,callee) != "NameExpr" { return "" }
+    let name = atom(c,callee,1)
+    if map_contains(env,"seen:"+name) { return "" }
+    if port != "" && stepCall(c,n,"recv",port,1) {
+        if number(c,"v2.read") != 0 { return "" }
+        mark(c,"v2.read",1)
+        return "%word"
+    }
+    let f = number(c,"fn:"+name)
+    if f == 0 {
+        if (name != "bytes_at" && name != "bytes_len") || number(c,"pipeline:"+name) != 0 || baseType(inferred(c,callee)) == "Fn" { return "" }
+        let raw = child(c,args,0)
+        if inferred(c,raw) != "Bytes" { return "" }
+        let v = v2Expr(g,raw,env,port)
+        if v == "" { return "" }
+        if name == "bytes_len" && arity(c,args) == 1 {
+            let p = llReg(g,"getelementptr %BV, ptr "+v+", i32 0, i32 1")
+            return llReg(g,"load i32, ptr "+p)
+        }
+        if name != "bytes_at" || arity(c,args) != 2 || inferred(c,child(c,args,1)) != "Int32" { return "" }
+        let idx = v2Expr(g,child(c,args,1),env,port)
+        if idx == "" { return "" }
+        return llReg(g,"call i32 @lf_byte_at(ptr "+v+", i32 "+idx+")")
+    }
+    if !planPureFunction(c,f) || typeAt(c,f,3) != "Int32" { return "" }
+    let ps = child(c,f,2)
+    if arity(c,ps) != arity(c,args) { return "" }
+    var vals = ""
+    for j in 0..arity(c,args) {
+        let a = child(c,args,j)
+        let ty = typeAt(c,child(c,ps,j),2)
+        if (ty != "Int32" && ty != "Bytes") || inferred(c,a) != ty { return "" }
+        let v = v2Expr(g,a,env,port)
+        if v == "" { return "" }
+        vals = appendType(vals,llType(c,ty)+" "+v)
+    }
+    // Invoke the ordinary lowered function. Byte reads keep their -1
+    // out-of-bounds sentinel; we do not promise an unchecked indexing range.
+    return llReg(g,"call i32 @lf"+int_to_text(f)+"("+vals+")")
+}
+fn v2Update(g: LL, s: Int32, env: Map<Text,Text>) -> Bool {
+    let c = g.c
+    if tag(c,s) == "AssignStmt" {
+        let name = atom(c,s,1)
+        let rhs = child(c,s,2)
+        if !map_contains(env,"p:"+name) || inferred(c,rhs) != "Int32" { return false }
+        let x = v2Expr(g,rhs,env,"")
+        if x == "" { return false }
+        llLine(g,"  store i32 "+x+", ptr "+env["p:"+name])
+        return true
+    }
+    if tag(c,s) != "IfStmt" || tag(c,child(c,s,3)) == "Block" || atom(c,s,3) != "~" { return false }
+    let pred = child(c,s,1)
+    if inferred(c,pred) != "Bool" { return false }
+    let cond = v2Expr(g,pred,env,"")
+    if cond == "" { return false }
+    let lbl = "upd"+int_to_text(llId(c))
+    llLine(g,"  br i1 "+cond+", label %"+lbl+", label %"+lbl+"end")
+    llLine(g,lbl+":")
+    let seq = child(c,child(c,s,2),1)
+    for i in 0..arity(c,seq) {
+        if !v2Update(g,child(c,seq,i),env) { return false }
+    }
+    llLine(g,"  br label %"+lbl+"end")
+    llLine(g,lbl+"end:")
+    return true
+}
+fn v2Kind(c: Checker, decl: Int32, role: Int32, scalars: Int32, outputs: Int32) -> Bool {
+    let ps = child(c,decl,2)
+    let s = arity(c,ps)
+    if typeAt(c,child(c,ps,0),2) != "Channel<Int32>" { return false }
+    var first = 1
+    if role == 0 {
+        if typeAt(c,child(c,ps,1),2) != "Bytes" { return false }
+        first = 2
+    }
+    if role == 1 {
+        if typeAt(c,child(c,ps,1),2) != "Channel<Int32>" { return false }
+        first = 2
+    }
+    var last = first+scalars
+    if role == 2 { last = last+outputs }
+    if s != last { return false }
+    for i in first..first+scalars {
+        if typeAt(c,child(c,ps,i),2) != "Int32" { return false }
+    }
+    for i in first+scalars..last {
+        if typeAt(c,child(c,ps,i),2) != "Atomic<Int32>" { return false }
+    }
+    return true
+}
+fn v2LoadPart(g: LL, field: Int32) -> Text {
+    let p = llReg(g,"getelementptr { [4 x i32],ptr,ptr,ptr },ptr %f,i32 0,i32 "+int_to_text(field))
+    return llReg(g,"load ptr, ptr "+p)
+}
+fn v2Slots(g: LL, base: Text, i: Int32) -> Text {
+    return llReg(g,"getelementptr i32,ptr "+base+", i32 "+int_to_text(i))
+}
+// role: 0 source, 1 relay, 2 sink. Return 0=reject, 1=auto-close, 2=explicit close.
+fn v2Body(g: LL, decl: Int32, role: Int32, sc: Int32, out: Int32, sym: Text) -> Int32 {
+    let c = g.c
+    if !v2Kind(c,decl,role,sc,out) { return 0 }
+    let ps = child(c,decl,2)
+    let seq = child(c,child(c,decl,5),1)
+    let port = atom(c,child(c,ps,0),1)
+    var outPort = port
+    if role == 1 { outPort = atom(c,child(c,ps,1),1) }
+    var first = 2
+    if role == 2 { first = 1 }
+    var env = Map{"#":""}
+    for i in 0..arity(c,ps) {
+        let key = "seen:"+atom(c,child(c,ps,i),1)
+        if map_contains(env,key) { return 0 }
+        env[key] = "1"
+    }
+    llLine(g,"define private i32 @lf_v2_body_"+sym+"(ptr %f,i32 %idx,i32 %word) {")
+    let scal = v2LoadPart(g,2)
+    for i in 0..sc {
+        env["v:"+atom(c,child(c,ps,first+i),1)] = llReg(g,"load i32, ptr "+v2Slots(g,scal,i))
+    }
+    if role == 0 {
+        let spans = v2LoadPart(g,1)
+        let data = llReg(g,"load ptr, ptr "+spans)
+        let lp = llReg(g,"getelementptr {ptr,i32},ptr "+spans+",i32 0,i32 1")
+        let len = llReg(g,"load i32, ptr "+lp)
+        let raw = llReg(g,"alloca %BV")
+        llLine(g,"  store %BV zeroinitializer, ptr "+raw)
+        llLine(g,"  store i32 3, ptr "+raw)
+        llLine(g,"  store i32 "+len+", ptr "+llReg(g,"getelementptr %BV, ptr "+raw+", i32 0,i32 1"))
+        llLine(g,"  store ptr "+data+", ptr "+llReg(g,"getelementptr %BV, ptr "+raw+", i32 0,i32 2"))
+        env["v:"+atom(c,child(c,ps,1),1)] = raw
+    }
+    var loop = child(c,seq,0)
+    if role == 2 {
+        let results = v2LoadPart(g,3)
+        let lp = child(c,seq,out)
+        if tag(c,lp) != "ForStmt" { return 0 }
+        for i in 0..out {
+            let init = child(c,seq,i)
+            let store = child(c,seq,out+1+i)
+            let name = atom(c,init,1)
+            if !planIntBinding(c,init) || atom(c,init,4) != "true" || llNatural(c,child(c,init,3)) != 0 || map_contains(env,"seen:"+name) { return 0 }
+            let x = child(c,store,1)
+            // Keep lexical publication order and map every local to exactly
+            // one result. Distinct nonescaping target slots are site-proven.
+            if tag(c,store) != "ExprStmt" || !stepCall(c,x,"atomic_store",atom(c,child(c,ps,first+sc+i),1),2) || !inputNamed(c,child(c,child(c,x,2),1),name) { return 0 }
+            env["seen:"+name] = "1"
+            env["p:"+name] = v2Slots(g,results,i)
+        }
+        loop = lp
+    }
+    if !planBound(c,loop,child(c,ps,first)) || map_contains(env,"seen:"+atom(c,loop,1)) { return 0 }
+    env["seen:"+atom(c,loop,1)] = "1"
+    env["v:"+atom(c,loop,1)] = "%idx"
+    let items = child(c,child(c,loop,3),1)
+    var word = ""
+    mark(c,"v2.read",0)
+    for i in 0..arity(c,items) {
+        let stmt = child(c,items,i)
+        var recvPort = ""
+        if role != 0 && i == 0 { recvPort = port }
+        if planIntBinding(c,stmt) {
+            let name = atom(c,stmt,1)
+            let rhs = child(c,stmt,3)
+            if atom(c,stmt,4) != "false" || inferred(c,rhs) != "Int32" || map_contains(env,"seen:"+name) { return 0 }
+            let x = v2Expr(g,rhs,env,recvPort)
+            if x == "" { return 0 }
+            env["seen:"+name] = "1"
+            env["v:"+name] = x
+        } else if role == 2 {
+            if number(c,"v2.read") != 1 || !v2Update(g,stmt,env) { return 0 }
+        } else {
+            let call = child(c,stmt,1)
+            if tag(c,stmt) != "ExprStmt" || !stepCall(c,call,"send",outPort,2) || i+1 != arity(c,items) { return 0 }
+            let expr = child(c,child(c,call,2),1)
+            if inferred(c,expr) != "Int32" { return 0 }
+            word = v2Expr(g,expr,env,recvPort)
+            if word == "" { return 0 }
+        }
+    }
+    if role != 0 && number(c,"v2.read") != 1 { return 0 }
+    if role == 2 { word = "0" }
+    if word == "" { return 0 }
+    llLine(g,"  ret i32 "+word)
+    llLine(g,"}")
+    var tail = sibling(c,loop)
+    if role == 2 { tail = sibling(c,child(c,seq,out+out)) }
+    var finish = 1
+    if role != 2 && tag(c,tail) == "ExprStmt" && stepCall(c,child(c,tail,1),"close",outPort,1) {
+        finish = 2
+        tail = sibling(c,tail)
+    }
+    if !planTail(c,tail) { return 0 }
+    return finish
+}
+// A POLL never consumes a message. Exactly one RECEIVED or SENT event
+// commits the corresponding effect. A pending output survives backpressure.
+fn v2Step(g: LL, role: Int32, finish: Int32, sym: Text) -> Unit {
+    var done = "3"
+    if finish == 2 { done = "2" }
+    llLine(g,"define private i32 @lf_v2_step_"+sym+"(ptr %f,i32 %ev,i32 %word) {")
+    llLine(g,"entry:")
+    let scal = v2LoadPart(g,2)
+    llLine(g,"  %bound = load i32, ptr "+scal)
+    llLine(g,"  %pp = getelementptr i32, ptr %f, i32 1")
+    llLine(g,"  %pw = getelementptr i32, ptr %f, i32 2")
+    llLine(g,"  %idx = load i32, ptr %f")
+    llLine(g,"  %ph = load i32, ptr %pp")
+    llLine(g,"  %inactive = icmp sge i32 %idx, %bound")
+    llLine(g,"  %pending = icmp eq i32 %ph, 1")
+    llLine(g,"  %closed = icmp eq i32 %ph, 2")
+    var events = " i32 0,label %poll i32 3,label %close"
+    if role != 0 { events = events+" i32 1,label %recv" }
+    if role != 2 { events = events+" i32 2,label %sent" }
+    llLine(g,"  switch i32 %ev,label %bad ["+events+" ]")
+    llLine(g,"close:")
+    if finish == 2 {
+        llLine(g,"  %validend = icmp eq i32 %ph,0")
+        llLine(g,"  %okclose = and i1 %inactive,%validend")
+        llLine(g,"  br i1 %okclose,label %closedone,label %bad")
+        llLine(g,"closedone:")
+        llLine(g,"  store i32 2,ptr %pp")
+        llLine(g,"  ret i32 3")
+    } else { llLine(g,"  br label %bad") }
+    llLine(g,"poll:")
+    llLine(g,"  br i1 %inactive,label %complete,label %active")
+    llLine(g,"complete:")
+    llLine(g,"  %end = select i1 %closed,i32 3,i32 "+done)
+    llLine(g,"  ret i32 %end")
+    llLine(g,"active:")
+    if role == 2 { llLine(g,"  ret i32 0") }
+    else if role == 1 {
+        llLine(g,"  %request = select i1 %pending,i32 1,i32 0")
+        llLine(g,"  ret i32 %request")
+    } else {
+        llLine(g,"  br i1 %pending,label %ready,label %make")
+        llLine(g,"ready:")
+        llLine(g,"  ret i32 1")
+    }
+    if role != 0 {
+        llLine(g,"recv:")
+        llLine(g,"  %notready = or i1 %inactive,%pending")
+        llLine(g,"  br i1 %notready,label %bad,label %consume")
+        llLine(g,"consume:")
+        llLine(g,"  %val = call i32 @lf_v2_body_"+sym+"(ptr %f,i32 %idx,i32 %word)")
+        if role == 1 {
+            llLine(g,"  store i32 %val,ptr %pw")
+            llLine(g,"  store i32 1,ptr %pp")
+            llLine(g,"  ret i32 1")
+        } else { llLine(g,"  br label %advance") }
+    }
+    if role != 2 {
+        llLine(g,"sent:")
+        llLine(g,"  %nonempty = xor i1 %inactive,true")
+        llLine(g,"  %valid = and i1 %nonempty,%pending")
+        llLine(g,"  br i1 %valid,label %advance,label %bad")
+    }
+    llLine(g,"advance:")
+    llLine(g,"  %next = add i32 %idx,1")
+    llLine(g,"  store i32 %next,ptr %f")
+    llLine(g,"  store i32 0,ptr %pp")
+    llLine(g,"  %last = icmp sge i32 %next,%bound")
+    llLine(g,"  br i1 %last,label %finished,label %more")
+    llLine(g,"finished:")
+    llLine(g,"  ret i32 "+done)
+    llLine(g,"more:")
+    if role != 0 { llLine(g,"  ret i32 0") }
+    else {
+        llLine(g,"  br label %make")
+        llLine(g,"make:")
+        llLine(g,"  %current = phi i32 [ %idx,%active ],[ %next,%more ]")
+        llLine(g,"  %out = call i32 @lf_v2_body_"+sym+"(ptr %f,i32 %current,i32 0)")
+        llLine(g,"  store i32 %out,ptr %pw")
+        llLine(g,"  store i32 1,ptr %pp")
+        llLine(g,"  ret i32 1")
+    }
+    llLine(g,"bad:")
+    llLine(g,"  ret i32 -1")
+    llLine(g,"}")
+}
+fn v2Graph(g: LL, graph: Int32) -> Bool {
+    let c = g.c
+    let edges = child(c,graph,2)
+    let n = arity(c,edges)+1
+    if n < 2 || n > 64 { return false }
+    // Ordinary llPipeline collects externals on first appearance in the
+    // edge listing, not stage declaration order. Require those orders agree.
+    var ordered = Map{0:0}
+    var seen = Map{0:true}
+    for i in 0..n-1 {
+        let e = child(c,edges,i)
+        let a = number(c,"stage:"+atom(c,e,0))
+        let b = number(c,"stage:"+atom(c,e,1))
+        if atom(c,e,2) != "false" || a == 0 || b == 0 || a == b { return false }
+        if i == 0 { ordered[0] = a seen[a] = true }
+        if ordered[i] != a || map_contains(seen,b) { return false }
+        ordered[i+1] = b
+        seen[b] = true
+    }
+    let sc = arity(c,child(c,ordered[0],2))-2
+    let out = arity(c,child(c,ordered[n-1],2))-1-sc
+    if sc < 1 || sc > 64 || out < 1 || out > 64 { return false }
+    let id = int_to_text(graph)
+    var fns = ""
+    var caps = ""
+    for i in 0..n {
+        var role = 1
+        if i == 0 { role = 0 }
+        if i+1 == n { role = 2 }
+        let sym = id+"_"+int_to_text(i)
+        let node = ordered[i]
+        let end = v2Body(g,node,role,sc,out,sym)
+        if end == 0 { return false }
+        v2Step(g,role,end,sym)
+        fns = appendType(fns,"ptr @lf_v2_step_"+sym)
+        if i > 0 {
+            let cap = planCap(c,node)
+            if cap == "" { return false }
+            caps = appendType(caps,"i32 "+cap)
+        }
+    }
+    llLine(g,"@lf_v2_fns_"+id+" = private constant ["+int_to_text(n)+" x ptr] ["+fns+"]")
+    llLine(g,"@lf_v2_caps_"+id+" = private constant ["+int_to_text(n-1)+" x i32] ["+caps+"]")
+    mark(c,"v2.sc:"+id,sc)
+    mark(c,"v2.out:"+id,out)
+    var sig = "ptr %raw"
+    for i in 0..sc { sig = appendType(sig,"i32 %s"+int_to_text(i)) }
+    for i in 0..out { sig = appendType(sig,"ptr %dest"+int_to_text(i)) }
+    llLine(g,"define private void @lf_v2_call_"+id+"("+sig+") {")
+    llLine(g,"entry:")
+    llLine(g,"  %span = alloca {ptr,i32}")
+    llLine(g,"  %dp = getelementptr %BV, ptr %raw, i32 0,i32 2")
+    llLine(g,"  %data = load ptr,ptr %dp")
+    llLine(g,"  store ptr %data,ptr %span")
+    llLine(g,"  %lp = getelementptr %BV, ptr %raw, i32 0,i32 1")
+    llLine(g,"  %len = load i32, ptr %lp")
+    llLine(g,"  %end = getelementptr {ptr,i32},ptr %span,i32 0,i32 1")
+    llLine(g,"  store i32 %len,ptr %end")
+    llLine(g,"  %scalars = alloca ["+int_to_text(sc)+" x i32]")
+    llLine(g,"  %results = alloca ["+int_to_text(out)+" x i32]")
+    for i in 0..sc { llLine(g,"  store i32 %s"+int_to_text(i)+",ptr "+v2Slots(g,"%scalars",i)) }
+    llLine(g,"  %rc = call i32 @lf_plan_run_v2(i32 "+int_to_text(n)+",ptr @lf_v2_fns_"+id+",ptr @lf_v2_caps_"+id+",i32 1,ptr %span,i32 "+int_to_text(sc)+",ptr %scalars,i32 "+int_to_text(out)+",ptr %results)")
+    llLine(g,"  %ok = icmp eq i32 %rc,0")
+    llLine(g,"  br i1 %ok,label %commit,label %fail")
+    llLine(g,"fail:")
+    llLine(g,"  call void @llvm.trap()")
+    llLine(g,"  unreachable")
+    llLine(g,"commit:")
+    for i in 0..out {
+        let v = llReg(g,"load i32,ptr "+v2Slots(g,"%results",i))
+        let box = llReg(g,"call ptr @lf_int(i32 "+v+")")
+        llReg(g,"call ptr @lf_atomic_store(ptr %dest"+int_to_text(i)+",ptr "+box+")")
+    }
+    llLine(g,"  ret void")
+    llLine(g,"}")
+    return true
+}
+fn v2Call(g: LL, graph: Int32, args: Int32) -> Text {
+    let c = g.c
+    let id = int_to_text(graph)
+    let sc = number(c,"v2.sc:"+id)
+    let out = number(c,"v2.out:"+id)
+    var actual = "ptr "+llExpr(g,child(c,args,0))
+    // All omitted duplicates are immutable names already proven equivalent.
+    for i in 0..sc { actual = appendType(actual,"i32 "+llExpr(g,child(c,args,i+1))) }
+    for i in arity(c,args)-out..arity(c,args) { actual = appendType(actual,"ptr "+llExpr(g,child(c,args,i))) }
+    llLine(g,"  call void @lf_v2_call_"+id+"("+actual+")")
+    return ""
+}
+fn v2Find(c: Checker) -> Bool {
+    let graphs = child(c,1,10)
+    let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
+    let g = LL { c:c, lines:work.lines, work:work }
+    let start = number(c,"ll.size")
+    let rid = number(c,"ll.id")
+    var anySite = false
+    for i in 0..arity(c,graphs) {
+        let graph = child(c,graphs,i)
+        if v2Graph(g,graph) && planLocalSites(c,graph) {
+            mark(c,"v2.graph:"+int_to_text(graph),1)
+            anySite = true
+        }
+        mark(c,"ll.size",start)
+        mark(c,"ll.id",rid)
+    }
+    return anySite
+}
