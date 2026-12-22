@@ -131,6 +131,19 @@ def main():
         for probe in (auto,adapt_auto):
             out,trace=run([kit/driver.name,mixed,"run","--clang",args.clang,*probe,"--",foo],root,1)
             assert not out and any("missing pipeline plan host" in x for x in trace)
+        # Target mismatch is a toolchain error, not proof rejection. An
+        # otherwise real kit with an incompatible LTO target stamp must fail
+        # without replacing an existing destination. No linker is substituted.
+        if args.lto:
+            for file in ("llvm_runtime.bc","plan_runtime.bc"):
+                shutil.copy2(b/file,kit/file)
+            target=(b/"runtime-lto-toolchain.txt").read_text().splitlines()
+            (kit/"runtime-lto-toolchain.txt").write_text("incompatible-target\n"+target[1]+"\n",encoding="ascii")
+            dest=root/"preserved.out";dest.write_bytes(b"previous")
+            _,errors=run([kit/driver.name,mixed,"build","--clang",args.clang,*adapt_auto,
+                          "--verbose","--lto","-o",dest],root,1)
+            assert any("target or Clang version mismatch" in x for x in errors)
+            assert not any("using ordinary threads" in x for x in errors) and dest.read_bytes()==b"previous"
         # A legacy plan may succeed in serial mode but must not pretend to be
         # parallel. Auto falls back to ordinary LLVM on eligibility status 3 only.
         cli(legacy,"emit-llvm","-o",ir)
