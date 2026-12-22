@@ -34,6 +34,12 @@ def oracle(raw,off,span):
         val=i32(i32(val*5)^(raw[j] if 0<=j<len(raw) else -1))
     return val
 def main():
+    if os.name=="nt":
+        # The negative case deliberately traps. Disable unattended fault
+        # dialogs only for this test process and its children, not the system.
+        import ctypes
+        k32=ctypes.windll.kernel32
+        k32.SetErrorMode(k32.GetErrorMode() | 0x2)
     ap=argparse.ArgumentParser()
     ap.add_argument("--kit",type=Path,required=True)
     ap.add_argument("--reference",type=Path)
