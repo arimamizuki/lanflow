@@ -94,3 +94,10 @@ and build caching are not supported for explicit plans. When moving a minimal
 kit, include these additional host artifacts if plans are needed. Use
 `--verbose` to see both the exact frontend mode and link inputs. POSIX process
 exit status still exposes only the low byte of a program's Int32 return.
+
+Alternatively, request `--pipeline-auto` rather than `--pipeline-plan`. This
+is a compile-time choice, not a global default. Only the frontend's dedicated
+checked-but-not-applicable result selects the ordinary compiler in a fresh
+process. Syntax, type, borrow, verifier, tool, link, and runtime failures never
+cause replay. Use `--verbose` to inspect selection and actual link arguments.
+A supported plan still requires the plan host; an ordinary fallback does not.

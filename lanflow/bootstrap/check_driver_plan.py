@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import os
+import shutil
 import subprocess as sp
 import tempfile
 
@@ -16,15 +17,15 @@ def check(build, clang, lto, byte_fixture=None):
         root = Path(tmp)
         src, ir, exe = root/"graph.lf", root/"graph.ll", root/("app" + EXT)
 
-        def run(args, code=0, match=None):
+        def run(args, code=0, match=None, forbidden=None):
             r = sp.run(args, cwd=root, capture_output=True, timeout=60)
-            if r.returncode != code or (match and match not in r.stderr):
+            if r.returncode != code or (match and match not in r.stderr) or (forbidden and forbidden in r.stderr):
                 raise RuntimeError(f"{args}: {r.returncode}; {r.stdout[:400]!r}; {r.stderr[:1200]!r}")
             return r.stdout
 
-        def cli(cmd, *flags, code=0, match=None):
+        def cli(cmd, *flags, code=0, match=None, forbidden=None):
             return run([driver, src, cmd, "--locations", "--clang", clang, *flags],
-                       code, match)
+                       code, match, forbidden)
 
         # Exercise run and built exe. POSIX exit status is modulo 256.
         # Independently call the emitted user main and print its complete i32.
@@ -59,10 +60,27 @@ def check(build, clang, lto, byte_fixture=None):
                     run([clang,"-Wno-override-module","-O"+level,ir,*libs,bridge,*threads,"-o",exe])
                     assert run([exe]).strip()==str(answer).encode()
                 if lto: cli("test",*flags,"--opt","3","--lto",code=status)
+        # Same emitted plan; auto never inspects diagnostics or program status.
+        cli("emit-llvm","--pipeline-plan","-o",ir)
+        plan = ir.read_bytes()
+        cli("emit-llvm","--pipeline-auto","-o",ir)
+        assert ir.read_bytes() == plan
+        cli("run","--pipeline-auto",code=status)
+        # A plan link failure must not replay even when ordinary runtime works.
+        kit = root/"partial-kit"
+        kit.mkdir()
+        for file in (driver,build/("lanflow-front"+EXT),build/("verify-ssa"+EXT),build/"llvm_runtime.o"):
+            shutil.copy2(file,kit/file.name)
+        run([kit/driver.name,src,"run","--pipeline-auto","--clang",clang],1,b"missing pipeline plan host")
         # An unproved but valid graph succeeds only via the normal backend.
         src.write_text(BASE.replace("let x = recv(a)", "defer { let unused = 1 } let x = recv(a)"),
                        encoding="utf-8")
         cli("run",code=476 & (0xffffffff if EXT else 255))
+        cli("emit-llvm","-o",ir)
+        ordinary = ir.read_bytes()
+        cli("emit-llvm","--pipeline-auto","--verbose","-o",ir,match=b"unsupported; using ordinary threads")
+        assert ir.read_bytes() == ordinary
+        run([kit/driver.name,src,"run","--pipeline-auto","--clang",clang],476 & (0xffffffff if EXT else 255))
         for cmd in ("emit-llvm","build"):
             dest=ir if cmd=="emit-llvm" else exe
             dest.write_bytes(b"previous")
@@ -74,9 +92,13 @@ def check(build, clang, lto, byte_fixture=None):
         cli("check","--pipeline-plan",code=2,match=b"requires emit-llvm")
         src.write_text("fn main() -> Int32 { return false }",encoding="ascii")
         cli("run","--pipeline-plan",code=1,match=b"line=1")
+        cli("run","--pipeline-auto","--verbose",code=1,match=b"line=1",forbidden=b"unsupported; using ordinary threads")
+        cli("run","--pipeline-auto","--pipeline-plan",code=2,match=b"choose one")
+        src.write_text('fn main() -> Int32 effects {io} { print(99) return 3 }',encoding="ascii")
+        assert cli("run","--pipeline-auto",code=3).strip()==b"99"
         if byte_fixture:
             src.write_bytes(byte_fixture.read_bytes())
-            for mode in ([],["--pipeline-plan"]):
+            for mode in ([],["--pipeline-plan"],["--pipeline-auto"]):
                 for link in ([[],["--lto"]] if lto else [[]]):
                     for data in ("","abc","\u6c34"*37,"~"*600):
                         expected = sum((v+1)*3 for v in data.encode("utf-8"))
