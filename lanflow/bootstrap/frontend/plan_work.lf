@@ -1,0 +1,148 @@
+// Source-operation envelopes, not instruction counts, lower bounds on time,
+// or checked probability estimates. Never call a user's helper to model it.
+record PlanWeight { factor:Int32, col:Int32, must:Bool }
+fn workMaybe(w:PlanWeight)->PlanWeight {
+    return PlanWeight {factor:w.factor,col:w.col,must:false}
+}
+// 0..INT_MAX: actual nonnegative literal; -3-j: immutable captured scalar j;
+// -2: unknown. Any positive symbol always means max(0, signed actual).
+fn workBound(c:Checker,n:Int32,env:Map<Text,Int32>)->Int32 {
+    if tag(c,n)=="IntLiteral" {let v=llNatural(c,n) if v>=0 {return v}}
+    if tag(c,n)=="NameExpr" && map_contains(env,atom(c,n,1)) {return env[atom(c,n,1)]}
+    return -2
+}
+fn workTimes(w:PlanWeight,b:Int32)->PlanWeight {
+    if b==0 || w.factor==0 {return PlanWeight {factor:0,col:0,must:w.must}}
+    if b>=0 && w.factor>0 && w.factor<=2147483647/b {
+        return PlanWeight {factor:w.factor*b,col:w.col,must:w.must}
+    }
+    if b<=0-3 && w.factor>0 && w.col==0 {
+        return PlanWeight {factor:w.factor,col:0-2-b,must:w.must}
+    }
+    return PlanWeight {factor:0-1,col:0,must:w.must}
+}
+// Each metric has 65 coefficient pairs (constant then up to 64 captures).
+// Saturate a lower coefficient. Never report a saturated upper as finite.
+fn workAdd(counts:Map<Int32,Int32>,m:Int32,w:PlanWeight)->Unit {
+    var rows=counts
+    if w.factor==0 {return}
+    let base=m*132
+    if w.factor<0 {rows[base+130]=1 return}
+    let key=base+w.col*2
+    for side in 0..2 {
+        if side==0 && !w.must {continue}
+        var old=0
+        if map_contains(rows,key+side) {old=rows[key+side]}
+        if old>2147483647-w.factor {
+            rows[key+side]=2147483647
+            if side==1 {rows[base+130]=1}
+        } else {rows[key+side]=old+w.factor}
+    }
+}
+fn workUnknown(rows:Map<Int32,Int32>,w:PlanWeight)->Unit {
+    if w.factor==0 {return}
+    for m in 0..3 {workAdd(rows,m,PlanWeight{factor:0-1,col:0,must:false})}
+}
+fn workExpr(c:Checker,n:Int32,env:Map<Text,Int32>,rows:Map<Int32,Int32>,w:PlanWeight,level:Int32)->Unit {
+    if w.factor==0 {return}
+    if level>96 {workUnknown(rows,w) return}
+    let k=tag(c,n)
+    if k=="NameExpr" || k=="IntLiteral" || k=="BoolLiteral" {return}
+    if k=="UnaryExpr" {
+        workAdd(rows,0,w)
+        workExpr(c,child(c,n,2),env,rows,w,level+1)
+        return
+    }
+    if k=="BinaryExpr" {
+        workAdd(rows,0,w)
+        workExpr(c,child(c,n,1),env,rows,w,level+1)
+        let op=atom(c,n,2)
+        var right=w
+        if op=="&&" || op=="||" {right=workMaybe(w)}
+        workExpr(c,child(c,n,3),env,rows,right,level+1)
+        return
+    }
+    if k!="CallExpr" {workUnknown(rows,w) return}
+    let name=atom(c,child(c,n,1),1)
+    let args=child(c,n,2)
+    for i in 0..arity(c,args) {workExpr(c,child(c,args,i),env,rows,w,level+1)}
+    let f=number(c,"fn:"+name)
+    if f==0 {
+        if name=="bytes_at" {workAdd(rows,1,w)}
+        else if name=="bytes_len" {workAdd(rows,2,w)}
+        else if name!="recv" && name!="send" {workUnknown(rows,w)}
+        return
+    }
+    // Currently only nonrecursive approved leaf helpers. If the underlying
+    // effect proof widens, keep calls unknown until their model is reviewed.
+    if !planPureFunction(c,f) || number(c,"work.visit:"+int_to_text(f))!=0 {workUnknown(rows,w) return}
+    let ps=child(c,f,2)
+    var local=Map{"#":0}
+    for i in 0..arity(c,ps) {
+        local[atom(c,child(c,ps,i),1)]=workBound(c,child(c,args,i),env)
+    }
+    mark(c,"work.visit:"+int_to_text(f),1)
+    workBlock(c,child(c,f,4),local,rows,w,level+1)
+    mark(c,"work.visit:"+int_to_text(f),0)
+}
+fn workBlock(c:Checker,b:Int32,env:Map<Text,Int32>,rows:Map<Int32,Int32>,w:PlanWeight,level:Int32)->Unit {
+    if w.factor==0 {return}
+    if level>96 || tag(c,b)!="Block" {workUnknown(rows,w) return}
+    let seq=child(c,b,1)
+    for i in 0..arity(c,seq) {
+        let s=child(c,seq,i)
+        let kind=tag(c,s)
+        if kind=="LetStmt" {workExpr(c,child(c,s,3),env,rows,w,level+1)}
+        else if kind=="AssignStmt" {workExpr(c,child(c,s,2),env,rows,w,level+1)}
+        else if kind=="ReturnStmt" || kind=="ExprStmt" {workExpr(c,child(c,s,1),env,rows,w,level+1)}
+        else if kind=="IfStmt" {
+            workExpr(c,child(c,s,1),env,rows,w,level+1)
+            workBlock(c,child(c,s,2),env,rows,workMaybe(w),level+1)
+            if tag(c,child(c,s,3))=="Block" {workBlock(c,child(c,s,3),env,rows,workMaybe(w),level+1)}
+        } else if kind=="ForStmt" {
+            let range=child(c,s,2)
+            if tag(c,range)!="RangeExpr" || llNatural(c,child(c,range,1))!=0 {workUnknown(rows,w)}
+            else {
+                let end=child(c,range,2)
+                // Ordinary range lowering evaluates the bound once, then uses
+                // signed i<end. No repeated evaluation or unchecked additions.
+                workExpr(c,end,env,rows,w,level+1)
+                workBlock(c,child(c,s,3),env,rows,workTimes(w,workBound(c,end,env)),level+1)
+            }
+        } else {workUnknown(rows,w)}
+    }
+}
+// Machine-readable IR schema: i32 tuples [metric, capture, lower, upper].
+// All rows describe one accepted item. Row -1 is constant; -1 as its upper
+// means this metric has no proven finite upper in this representation.
+fn planWorkStage(g:LL,decl:Int32,role:Int32,sc:Int32,out:Int32,sym:Text)->Unit {
+    let c=g.c
+    var env=Map{"#":0}
+    let ps=child(c,decl,2)
+    var first=2
+    var pos=0
+    if role==2 {first=1 pos=out}
+    for i in 0..sc {env[atom(c,child(c,ps,first+i),1)]=0-3-i}
+    let outer=child(c,child(c,decl,5),1)
+    let loop=child(c,outer,pos)
+    var rows=Map{0:0}
+    workBlock(c,child(c,loop,3),env,rows,PlanWeight {factor:1,col:0,must:true},0)
+    var entries=""
+    var cnt=0
+    for m in 0..3 {
+        for j in 0..sc+1 {
+            let key=m*132+2*j
+            var lo=0
+            var hi=0
+            if map_contains(rows,key) {lo=rows[key]}
+            if map_contains(rows,key+1) {hi=rows[key+1]}
+            if j==0 && map_contains(rows,m*132+130) {hi=0-1}
+            if j==0 || lo!=0 || hi!=0 {
+                let row="[4 x i32] [i32 "+int_to_text(m)+",i32 "+int_to_text(j-1)+",i32 "+int_to_text(lo)+",i32 "+int_to_text(hi)+"]"
+                entries=appendType(entries,row)
+                cnt=cnt+1
+            }
+        }
+    }
+    llLine(g,"@lf_v2_work1_"+sym+" = private constant ["+int_to_text(cnt)+" x [4 x i32]] ["+entries+"]")
+}

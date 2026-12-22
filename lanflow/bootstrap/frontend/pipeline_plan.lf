@@ -351,7 +351,7 @@ fn planIneligible(c: Checker) -> Int32 effects {io} {
 }
 fn planModule(c: Checker) -> Int32 effects {io} {
     let graphs = child(c,1,10)
-    if arity(c,graphs) == 1 && planInputMain(c,child(c,graphs,0)) {
+    if number(c,"ll.plan.parallel") == 0 && arity(c,graphs) == 1 && planInputMain(c,child(c,graphs,0)) {
         mark(c,"ll.bytes.plan",child(c,graphs,0))
         let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
         let g = LL { c:c, lines:work.lines, work:work }
@@ -369,7 +369,7 @@ fn planModule(c: Checker) -> Int32 effects {io} {
     }
     let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
     let g = LL { c:c, lines:work.lines, work:work }
-    if !planGraph(g) { return planIneligible(c) }
+    if number(c,"ll.plan.parallel") != 0 || !planGraph(g) { return planIneligible(c) }
     for i in 0..number(c,"ll.size") { print(g.lines[i]) }
     return 0
 }

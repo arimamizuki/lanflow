@@ -351,6 +351,7 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
         let end = v2Body(g,node,role,sc,out,sym)
         if end == 0 { return false }
         v2Step(g,role,end,sym)
+        if number(c,"ll.v2.plan") != 0 { planWorkStage(g,node,role,sc,out,sym) }
         fns = appendType(fns,"ptr @lf_v2_step_"+sym)
         if i > 0 {
             let cap = planCap(c,node)
@@ -360,6 +361,9 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
     }
     llLine(g,"@lf_v2_fns_"+id+" = private constant ["+int_to_text(n)+" x ptr] ["+fns+"]")
     llLine(g,"@lf_v2_caps_"+id+" = private constant ["+int_to_text(n-1)+" x i32] ["+caps+"]")
+    if number(c,"ll.v2.plan") != 0 {
+        llLine(g,"@lf_v2_workshape1_"+id+" = private constant [3 x i32] [i32 "+int_to_text(n)+",i32 "+int_to_text(sc)+",i32 0]")
+    }
     mark(c,"v2.sc:"+id,sc)
     mark(c,"v2.out:"+id,out)
     var sig = "ptr %raw"
@@ -378,7 +382,7 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
     llLine(g,"  %scalars = alloca ["+int_to_text(sc)+" x i32]")
     llLine(g,"  %results = alloca ["+int_to_text(out)+" x i32]")
     for i in 0..sc { llLine(g,"  store i32 %s"+int_to_text(i)+",ptr "+v2Slots(g,"%scalars",i)) }
-    llLine(g,"  %rc = call i32 @lf_plan_run_v2(i32 "+int_to_text(n)+",ptr @lf_v2_fns_"+id+",ptr @lf_v2_caps_"+id+",i32 1,ptr %span,i32 "+int_to_text(sc)+",ptr %scalars,i32 "+int_to_text(out)+",ptr %results)")
+    llLine(g,"  %rc = call i32 "+planV2Symbol(c)+"(i32 "+int_to_text(n)+",ptr @lf_v2_fns_"+id+",ptr @lf_v2_caps_"+id+",i32 1,ptr %span,i32 "+int_to_text(sc)+",ptr %scalars,i32 "+int_to_text(out)+",ptr %results)")
     llLine(g,"  %ok = icmp eq i32 %rc,0")
     llLine(g,"  br i1 %ok,label %commit,label %fail")
     llLine(g,"fail:")
@@ -429,4 +433,9 @@ fn v2Find(c: Checker) -> Bool {
         }
     }
     return anySite
+}
+
+fn planV2Symbol(c: Checker) -> Text {
+    if number(c,"ll.plan.parallel") != 0 { return "@lf_plan_run_v2_parallel" }
+    return "@lf_plan_run_v2"
 }
