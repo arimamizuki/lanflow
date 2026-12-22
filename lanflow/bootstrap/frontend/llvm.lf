@@ -356,6 +356,13 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     if name == "text_byte_at" || name == "bytes_at" {
         let obj = llExpr(g,child(c,args,0))
         let idx = llExpr(g,child(c,args,1))
+        if n == number(c,"ll.window.fast") {
+            let ip = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 2")
+            let data = llReg(g,"load ptr, ptr "+ip)
+            let bp = llReg(g,"getelementptr i8, ptr "+data+", i32 "+idx)
+            let byte = llReg(g,"load i8, ptr "+bp)
+            return llReg(g,"zext i8 "+byte+" to i32")
+        }
         return llReg(g,"call i32 @lf_byte_at(ptr "+obj+", i32 "+idx+")")
     }
     // The queue copies its BV payload by value. Do not allocate a transient
@@ -1891,7 +1898,109 @@ fn llBind(c: Checker, name: Text, ty: Text, value: Text) -> Int32 {
     llWrite(c,id,value)
     return id
 }
+// Collect one actual builtin byte read in an otherwise pure Int32 expression.
+// -1 means opaque/effectful and 0 means a permitted expression with no read.
+fn llWindowExpr(g: LL, n: Int32, induction: Text) -> Int32 {
+    let c = g.c
+    let k = tag(c,n)
+    if concrete(g.work,n) != "Int32" { return -1 }
+    if k == "IntLiteral" { return 0 }
+    if k == "NameExpr" {
+        let nm = atom(c,n,1)
+        if nm == induction { return 0 }
+        let id = number(c,"ll.name:"+nm)
+        if id == 0 || fact(c,llKey(id)+"cell") != "" { return -1 }
+        return 0
+    }
+    if k == "UnaryExpr" && atom(c,n,1) == "-" { return llWindowExpr(g,child(c,n,2),induction) }
+    if k == "BinaryExpr" {
+        let op = atom(c,n,2)
+        if op != "+" && op != "-" && op != "*" && op != "&" && op != "|" && op != "^" && op != "<<" && op != ">>" { return -1 }
+        let a = llWindowExpr(g,child(c,n,1),induction)
+        if a < 0 { return -1 }
+        let b = llWindowExpr(g,child(c,n,3),induction)
+        if b < 0 || (a != 0 && b != 0) { return -1 }
+        return a+b
+    }
+    if k != "CallExpr" { return -1 }
+    let fnName = child(c,n,1)
+    let op = atom(c,fnName,1)
+    if tag(c,fnName) != "NameExpr" || (op != "bytes_at" && op != "text_byte_at") || number(c,"fn:"+op) != 0 || number(c,"pipeline:"+op) != 0 || baseType(concrete(g.work,fnName)) == "Fn" { return -1 }
+    let args = child(c,n,2)
+    let src = child(c,args,0)
+    let nm = atom(c,src,1)
+    let id = number(c,"ll.name:"+nm)
+    var want = "Bytes"
+    if op == "text_byte_at" { want = "Text" }
+    if arity(c,args) != 2 || tag(c,src) != "NameExpr" || nm == induction || id == 0 || concrete(g.work,src) != want || fact(c,llKey(id)+"fixed") == "" || fact(c,llKey(id)+"cell") != "" { return -1 }
+    return n
+}
+// For a short fixed trip count choose the ordinary sentinel loop or a fast
+// loop with one dominating whole-window proof. No cloning arbitrary control
+// flow, user helpers, mutable backing or address-taken locals. This bounds
+// compiler/code-size growth; longer/dynamic loops keep their normal lowering.
+fn llByteWindow(g: LL, loop: Int32) -> Bool {
+    let c = g.c
+    let rng = child(c,loop,2)
+    if tag(c,rng) != "RangeExpr" || llNatural(c,child(c,rng,1)) != 0 { return false }
+    let span = llNatural(c,child(c,rng,2))
+    if span < 2 || span > 64 { return false }
+    let seq = child(c,child(c,loop,3),1)
+    let stmt = child(c,seq,0)
+    if arity(c,seq) != 1 || tag(c,stmt) != "AssignStmt" { return false }
+    let idxName = atom(c,loop,1)
+    let dest = number(c,"ll.name:"+atom(c,stmt,1))
+    if dest == 0 || fact(c,llKey(dest)+"lf") != "Int32" || fact(c,llKey(dest)+"cell") != "" { return false }
+    if number(c,"usesCatch") != 0 || arity(c,child(c,1,11)) != 0 || arity(c,child(c,1,12)) != 0 { return false }
+    let rhs = child(c,stmt,2)
+    if c.jump[rhs]-rhs > 128 { return false }
+    let site = llWindowExpr(g,rhs,idxName)
+    if site <= 0 { return false }
+    let args = child(c,site,2)
+    let pos = child(c,args,1)
+    let raw = child(c,args,0)
+    var first = "0"
+    if tag(c,pos) == "BinaryExpr" && atom(c,pos,2) == "+" {
+        var off = child(c,pos,1)
+        var iv = child(c,pos,3)
+        if (tag(c,off) == "NameExpr" && atom(c,off,1) == idxName) { iv = off off = child(c,pos,3) }
+        if (tag(c,iv) != "NameExpr" || atom(c,iv,1) != idxName) || concrete(g.work,off) != "Int32" { return false }
+        if tag(c,off) == "IntLiteral" && llNatural(c,off) >= 0 { first = atom(c,off,1) }
+        else if tag(c,off) == "NameExpr" && atom(c,off,1) != idxName {
+            let id = number(c,"ll.name:"+atom(c,off,1))
+            if id == 0 || id == dest || fact(c,llKey(id)+"fixed") == "" || fact(c,llKey(id)+"cell") != "" { return false }
+            first = fact(c,llKey(id)+"fixed")
+        } else { return false }
+    } else if (tag(c,pos) != "NameExpr" || atom(c,pos,1) != idxName) { return false }
+    let obj = fact(c,llKey(number(c,"ll.name:"+atom(c,raw,1)))+"fixed")
+    // Upper endpoint in i64: an already wrapped Int32 base is its REAL value.
+    // Negative base fails even for a window which re-enters the real span.
+    let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
+    let len = llReg(g,"load i32, ptr "+lp)
+    let wide = llReg(g,"zext i32 "+first+" to i64")
+    let end = llReg(g,"add i64 "+wide+", "+int_to_text(span))
+    let bound = llReg(g,"sext i32 "+len+" to i64")
+    let fast = llId(c)
+    let slow = llId(c)
+    let join = llId(c)
+    llLine(g,"  ; lf.byte.window: checked whole span, unchanged sentinel fallback")
+    llBranch(g,llReg(g,"icmp sle i64 "+end+", "+bound),fast,slow)
+    mark(c,"ll.window.busy",1)
+    llStart(g,fast)
+    mark(c,"ll.window.fast",site)
+    llLoop(g,loop,false)
+    llJump(g,join)
+    mark(c,"ll.window.fast",0)
+    llStart(g,slow)
+    llLoop(g,loop,false)
+    llJump(g,join)
+    mark(c,"ll.window.busy",0)
+    llStart(g,join)
+    return true
+}
+
 fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
+    if !partitioned && tag(g.c,n) == "ForStmt" && number(g.c,"ll.window.busy") == 0 && llByteWindow(g,n) { return }
     let c = g.c
     let kind = tag(c,n)
     let head = llId(c)
