@@ -180,6 +180,10 @@ if(DIRECT_LLVM)
   # Standalone against the same C implementation, with deterministic wait hooks.
   run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} "${src}/runtime_spsc_test.c" -o "${OUT}/private-spsc${ext}")
   run("${OUT}/private-spsc${ext}")
+  # Developer-only domain gate: never included in the ordinary executable.
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads}
+      "${src}/experimental/runtime_step_domain_test.c" -o "${OUT}/step-domain-test${ext}")
+  run("${OUT}/step-domain-test${ext}")
   foreach(level IN ITEMS 0 3)
     foreach(probe IN ITEMS text error policy channel_notify channel_locking)
       run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
