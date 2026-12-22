@@ -1,0 +1,27 @@
+record Leaf { x:Int32, y:Int32 }
+record Row { leaf:Leaf, stamp:Int32 }
+fn update(rows:Array<Row>, i:Int32) -> Int32 {
+    var alias = rows
+    alias[i].leaf.x = 42
+    return 0
+}
+fn once(rows:Array<Row>, count:Atomic<Int32>) -> Int32 {
+    var alias = rows
+    alias[atomic_add(count,1)].leaf.y = 21
+    return 0
+}
+fn main() -> Int32 {
+    var rows = [Row{leaf:Leaf{x:1,y:2},stamp:3}]
+    let old = rows[0]
+    update(rows,0)
+    if rows[0].leaf.x != 42 || rows[0].leaf.y != 2 || rows[0].stamp != 3 { return 1 }
+    if old.leaf.x != 1 || old.leaf.y != 2 { return 2 }
+    let count = atomic(0)
+    once(rows,count)
+    if atomic_load(count) != 1 || rows[0].leaf.y != 21 { return 3 }
+    var m = Map{"key":old}
+    m["key"].leaf.y = 17
+    if m["key"].leaf.y != 17 || old.leaf.y != 2 { return 4 }
+    print(42)
+    return 0
+}

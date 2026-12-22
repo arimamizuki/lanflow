@@ -1754,6 +1754,9 @@ fn llArrayWrite(g: LL, obj: Text, key: Int32, a: Int32, b: Int32) -> Unit {
         llReg(g,"call ptr @lf_snapshot(ptr "+val+", ptr "+slot+")")
         return
     }
+    llStoreScalarSlot(g,slot,lfTy,ty,val)
+}
+fn llStoreScalarSlot(g: LL, slot: Text, lfTy: Text, ty: Text, val: Text) -> Unit {
     // Use the same native-endian member width/tag as llBoxAs. Clear every
     // byte before initializing, including the upper half of narrow payloads.
     var tagValue = "0"
@@ -1786,6 +1789,7 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     var refPtr = ""
     var collPtr = ""
     var keyPtr = ""
+    var arraySlot = ""
     var rootObj = ""
     if tag(c,cur) == "DerefExpr" {
         mode = 1
@@ -1797,9 +1801,21 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
         rootObj = llReg(g,"call ptr @lf_load(ptr "+refPtr+")")
     } else if tag(c,cur) == "IndexExpr" {
         mode = 2
-        collPtr = llObject(g,child(c,cur,1))
-        keyPtr = llArgument(g,child(c,cur,2))
-        rootObj = llReg(g,"call ptr @lf_at(ptr "+collPtr+", ptr "+keyPtr+")")
+        let source = child(c,cur,1)
+        let key = child(c,cur,2)
+        collPtr = llObject(g,source)
+        // Array storage is fixed for the arena lifetime; a map slot is not.
+        // Select the actual array once. Copy its OLD descriptor before the RHS,
+        // which may itself replace that element (or recursively call us).
+        if number(c,"ll.snapshot.entry") != 0 && baseType(targetType(concrete(g.work,source))) == "Array" && concrete(g.work,key) == "Int32" {
+            mode = 3
+            arraySlot = llReadArraySlot(g,source,collPtr,key)
+            let snapshot = llSnapshotSlot(g)
+            rootObj = llReg(g,"call ptr @lf_snapshot(ptr "+arraySlot+", ptr "+snapshot+")")
+        } else {
+            keyPtr = llArgument(g,key)
+            rootObj = llReg(g,"call ptr @lf_at(ptr "+collPtr+", ptr "+keyPtr+")")
+        }
     } else if tag(c,cur) == "NameExpr" {
         baseId = number(c,"ll.name:"+atom(c,cur,1))
         rootObj = llLocal(g,baseId)
@@ -1812,7 +1828,15 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
         fields[i] = fidx
         if i + 1 < depth { objs[i + 1] = llReg(g,"call ptr @lf_field(ptr "+objs[i]+", i32 "+fidx+")") }
     }
-    var updated = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
+    let leaf = concrete(g.work,a)
+    let raw = llStored(g,leaf,b)
+    let ty = llType(c,leaf)
+    var updated = ""
+    if ty != "ptr" && ty != "void" && number(c,"ll.snapshot.entry") != 0 {
+        // lf_with copies the leaf immediately. No call retains this descriptor.
+        updated = llSnapshotSlot(g)
+        llStoreScalarSlot(g,updated,leaf,ty,raw)
+    } else { updated = llBoxAs(g,leaf,raw) }
     var j = depth - 1
     while j >= 0 {
         updated = llReg(g,"call ptr @lf_with(ptr "+objs[j]+", i32 "+fields[j]+", ptr "+updated+")")
@@ -1820,6 +1844,7 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     }
     if mode == 0 { llUpdate(g,baseId,updated) }
     else if mode == 1 { llLine(g,"  call void @lf_store(ptr "+refPtr+", ptr "+updated+")") }
+    else if mode == 3 { llReg(g,"call ptr @lf_snapshot(ptr "+updated+", ptr "+arraySlot+")") }
     else { llLine(g,"  call void @lf_put(ptr "+collPtr+", ptr "+keyPtr+", ptr "+updated+")") }
 }
 fn llSelect(g: LL, cases: Int32, fallback: Int32) -> Unit {
