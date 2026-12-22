@@ -44,7 +44,8 @@ fn header(src: Text) -> Array<Text> {
     while i < text_len(src) && text_byte_at(src,i) != 41 { i = i+1 }
     if i == text_len(src) { return [""] }
     let prefix = text_replace(text_slice(src,0,i),"define private ","define ")
-    return tokens(prefix)
+    // Unlike private runtime helpers, internal generated bodies are still verified.
+    return tokens(text_replace(prefix,"define internal ","define "))
 }
 fn scalar(t: Text) -> Bool {
     return t == "ptr" || t == "i1" || t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "double"

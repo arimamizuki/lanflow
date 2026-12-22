@@ -69,6 +69,9 @@ EDITS = [
 
 def cases():
     yield "valid", PROGRAM, ""
+    internal = PROGRAM.replace("define i32 @next", "define internal i32 @next")
+    yield "valid_internal", internal, ""
+    yield "invalid_internal_body", internal.replace("ret i32 %n", "ret i1 %done"), "return type"
     slot = PROGRAM.replace("entry:\n", "entry:\n  %slot = alloca %BV\n", 1)
     yield "descriptor_slot", "%BV = type { i32, i32, i64 }\n" + slot, ""
     yield "unknown_alloca", slot.replace("alloca %BV","alloca i32"), "unsupported operation"

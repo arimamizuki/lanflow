@@ -777,7 +777,8 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     let prevFnDefer = number(c,"ll.defer.fn")
     let deferBase = number(c,"ll.defer.top")
     mark(c,"ll.defer.fn",deferBase)
-    llLine(g,"define ptr "+symbol+"(ptr %env, ptr %args) {")
+    // Lifted callbacks cross the runtime boundary by address, never by linker name.
+    llLine(g,"define internal ptr "+symbol+"(ptr %env, ptr %args) {")
     llStart(g,llId(c))
     let kind = tag(c,n)
     var body = child(c,n,1)
@@ -1772,7 +1773,11 @@ fn llFunction(g: LL, n: Int32) -> Unit {
         save(c,llKey(id)+"fixed",val)
         signature = appendType(signature,t+" "+val)
     }
-    llLine(g,"define "+ty+" "+symbol+"("+signature+") {")
+    // Source modules and generic instances are lowered into this IR module.
+    // Only the standalone stdlib entry points have an external symbol contract.
+    var linkage = "internal "
+    if number(c,"ll.core") != 0 { linkage = "" }
+    llLine(g,"define "+linkage+ty+" "+symbol+"("+signature+") {")
     llStart(g,entry)
     prepareCells(g.work,n)
     for i in 0..arity(c,params) {

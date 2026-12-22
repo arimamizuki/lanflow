@@ -290,8 +290,9 @@ if(DIRECT_LLVM)
   endif()
   verify_direct(tasks)
   file(READ "${OUT}/tasks.ll" task_ir)
-  foreach(pattern IN ITEMS "define i32 @g_[0-9]+_keep" "define ptr @g_[0-9]+_keep"
-                           "define ptr @lift" "call ptr @lf_launch" "call void @lf_parallel")
+  foreach(pattern IN ITEMS "define internal i32 @g_[0-9]+_keep" "define internal ptr @g_[0-9]+_keep"
+                           "define internal i32 @lf[0-9]+" "define internal ptr @lift"
+                           "define i32 @main" "call ptr @lf_launch" "call void @lf_parallel")
     if(NOT task_ir MATCHES "${pattern}")
       message(FATAL_ERROR "Missing task IR: ${pattern}")
     endif()
