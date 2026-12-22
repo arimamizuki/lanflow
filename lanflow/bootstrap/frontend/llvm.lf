@@ -721,6 +721,12 @@ fn llDeclarations(g: LL) -> Unit {
         llLine(g,"bad: call void @lf_array_oob(ptr @lf.soa.empty, i32 %idx)")
         llLine(g,"  unreachable")
         llLine(g,"good: ret void }")
+        llLine(g,"define private void @lf_soa_write_bounds(i32 %idx, i32 %count) {")
+        llLine(g,"  %ok = icmp ult i32 %idx, %count")
+        llLine(g,"  br i1 %ok, label %good, label %bad")
+        llLine(g,"bad: %unused = call ptr @lf_array_write_slot(ptr @lf.soa.empty, i32 %idx)")
+        llLine(g,"  unreachable")
+        llLine(g,"good: ret void }")
     }
     // Keep the runtime's precise failure and exit status on the cold path.
     // A successful scalar read can unbox the element without either allocation.
@@ -876,38 +882,153 @@ fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
 // Only the representation proof in the constructor may mark a binding. Never
 // infer an unboxed layout from the source type or name alone; external Arrays
 // and aliases have the normal BV ABI even if their declared types match.
-fn llSoaOwner(c: Checker, field: Int32) -> Int32 {
-    if tag(c,field) != "FieldExpr" { return 0 }
-    let item = child(c,field,1)
-    if tag(c,item) != "IndexExpr" { return 0 }
+fn llSoaItem(c: Checker, node: Int32) -> Int32 {
+    var n = node
+    while tag(c,n) == "FieldExpr" { n = child(c,n,1) }
+    if tag(c,n) == "IndexExpr" { return n }
+    return 0
+}
+fn llSoaOwner(c: Checker, node: Int32) -> Int32 {
+    let item = llSoaItem(c,node)
+    if item == 0 { return 0 }
     let arr = child(c,item,1)
     if tag(c,arr) != "NameExpr" { return 0 }
     let id = number(c,"ll.name:"+atom(c,arr,1))
     if number(c,llKey(id)+"soa.count") == 0 { return 0 }
     return id
 }
-fn llSoaAccess(g: LL, field: Int32, id: Int32, rhs: Int32) -> Text {
-    let c = g.c
-    let item = child(c,field,1)
-    let name = atom(c,field,2)
-    let key = llKey(id)
-    let lane = fact(c,key+"soa.base:"+name)
-    let lang = fact(c,key+"soa.type:"+name)
-    if lane == "" || lang == "" || lang != concrete(g.work,field) { return reject(c,"direct LLVM: invalid local record column") }
-    let ty = llType(c,lang)
-    if c.trace { visitSite(c,child(c,item,1)) }
-    let idx = llExpr(g,child(c,item,2))
-    // Fixed array size, exactly one index evaluation. Do not move this call
-    // after the RHS: nested record updates use a read check before RHS effects.
-    mark(c,"ll.soa.bounds",1)
-    llLine(g,"  call void @lf_soa_bounds(i32 "+idx+", i32 "+int_to_text(number(c,key+"soa.count"))+")")
-    if rhs != 0 {
-        let value = llStored(g,lang,rhs)
-        llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+idx+", "+ty+" "+value+")")
-        return ""
-    }
+fn llLaneChild(path: Text, name: Text) -> Text {
+    if path == "" { return name }
+    return path+"."+name
+}
+fn llSoaPath(c: Checker, n: Int32, base: Int32) -> Text {
+    if n == base { return "" }
+    return llLaneChild(llSoaPath(c,child(c,n,1),base),atom(c,n,2))
+}
+fn llSoaCheck(g: LL, key: Text, idx: Text, writingRow: Bool) -> Unit {
+    mark(g.c,"ll.soa.bounds",1)
+    var fnName = "@lf_soa_bounds"
+    if writingRow { fnName = "@lf_soa_write_bounds" }
+    llLine(g,"  call void "+fnName+"(i32 "+idx+", i32 "+int_to_text(number(g.c,key+"soa.count"))+")")
+}
+fn llLaneLoad(g: LL, key: Text, path: Text, lang: Text, idx: Text) -> Text {
+    let lane = fact(g.c,key+"soa.base:"+path)
+    if lane == "" || fact(g.c,key+"soa.type:"+path) != lang { return reject(g.c,"direct LLVM: invalid local record column") }
+    let ty = llType(g.c,lang)
     let p = llReg(g,"getelementptr "+ty+", ptr "+lane+", i32 "+idx)
     return llReg(g,"load "+ty+", ptr "+p)
+}
+// Materialize a normal, independent value at an aggregate boundary. Every
+// nested descriptor points to fresh arena storage, never to the mutable lanes.
+fn llGatherRow(g: LL, key: Text, path: Text, lang: Text, idx: Text) -> Text {
+    let c = g.c
+    let decl = number(c,"record:"+baseType(lang))
+    if decl == 0 { return llLaneLoad(g,key,path,lang,idx) }
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    let size = arity(c,members)
+    let row = llReg(g,"call ptr @lf_record(i32 "+int_to_text(size)+")")
+    for i in 0..size {
+        let member = child(c,members,i)
+        let t = subst(typeAt(c,member,2),mapping)
+        let val = llGatherRow(g,key,llLaneChild(path,atom(c,member,1)),t,idx)
+        let ty = llType(c,t)
+        if ty == "ptr" { llLine(g,"  call void @lf_init(ptr "+row+", i32 "+int_to_text(i)+", ptr "+val+")") }
+        else {
+            let slot = llReg(g,"call ptr @lf_proven_slot(ptr "+row+", i32 "+int_to_text(i)+")")
+            llStoreScalarSlot(g,slot,t,ty,val)
+        }
+    }
+    return row
+}
+fn llSoaAccess(g: LL, field: Int32, id: Int32, rhs: Int32) -> Text {
+    let c = g.c
+    let item = llSoaItem(c,field)
+    let path = llSoaPath(c,field,item)
+    let key = llKey(id)
+    let lang = concrete(g.work,field)
+    if c.trace { visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    llSoaCheck(g,key,idx,false)
+    if rhs == 0 { return llGatherRow(g,key,path,lang,idx) }
+    let lane = fact(c,key+"soa.base:"+path)
+    if lane == "" || fact(c,key+"soa.type:"+path) != lang { return reject(c,"direct LLVM: unproven column write") }
+    let value = llStored(g,lang,rhs)
+    let ty = llType(c,lang)
+    llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+idx+", "+ty+" "+value+")")
+    return ""
+}
+// Only exact checked literal trees bypass the ordinary RHS representation.
+// Scalar initializers need not be pure: they are still evaluated once, in
+// source order, before validation of the assignment index and before stores.
+fn llLaneExactLiteral(g: LL, n: Int32, lang: Text) -> Bool {
+    let c = g.c
+    if concrete(g.work,n) != lang { return false }
+    let decl = number(c,"record:"+baseType(lang))
+    if decl == 0 { return llSoaWidth(lang) > 0 }
+    if tag(c,n) != "RecordLiteral" { return false }
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var e = child(c,child(c,n,2),0)
+    while e != 0 {
+        let m = findItem(c,members,tag(c,e))
+        if m == 0 || !llLaneExactLiteral(g,child(c,e,1),subst(typeAt(c,m,2),mapping)) { return false }
+        e = sibling(c,e)
+    }
+    return true
+}
+fn llLaneEvalLiteral(g: LL, n: Int32, path: Text, vals: Map<Text,Text>) -> Unit {
+    let c = g.c
+    if tag(c,n) != "RecordLiteral" {
+        var v = vals
+        v[path] = llExpr(g,n)
+        return
+    }
+    if c.trace { visitSite(c,n) }
+    var e = child(c,child(c,n,2),0)
+    while e != 0 {
+        llLaneEvalLiteral(g,child(c,e,1),llLaneChild(path,tag(c,e)),vals)
+        e = sibling(c,e)
+    }
+}
+// Decompose boxed RHS values entirely before publishing any lane.
+fn llRowFields(g: LL, key: Text, path: Text, lang: Text, obj: Text, idx: Text, vals: Map<Text,Text>, commit: Bool) -> Unit {
+    let c = g.c
+    let decl = number(c,"record:"+baseType(lang))
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var v = vals
+    for i in 0..arity(c,members) {
+        let m = child(c,members,i)
+        let p = llLaneChild(path,atom(c,m,1))
+        let t = subst(typeAt(c,m,2),mapping)
+        let ty = llType(c,t)
+        var value = ""
+        if !commit { value = llReg(g,"call ptr @lf_field(ptr "+obj+", i32 "+int_to_text(i)+")") }
+        if ty == "ptr" { llRowFields(g,key,p,t,value,idx,vals,commit) }
+        else if !commit { v[p] = llUnbox(g,ty,value) }
+        else {
+            let lane = fact(c,key+"soa.base:"+p)
+            if lane == "" || t != fact(c,key+"soa.type:"+p) || !map_contains(v,p) { reject(c,"direct LLVM: incomplete row write") return }
+            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+idx+", "+ty+" "+v[p]+")")
+        }
+    }
+}
+fn llSoaRowWrite(g: LL, item: Int32, rhs: Int32, id: Int32) -> Unit {
+    let c = g.c
+    let key = llKey(id)
+    let lang = fact(c,key+"soa.row")
+    if lang == "" || concrete(g.work,item) != lang { reject(c,"direct LLVM: invalid column row") return }
+    if c.trace { visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    let literal = llLaneExactLiteral(g,rhs,lang)
+    var obj = ""
+    let vals = Map{"#":""}
+    if literal { llLaneEvalLiteral(g,rhs,"",vals) }
+    else { obj = llStored(g,lang,rhs) }
+    llSoaCheck(g,key,idx,true)
+    if !literal { llRowFields(g,key,"",lang,obj,idx,vals,false) }
+    llRowFields(g,key,"",lang,"",idx,vals,true)
 }
 fn llReadArraySlot(g: LL, obj: Int32, target: Text, key: Int32) -> Text {
     let index = llExpr(g,key)
@@ -2440,6 +2561,50 @@ fn llSplitLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) ->
     save(c,llKey(id)+"lf",lfTy)
     return true
 }
+// A single-argument pure identity can introduce no extra evaluation, capture,
+// mutation or error edge. For immutable, projection-only flat bindings, keep
+// the fields sampled now, not a live view into a possibly overwritten array.
+fn llSplitColumnRow(g: LL, stmt: Int32, expr: Int32, name: Text, lang: Text) -> Bool {
+    let c = g.c
+    if atom(c,stmt,4) != "false" || needsCell(g.work,name) || number(c,"record:"+baseType(lang)) == 0 { return false }
+    var item = expr
+    if tag(c,expr) == "CallExpr" {
+        if arity(c,child(c,expr,2)) != 1 || number(c,"usesCatch") != 0 { return false }
+        item = llForwardedSnapshot(g,expr)
+    }
+    if item == 0 || tag(c,item) != "IndexExpr" || concrete(g.work,item) != lang { return false }
+    let owner = llSoaOwner(c,item)
+    if owner == 0 { return false }
+    let key = llKey(owner)
+    let decl = number(c,"record:"+baseType(lang))
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var m = child(c,members,0)
+    while m != 0 {
+        if llSoaWidth(subst(typeAt(c,m,2),mapping)) == 0 { return false }
+        m = sibling(c,m)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSplitUse(c,use,name) { return false }
+        use = sibling(c,use)
+    }
+    if c.trace { visitSite(c,expr) visitSite(c,item) visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    llSoaCheck(g,key,idx,false)
+    let id = llId(c)
+    m = child(c,members,0)
+    while m != 0 {
+        let f = atom(c,m,1)
+        let val = llLaneLoad(g,key,f,subst(typeAt(c,m,2),mapping),idx)
+        save(c,llKey(id)+"ssa.field:"+f,val)
+        m = sibling(c,m)
+    }
+    mark(c,"ll.name:"+name,id)
+    mark(c,llKey(id)+"split",1)
+    save(c,llKey(id)+"lf",lang)
+    return true
+}
 fn llBlock(g: LL, block: Int32) -> Unit {
     let c = g.c
     let items = child(c,block,1)
@@ -2462,6 +2627,7 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             else { lfTy = subst(lfTy,g.work.types) }
             if llSoaLiteral(g,item,d,name,lfTy) { continue }
             if llSplitLiteral(g,item,d,name,lfTy) { continue }
+            if llSplitColumnRow(g,item,d,name,lfTy) { continue }
             // A replacement of xs[i] must not change the earlier value.
             // A scoped, field-only binding can keep its descriptor on the stack.
             let oldSnapshot = number(c,"ll.local.snapshot")
@@ -2480,6 +2646,8 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             if atom(c,item,4) == "false" { save(c,llKey(id)+"fixed",val) }
             if shape > 0 { mark(c,llKey(id)+"array.length",shape) }
         } else if kind == "IndexAssignStmt" {
+            let soa = llSoaOwner(c,a)
+            if soa != 0 { llSoaRowWrite(g,a,b,soa) continue }
             let obj = llObject(g,child(c,a,1))
             if baseType(targetType(concrete(g.work,child(c,a,1)))) == "Array" && concrete(g.work,child(c,a,2)) == "Int32" && concrete(g.work,a) != "Unit" {
                 llArrayWrite(g,obj,child(c,a,2),a,b)
