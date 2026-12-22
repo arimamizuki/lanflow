@@ -38,6 +38,11 @@ CASES = [
      """record Pair { x:Int32, y:Int32 }
         fn main() -> Int32 { let p=[Pair {x:10,y:1},Pair {x:2,y:32}] let n=atomic(0)
         print(p[atomic_add(n,1)].x+p[atomic_add(n,1)].y) return atomic_load(n)-2 }""",
+     0, 0, 0, 0, "42\n", ""),
+    ("boxed_independent_effectful_keys",
+     """record Pair { x:Int32, y:Int32 }
+        fn main() -> Int32 { let rows=[Pair {x:10,y:1},Pair {x:2,y:32}] let p=rows let n=atomic(0)
+        print(p[atomic_add(n,1)].x+p[atomic_add(n,1)].y) return atomic_load(n)-2 }""",
      0, 2, 0, 0, "42\n", ""),
     ("unrelated_arrays",
      """fn f(a:Array<Int32>, b:Array<Int32>, i:Int32) -> Int32 { return a[i]+b[i] }
@@ -120,6 +125,27 @@ def main():
                         got = user.count("call ptr @"+symbol+"(")
                         if count is not None and got != count:
                             raise AssertionError((name, symbol, got, count))
+                    if name == "independent_effectful_keys":
+                        # Both atomic results must be checked independently, then the
+                        # exact checked SSA index must feed its own scalar lane load.
+                        chain = re.compile(
+                            r"(?P<key>%\w+) = call ptr @lf_atomic_add\(ptr (?P<atomic>%\w+), ptr %\w+\)\s+"
+                            r"(?P<idx>%\w+) = call i32 @lf_scalar\(ptr (?P=key)\)\s+"
+                            r"call void @lf_soa_bounds\(i32 (?P=idx), i32 2\)\s+"
+                            r"(?P<slot>%\w+) = getelementptr i32, ptr (?P<lane>%\w+), i32 (?P=idx)\s+"
+                            r"(?P<val>%\w+) = load i32, ptr (?P=slot)")
+                        refs = [m.groupdict() for m in chain.finditer(user)]
+                        lanes = re.findall(r"call void @lf_soa_init_i32\(ptr (%\w+), i32 0,", user)
+                        guard = re.search(r"define private void @lf_soa_bounds\([^}]+}", p.stdout.decode())
+                        checks = ["icmp ult i32 %idx, %count", "br i1 %ok, label %good, label %bad",
+                                  "bad: call void @lf_array_oob(ptr @lf.soa.empty, i32 %idx)",
+                                  "unreachable", "good: ret void"]
+                        if (len(refs) != 2 or [x["lane"] for x in refs] != lanes or len(set(lanes)) != 2
+                                or refs[0]["atomic"] != refs[1]["atomic"] or refs[0]["key"] == refs[1]["key"]
+                                or user.count("call ptr @lf_atomic_add(") != 2
+                                or user.count("call void @lf_soa_bounds(") != 2
+                                or not guard or any(token not in guard[0] for token in checks)):
+                            raise AssertionError((name, "ordered independent checked column reads", refs, lanes))
                     if name == "escaping_snapshots":
                         # get(data,k) must snapshot the array element, while the
                         # later record store must copy into the checked destination.
