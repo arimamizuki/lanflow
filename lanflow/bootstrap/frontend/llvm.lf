@@ -231,7 +231,10 @@ fn llArrayPrefix(c: Checker, first: Int32, count: Int32) -> Int32 {
 // element number from the new group's own shape. Never use for dynamic writes.
 fn llInitLiteralSlot(g: LL, group: Text, index: Text, item: Int32) -> Unit {
     let value = llExpr(g,item)
-    let lf = concrete(g.work,item)
+    llInitValueSlot(g,group,index,concrete(g.work,item),value)
+}
+// A materialized value has the same freshly allocated BV layout as a literal.
+fn llInitValueSlot(g: LL, group: Text, index: Text, lf: Text, value: Text) -> Unit {
     var ty = llType(g.c,lf)
     var code = ""
     if lf == "Int32" { code = "0" }
@@ -932,12 +935,7 @@ fn llGatherRow(g: LL, key: Text, path: Text, lang: Text, idx: Text) -> Text {
         let member = child(c,members,i)
         let t = subst(typeAt(c,member,2),mapping)
         let val = llGatherRow(g,key,llLaneChild(path,atom(c,member,1)),t,idx)
-        let ty = llType(c,t)
-        if ty == "ptr" { llLine(g,"  call void @lf_init(ptr "+row+", i32 "+int_to_text(i)+", ptr "+val+")") }
-        else {
-            let slot = llReg(g,"call ptr @lf_proven_slot(ptr "+row+", i32 "+int_to_text(i)+")")
-            llStoreScalarSlot(g,slot,t,ty,val)
-        }
+        llInitValueSlot(g,row,int_to_text(i),t,val)
     }
     return row
 }
