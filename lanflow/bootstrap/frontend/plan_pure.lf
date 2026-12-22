@@ -1,0 +1,103 @@
+// This checker approves only *total*, non-observable callbacks.  Approved
+// helpers still run their normal native definition, including the checked
+// Bytes runtime: no inference about backing length or affine coefficients.
+fn planPureType(t:Text,mainLocal:Bool)->Bool {
+    return t=="Int32" || t=="Bool" || t=="Bytes" || (mainLocal && t=="Text")
+}
+fn planPureExpr(c:Checker,n:Int32,locals:Map<Text,Text>,mainLocal:Bool)->Bool {
+    let k=tag(c,n)
+    let t=inferred(c,n)
+    if !planPureType(t,mainLocal) {return false}
+    if k=="IntLiteral" {return t=="Int32" && llNatural(c,n)>=0}
+    if k=="BoolLiteral" {return t=="Bool"}
+    if k=="NameExpr" {
+        let name="v:"+atom(c,n,1)
+        return map_contains(locals,name) && locals[name]==t
+    }
+    if k=="UnaryExpr" {
+        let a=child(c,n,2)
+        let op=atom(c,n,1)
+        return ((t=="Int32" && op=="-") || (t=="Bool" && op=="!")) && inferred(c,a)==t && planPureExpr(c,a,locals,mainLocal)
+    }
+    if k=="BinaryExpr" {
+        let a=child(c,n,1)
+        let b=child(c,n,3)
+        let op=atom(c,n,2)
+        if inferred(c,a)!=inferred(c,b) || !planPureExpr(c,a,locals,mainLocal) || !planPureExpr(c,b,locals,mainLocal) {return false}
+        if inferred(c,a)=="Bool" {return t=="Bool" && (op=="&&" || op=="||" || op=="==" || op=="!=")}
+        if inferred(c,a)!="Int32" {return false}
+        if t=="Bool" {return op=="<" || op=="<=" || op==">" || op==">=" || op=="==" || op=="!="}
+        // Direct signed shifts mask the count; add/sub/mul do not use nsw.
+        // Notably no division/remainder, conversion, allocation, or throw.
+        return t=="Int32" && (op=="+" || op=="-" || op=="*" || op=="&" || op=="|" || op=="^" || op=="<<" || op==">>")
+    }
+    if k!="CallExpr" || tag(c,child(c,n,1))!="NameExpr" {return false}
+    let called=atom(c,child(c,n,1),1)
+    if number(c,"fn:"+called)!=0 || number(c,"pipeline:"+called)!=0 {return false}
+    let args=child(c,n,2)
+    let a=child(c,args,0)
+    if inputOp(c,n,"bytes_at",2) {
+        let idx=child(c,args,1)
+        return inferred(c,a)=="Bytes" && inferred(c,idx)=="Int32" && t=="Int32" && planPureExpr(c,a,locals,mainLocal) && planPureExpr(c,idx,locals,mainLocal)
+    }
+    if inputOp(c,n,"bytes_len",1) {return t=="Int32" && inferred(c,a)=="Bytes" && planPureExpr(c,a,locals,mainLocal)}
+    // These CLI helpers are run by ordinary main only, never by a callback.
+    return mainLocal && inputOp(c,n,"bytes_from_text",1) && t=="Bytes" && inferred(c,a)=="Text" && planPureExpr(c,a,locals,mainLocal)
+}
+fn planPureBlock(c:Checker,blk:Int32,env:Map<Text,Text>,mainLocal:Bool,outer:Bool)->Bool {
+    var locals=env
+    if tag(c,blk)!="Block" {return false}
+    let seq=child(c,blk,1)
+    var s=child(c,seq,0)
+    while s!=0 {
+        let k=tag(c,s)
+        if k=="ReturnStmt" {
+            let x=child(c,s,1)
+            return outer && sibling(c,s)==0 && inferred(c,x)=="Int32" && planPureExpr(c,x,locals,mainLocal)
+        } else if k=="LetStmt" {
+            let x=child(c,s,3)
+            let name=atom(c,s,1)
+            let t=inferred(c,x)
+            if map_contains(locals,"v:"+name) || (atom(c,s,2)!="~" && typeAt(c,s,2)!=t) || !planPureExpr(c,x,locals,mainLocal) {return false}
+            locals["v:"+name]=t
+            if atom(c,s,4)=="true" {
+                if t!="Int32" && t!="Bool" {return false}
+                locals["w:"+name]=t
+            }
+        } else if k=="AssignStmt" {
+            let x=child(c,s,2)
+            let key="w:"+atom(c,s,1)
+            if !map_contains(locals,key) || locals[key]!=inferred(c,x) || !planPureExpr(c,x,locals,mainLocal) {return false}
+        } else if k=="ForStmt" {
+            let range=child(c,s,2)
+            let end=child(c,range,2)
+            let key="v:"+atom(c,s,1)
+            if tag(c,range)!="RangeExpr" || llNatural(c,child(c,range,1))!=0 || inferred(c,end)!="Int32" || map_contains(locals,key) || !planPureExpr(c,end,locals,mainLocal) {return false}
+            locals[key]="Int32"
+            if !planPureBlock(c,child(c,s,3),locals,mainLocal,false) {return false}
+        } else if k=="IfStmt" {
+            let guard=child(c,s,1)
+            if inferred(c,guard)!="Bool" || !planPureExpr(c,guard,locals,mainLocal) || !planPureBlock(c,child(c,s,2),locals,mainLocal,false) {return false}
+            if atom(c,s,3)!="~" && !planPureBlock(c,child(c,s,3),locals,mainLocal,false) {return false}
+        } else {return false}
+        s=sibling(c,s)
+    }
+    return !outer
+}
+fn planPureDecl(c:Checker,decl:Int32,mainLocal:Bool)->Bool {
+    if decl==0 || tag(c,decl)!="FunctionDecl" || atom(c,decl,1)=="main" || intrinsic(atom(c,decl,1))!="" || typeAt(c,decl,3)!="Int32" || atom(c,decl,8)!="false" {return false}
+    for j in 5..8 {if arity(c,child(c,decl,j))!=0 {return false}}
+    var locals=Map{"#":""}
+    let ps=child(c,decl,2)
+    for i in 0..arity(c,ps) {
+        let p=child(c,ps,i)
+        let ty=typeAt(c,p,2)
+        let key="v:"+atom(c,p,1)
+        if !planPureType(ty,mainLocal) || map_contains(locals,key) {return false}
+        locals[key]=ty
+    }
+    return planPureBlock(c,child(c,decl,4),locals,mainLocal,true)
+}
+fn planPureFunction(c:Checker,decl:Int32)->Bool {
+    return planPureDecl(c,decl,false)
+}
