@@ -2203,9 +2203,6 @@ fn llSplitUse(c: Checker, n: Int32, name: Text) -> Bool {
     }
     return true
 }
-// Complete eligibility before emitting any initializer. The field map stores
-// SSA operands, indexed by binding ID and field name; there is no BV object,
-// byte offset, target padding or alignment to reproduce inside this region.
 // A packed array is a private local storage class, never an ABI-visible BV.
 // Reject every whole-array/whole-row occurrence, including raw identifiers in
 // binders. A field access nested inside a borrow/closure/receiver is not a read.
@@ -2216,6 +2213,21 @@ fn llSoaProjection(c: Checker, n: Int32, name: Text) -> Bool {
     let obj = child(c,row,1)
     return tag(c,obj) == "NameExpr" && atom(c,obj,1) == name && !llMentionsSnapshot(c,child(c,row,2),name)
 }
+// A nested statement-style write (if admitted by an expression form) must
+// not change the parent value captured by the outer update before its RHS.
+fn llSoaRhsWrites(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" || !llMentionsSnapshot(c,n,name) { return false }
+    let k = tag(c,n)
+    if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" || k == "AssignStmt" {
+        if llMentionsSnapshot(c,child(c,n,1),name) { return true }
+    }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if llSoaRhsWrites(c,ch,name) { return true }
+        ch = sibling(c,ch)
+    }
+    return false
+}
 fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
     if !llMentionsSnapshot(c,n,name) { return true }
     if c.words[n] != "(" { return false }
@@ -2225,7 +2237,9 @@ fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
     if k == "CallExpr" && llMentionsSnapshot(c,lhs,name) { return false }
     if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" {
         if llMentionsSnapshot(c,lhs,name) && !(k == "FieldAssignStmt" && llSoaProjection(c,lhs,name)) { return false }
-        return llSoaUses(c,child(c,n,2),name)
+        let rhs = child(c,n,2)
+        if llSoaProjection(c,lhs,name) && llSoaRhsWrites(c,rhs,name) { return false }
+        return llSoaUses(c,rhs,name)
     }
     if llSoaProjection(c,n,name) { return true }
     var ch = child(c,n,0)
@@ -2335,6 +2349,9 @@ fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> B
     save(c,llKey(id)+"lf",lfTy)
     return true
 }
+// Complete eligibility before emitting any initializer. The field map stores
+// SSA operands, indexed by binding ID and field name; there is no BV object,
+// byte offset, target padding or alignment to reproduce inside this region.
 fn llSplitLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
     let c = g.c
     if tag(c,literal) != "RecordLiteral" || number(c,"ll.core") != 0 || atom(c,stmt,4) != "false" || needsCell(g.work,name) { return false }
