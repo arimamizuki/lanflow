@@ -553,7 +553,8 @@ fn llDeclarations(g: LL) -> Unit {
     llRuntimeIR(g)
     llLine(g,"declare void @lf_start(i32, ptr)")
     llLine(g,"declare void @lf_finish()")
-    llLine(g,"declare ptr @lf_program_args()")
+    // Address of a static BV, not a read of the BV or a promise about its contents.
+    llLine(g,"declare ptr @lf_program_args() nounwind willreturn memory(none)")
     llLine(g,"declare ptr @lf_concat(ptr, ptr)")
     llLine(g,"declare i32 @lf_compare(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_contains(ptr, ptr)")
@@ -599,7 +600,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_try_unwrap(ptr)")
     llLine(g,"declare ptr @lf_unwrap_result(ptr)")
     llLine(g,"declare ptr @lf_try_unwrap_result(ptr)")
-    llLine(g,"declare i32 @lf_pending()")
+    // The runtime only tests its TLS error slot. Catch/restore and opaque calls may change it.
+    llLine(g,"declare i32 @lf_pending() nounwind willreturn memory(read)")
     llLine(g,"declare ptr @lf_catch()")
     llLine(g,"declare void @lf_restore_error(ptr)")
     llLine(g,"declare ptr @lf_closure(ptr, ptr)")
