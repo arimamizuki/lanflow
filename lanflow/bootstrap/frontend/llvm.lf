@@ -652,6 +652,30 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  unreachable")
     llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
     llLine(g,"  ret ptr %slot }")
+    // The RHS has already been evaluated when this helper is entered. Writes
+    // use b_put's "array bound" diagnostic, distinct from the read diagnostic.
+    let widths = ["i32","i64","double"]
+    for f in 0..3 {
+        let width = widths[f]
+        llLine(g,"define private void @lf_write_"+width+"(ptr %dst, i32 %tag, "+width+" %x) {")
+        llLine(g,"  store %BV zeroinitializer, ptr %dst")
+        llLine(g,"  store i32 %tag, ptr %dst")
+        llLine(g,"  %p = getelementptr %BV, ptr %dst, i32 0, i32 2")
+        llLine(g,"  store "+width+" %x, ptr %p")
+        llLine(g,"  ret void }")
+    }
+    llLine(g,"define private ptr @lf_array_write_slot(ptr %v, i32 %i) {")
+    llLine(g,"  %lp = getelementptr %BV, ptr %v, i32 0, i32 1")
+    llLine(g,"  %len = load i32, ptr %lp")
+    llLine(g,"  %ok = icmp ult i32 %i, %len")
+    llLine(g,"  br i1 %ok, label %good, label %bad")
+    llLine(g,"bad: %key = call ptr @lf_int(i32 %i)")
+    // b_put fails before inspecting the value for an out-of-range array index.
+    // Pass an initialized BV (the key) rather than allocating a dummy value.
+    llLine(g,"  call void @lf_put(ptr %v, ptr %key, ptr %key)")
+    llLine(g,"  unreachable")
+    llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
+    llLine(g,"  ret ptr %slot }")
     llLine(g,"define private ptr @lf_snapshot(ptr %src, ptr %dst) {")
     llLine(g,"  %v = load %BV, ptr %src")
     llLine(g,"  store %BV %v, ptr %dst")
@@ -1639,6 +1663,34 @@ fn llStored(g: LL, ty: Text, n: Int32) -> Text {
     if ty == "UInt64" { return llReg(g,"zext i32 "+value+" to i64") }
     return llReg(g,"trunc i32 "+value+" to "+llType(g.c,ty))
 }
+// Evaluate the subscript and RHS once, in source order, including any implicit
+// conversion checks. Only then may we validate the index or mutate the array.
+fn llArrayWrite(g: LL, obj: Text, key: Int32, a: Int32, b: Int32) -> Unit {
+    let c = g.c
+    let idx = llExpr(g,key)
+    let lfTy = concrete(g.work,a)
+    let ty = llType(c,lfTy)
+    let val = llStored(g,lfTy,b)
+    let slot = llReg(g,"call ptr @lf_array_write_slot(ptr "+obj+", i32 "+idx+")")
+    if ty == "ptr" {
+        llReg(g,"call ptr @lf_snapshot(ptr "+val+", ptr "+slot+")")
+        return
+    }
+    // Use the same native-endian member width/tag as llBoxAs. Clear every
+    // byte before initializing, including the upper half of narrow payloads.
+    var tagValue = "0"
+    var stored = val
+    var width = ty
+    if unsignedType(lfTy) { tagValue = "16" }
+    if ty == "i64" { tagValue = "18" }
+    if ty == "double" { tagValue = "12" }
+    if ty == "i1" { tagValue = "1" }
+    if ty == "i1" || ty == "i8" || ty == "i16" {
+        stored = llReg(g,"zext "+ty+" "+val+" to i32")
+        width = "i32"
+    }
+    llLine(g,"  call void @lf_write_"+width+"(ptr "+slot+", i32 "+tagValue+", "+width+" "+stored+")")
+}
 fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     let c = g.c
     var nodes: Map<Int32, Int32> = Map{0: 0}
@@ -1892,9 +1944,13 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             if shape > 0 { mark(c,llKey(id)+"array.length",shape) }
         } else if kind == "IndexAssignStmt" {
             let obj = llObject(g,child(c,a,1))
-            let key = llArgument(g,child(c,a,2))
-            let value = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
-            llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            if baseType(targetType(concrete(g.work,child(c,a,1)))) == "Array" && concrete(g.work,child(c,a,2)) == "Int32" && concrete(g.work,a) != "Unit" {
+                llArrayWrite(g,obj,child(c,a,2),a,b)
+            } else {
+                let key = llArgument(g,child(c,a,2))
+                let value = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
+                llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            }
         } else if kind == "DerefAssignStmt" {
             let refValue = llExpr(g,a)
             let value = llBoxAs(g,typeArg(concrete(g.work,a),0),llExpr(g,b))
