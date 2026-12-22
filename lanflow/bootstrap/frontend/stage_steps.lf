@@ -1,0 +1,130 @@
+// Experimental, standalone module. Normal programs never invoke this lowering.
+fn stepOp(op: Text) -> Text {
+    if op == "+" { return "add" }
+    if op == "-" { return "sub" }
+    if op == "*" { return "mul" }
+    if op == "&" { return "and" }
+    if op == "|" { return "or" }
+    if op == "^" { return "xor" }
+    return ""
+}
+fn stepPure(c: Checker, n: Int32, word: Text) -> Bool {
+    if inferred(c,n) != "Int32" { return false }
+    if tag(c,n) == "NameExpr" { return atom(c,n,1) == word }
+    if tag(c,n) == "IntLiteral" { return llNatural(c,n) >= 0 }
+    if tag(c,n) != "BinaryExpr" || stepOp(atom(c,n,2)) == "" { return false }
+    return stepPure(c,child(c,n,1),word) && stepPure(c,child(c,n,3),word)
+}
+fn stepExpr(g: LL, n: Int32) -> Text {
+    let c = g.c
+    if tag(c,n) == "NameExpr" { return "%input" }
+    if tag(c,n) == "IntLiteral" { return int_to_text(llNatural(c,n)) }
+    let a = stepExpr(g,child(c,n,1))
+    let b = stepExpr(g,child(c,n,3))
+    return llReg(g,stepOp(atom(c,n,2))+" i32 "+a+", "+b)
+}
+fn stepCall(c: Checker, n: Int32, op: Text, port: Text, size: Int32) -> Bool {
+    let callee = child(c,n,1)
+    let args = child(c,n,2)
+    let a = child(c,args,0)
+    return tag(c,n) == "CallExpr" && tag(c,callee) == "NameExpr" && atom(c,callee,1) == op && baseType(inferred(c,callee)) != "Fn" && number(c,"fn:"+op) == 0 && number(c,"pipeline:"+op) == 0 && arity(c,args) == size && tag(c,a) == "NameExpr" && atom(c,a,1) == port
+}
+fn stepStage(g: LL, decl: Int32) -> Bool {
+    let c = g.c
+    let ps = child(c,decl,2)
+    if arity(c,ps) != 2 { return false }
+    let a = child(c,ps,0)
+    let b = child(c,ps,1)
+    if typeAt(c,a,2) != "Channel<Int32>" || typeAt(c,b,2) != "Channel<Int32>" { return false }
+    let items = child(c,child(c,decl,5),1)
+    let loop = child(c,items,0)
+    if tag(c,loop) != "ForStmt" { return false }
+    let r = child(c,loop,2)
+    let length = llNatural(c,child(c,r,2))
+    if tag(c,r) != "RangeExpr" || llNatural(c,child(c,r,1)) != 0 || length < 0 { return false }
+    let inName = atom(c,a,1)
+    let outName = atom(c,b,1)
+    let body = child(c,child(c,loop,3),1)
+    let binding = child(c,body,0)
+    let action = child(c,body,1)
+    if arity(c,body) != 2 || tag(c,binding) != "LetStmt" || tag(c,action) != "ExprStmt" { return false }
+    // Assignment may add a checked conversion even if the value never
+    // appears in the send expression. Do not elide that observable trap.
+    if atom(c,binding,2) != "~" && typeAt(c,binding,2) != "Int32" { return false }
+    let readCall = child(c,binding,3)
+    if inferred(c,readCall) != "Int32" || !stepCall(c,readCall,"recv",inName,1) { return false }
+    let sendCall = child(c,action,1)
+    if !stepCall(c,sendCall,"send",outName,2) { return false }
+    let expr = child(c,child(c,sendCall,2),1)
+    if !stepPure(c,expr,atom(c,binding,1)) { return false }
+    var tail = sibling(c,loop)
+    var closeAction = false
+    if tail != 0 && tag(c,tail) == "ExprStmt" && stepCall(c,child(c,tail,1),"close",outName,1) {
+        closeAction = true
+        tail = sibling(c,tail)
+    }
+    if tail != 0 && tag(c,tail) == "ReturnStmt" && atom(c,tail,1) == "~" { tail = sibling(c,tail) }
+    if tail != 0 { return false }
+    let title = atom(c,decl,1)
+    // Only use source names that fit this unquoted external symbol.
+    for i in 0..text_len(title) {
+        let v = text_byte_at(title,i)
+        if !(v >= 65 && v <= 90) && !(v >= 97 && v <= 122) && !(v >= 48 && v <= 57) && v != 95 { return false }
+    }
+    var finish = "3"
+    if closeAction { finish = "2" }
+    let lim = int_to_text(length)
+    llLine(g,"define i32 @lf_step_"+title+"(ptr %f, i32 %ev, i32 %input) {")
+    llLine(g,"entry:")
+    llLine(g,"  %pp = getelementptr i32, ptr %f, i32 1")
+    llLine(g,"  %pv = getelementptr i32, ptr %f, i32 2")
+    llLine(g,"  %ph = load i32, ptr %pp")
+    llLine(g,"  %cnt = load i32, ptr %f")
+    llLine(g,"  %full = icmp eq i32 %cnt, "+lim)
+    llLine(g,"  %closed = icmp eq i32 %ph, 2")
+    llLine(g,"  %has = icmp eq i32 %ph, 1")
+    llLine(g,"  %end = select i1 %closed, i32 3, i32 "+finish)
+    llLine(g,"  %idle = select i1 %full, i32 %end, i32 0")
+    llLine(g,"  %req = select i1 %has, i32 1, i32 %idle")
+    llLine(g,"  %poll = icmp eq i32 %ev, 0")
+    llLine(g,"  br i1 %poll, label %reply, label %validate")
+    llLine(g,"reply:")
+    llLine(g,"  ret i32 %req")
+    llLine(g,"validate:")
+    llLine(g,"  %expected = add i32 %req, 1")
+    llLine(g,"  %same = icmp eq i32 %ev, %expected")
+    llLine(g,"  br i1 %same, label %ack, label %bad")
+    llLine(g,"ack:")
+    llLine(g,"  switch i32 %req, label %bad [ i32 0, label %received i32 1, label %sent i32 2, label %closeok ]")
+    llLine(g,"received:")
+    let transformed = stepExpr(g,expr)
+    llLine(g,"  store i32 "+transformed+", ptr %pv")
+    llLine(g,"  store i32 1, ptr %pp")
+    llLine(g,"  ret i32 1")
+    llLine(g,"sent:")
+    llLine(g,"  %next = add i32 %cnt, 1")
+    llLine(g,"  store i32 %next, ptr %f")
+    llLine(g,"  store i32 0, ptr %pp")
+    llLine(g,"  %last = icmp eq i32 %next, "+lim)
+    llLine(g,"  %result = select i1 %last, i32 "+finish+", i32 0")
+    llLine(g,"  ret i32 %result")
+    llLine(g,"closeok:")
+    llLine(g,"  store i32 2, ptr %pp")
+    llLine(g,"  ret i32 3")
+    llLine(g,"bad:")
+    llLine(g,"  ret i32 -1")
+    llLine(g,"}")
+    return true
+}
+fn stepModule(c: Checker) -> Int32 effects {io} {
+    let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
+    let g = LL { c:c, lines:work.lines, work:work }
+    llLine(g,"; LanFlow experimental stage steps; not a closed-graph scheduling proof")
+    let stages = child(c,1,9)
+    for i in 0..arity(c,stages) {
+        let decl = child(c,stages,i)
+        if !stepStage(g,decl) { llLine(g,"; fallback stage "+int_to_text(decl)) }
+    }
+    for i in 0..number(c,"ll.size") { print(g.lines[i]) }
+    return 0
+}

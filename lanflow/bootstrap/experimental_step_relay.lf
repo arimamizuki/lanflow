@@ -1,0 +1,9 @@
+stage relay(a: Channel<Int32>, b: Channel<Int32>) capacity 3 effects {concurrency} {
+    for i in 0..17 {
+        let x: Int32 = recv(a)
+        send(b, (x*3)+1)
+    }
+    close(b)
+    return
+}
+fn main() -> Int32 { return 0 }

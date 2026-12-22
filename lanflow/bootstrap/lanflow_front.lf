@@ -7,9 +7,10 @@ import frontend.c_backend
 import frontend.modules
 import frontend.ssa
 import frontend.llvm
+import frontend.stage_steps
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
-    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--deps|--emit-c|--emit-llvm|--emit-stdlib] [--locations] [--module-path <dir> ...]") return 2 }
+    if len(args) == 0 { print("usage: lanflow_front <file.lf> [--ast|--check|--borrow|--deps|--emit-c|--emit-llvm|--emit-stage-steps|--emit-stdlib] [--locations] [--module-path <dir> ...]") return 2 }
     let trace = len(args) > 2 && args[2] == "--locations" && args[1] != "--ast"
     let cap: FileCap = file_cap()
     let result: Result<Text, Text> = read_file(cap, args[0])
@@ -24,7 +25,7 @@ fn main() -> Int32 effects {io} {
     if len(args) > 1 {
         let core = args[1] == "--emit-stdlib"
         let deps = args[1] == "--deps"
-        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || core || deps {
+        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || args[1] == "--emit-stage-steps" || core || deps {
             var start = 2
             if trace { start = 3 }
             var k = start
@@ -46,6 +47,7 @@ fn main() -> Int32 effects {io} {
             if core { mark(c,"ll.core",1) }
             var diagnostic = checkTree(c)
             if diagnostic == "" && args[1] != "--check" { diagnostic = checkLoans(c) }
+            if diagnostic == "" && args[1] == "--emit-stage-steps" { return stepModule(c) }
             if diagnostic == "" && (args[1] == "--emit-llvm" || core) { return llProgram(c) }
             if diagnostic == "" && args[1] == "--emit-c" { return emitProgram(c) }
             if diagnostic != "" { print("err " + describeError(c, diagnostic)) return 1 }
