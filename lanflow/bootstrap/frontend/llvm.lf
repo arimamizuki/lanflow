@@ -1063,6 +1063,31 @@ fn llResultValue(g: LL, n: Int32, arg: Int32) -> Text {
     let payload = llReg(g,"call ptr @lf_unwrap(ptr "+res+")")
     return llUnbox(g,llType(c,concrete(g.work,n)),payload)
 }
+// A guard already has two destinations. Wire lazy operators directly into
+// them rather than materializing their value and branching on its phi.
+// Leaf expressions retain normal evaluation, diagnostics and error propagation.
+fn llGuard(g: LL, n: Int32, yes: Int32, no: Int32) -> Unit {
+    let c = g.c
+    let kind = tag(c,n)
+    if kind == "UnaryExpr" && atom(c,n,1) == "!" {
+        if c.trace { visitSite(c,n) }
+        llGuard(g,child(c,n,2),no,yes)
+        return
+    }
+    if kind == "BinaryExpr" {
+        let op = atom(c,n,2)
+        if op == "&&" || op == "||" {
+            if c.trace { visitSite(c,n) }
+            let rhs = llId(c)
+            if op == "&&" { llGuard(g,child(c,n,1),rhs,no) }
+            else { llGuard(g,child(c,n,1),yes,rhs) }
+            llStart(g,rhs)
+            llGuard(g,child(c,n,3),yes,no)
+            return
+        }
+    }
+    llBranch(g,llExpr(g,n),yes,no)
+}
 fn llExpr(g: LL, n: Int32) -> Text {
     if g.c.trace { visitSite(g.c,n) }
     let v = llValue(g,n)
@@ -1344,7 +1369,7 @@ fn llValue(g: LL, n: Int32) -> Text {
         let join = llId(c)
         let result = llId(c)
         save(c,llKey(result)+"ty",llType(c,concrete(g.work,n)))
-        llBranch(g,llExpr(g,child(c,n,1)),yes,no)
+        llGuard(g,child(c,n,1),yes,no)
         llStart(g,yes)
         let onTrue = llExpr(g,child(c,n,2))
         llWrite(c,result,onTrue)
@@ -1502,10 +1527,8 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
     } else {
         llJump(g,head)
         llStart(g,head)
-        var cond = ""
-        if index != 0 { cond = llReg(g,"icmp slt i32 "+llRead(c,head,index)+", "+bound) }
-        else { cond = llExpr(g,test) }
-        llBranch(g,cond,body,done)
+        if index != 0 { llBranch(g,llReg(g,"icmp slt i32 "+llRead(c,head,index)+", "+bound),body,done) }
+        else { llGuard(g,test,body,done) }
     }
     llStart(g,body)
     if arrayValue != "" {
@@ -1527,7 +1550,7 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
     }
     if kind == "DoWhileStmt" && number(c,llKey(head)+"pred") > 0 {
         llStart(g,head)
-        llBranch(g,llExpr(g,test),body,done)
+        llGuard(g,test,body,done)
     }
     mark(c,"ll.break",outerBreak)
     mark(c,"ll.next",outerNext)
@@ -1849,15 +1872,18 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             }
         } else if kind == "IfStmt" {
             let yes = llId(c)
-            let no = llId(c)
             let join = llId(c)
-            llBranch(g,llExpr(g,a),yes,no)
+            var no = join
+            if tag(c,d) == "Block" { no = llId(c) }
+            llGuard(g,a,yes,no)
             llStart(g,yes)
             llBlock(g,b)
             llJump(g,join)
-            llStart(g,no)
-            if tag(c,d) == "Block" { llBlock(g,d) }
-            llJump(g,join)
+            if no != join {
+                llStart(g,no)
+                llBlock(g,d)
+                llJump(g,join)
+            }
             if number(c,llKey(join)+"pred") > 0 { llStart(g,join) }
         } else if kind == "MatchStmt" { llMatch(g,item,false) }
         else if kind == "TryCatchStmt" {

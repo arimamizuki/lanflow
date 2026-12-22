@@ -1,0 +1,45 @@
+// Guards may skip effects, enter a catch, or run loop cleanups. Using the
+// same lazy expression as a value must still produce the correct Boolean.
+fn hit(trace: &mut Int32, digit: Int32, value: Bool) -> Bool {
+    *trace = *trace * 10 + digit
+    return value
+}
+fn fail() -> Bool {
+    let empty: Option<Bool> = none()
+    return unwrap(empty)
+}
+fn main() -> Int32 {
+    var trace = 0
+    if (hit(&mut trace,1,false) && hit(&mut trace,2,true)) || hit(&mut trace,3,true) {
+        trace = trace * 10 + 4
+    } else { return 1 }
+    if trace != 134 { return 2 }
+    let val = hit(&mut trace,5,true) || hit(&mut trace,6,false)
+    if !val || trace != 1345 { return 3 }
+    let choice = if !(false || !val) { 10 } else { 11 }
+    if choice != 10 { return 10 }
+    var i = 0
+    var cleanup = 0
+    while i < 5 && (i < 2 || cleanup >= 2) {
+        defer { cleanup = cleanup + 1 }
+        i = i + 1
+        if i == 2 { continue }
+        if i == 4 { break }
+    }
+    if i != 4 || cleanup != 4 { return 4 }
+    do {
+        i = i - 1
+        if i > 0 { continue }
+    } while i > 0 && hit(&mut trace,7,i > 1)
+    if i != 1 || trace != 1345777 { return 5 }
+    var caught = 0
+    try {
+        defer { caught = caught + 1 }
+        if false && fail() { return 6 }
+        if true && fail() { return 7 }
+        return 8
+    } catch message {
+        if message == "unwrap called on none" && caught == 1 { print(42) return 0 }
+    }
+    return 9
+}

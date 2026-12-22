@@ -382,7 +382,7 @@ if(DIRECT_LLVM)
       message(FATAL_ERROR "Features check failed at O${level}: ${rc} / ${actual}")
     endif()
   endforeach()
-  foreach(probe IN ITEMS regressions rendezvous channel_waits channel_locking shutdown nested snapshot)
+  foreach(probe IN ITEMS regressions rendezvous channel_waits channel_locking shutdown nested snapshot guard_flow)
     execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_${probe}.lf" --emit-llvm
       OUTPUT_FILE "${OUT}/${probe}.ll" RESULT_VARIABLE rc TIMEOUT 30)
     if(NOT rc STREQUAL "0")
