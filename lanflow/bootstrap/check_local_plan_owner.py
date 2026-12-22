@@ -67,8 +67,15 @@ def main():
       "wrapping_index":(SRC.replace("step:Int32=2","step:Int32=2147483647"),2147483647,False),
       "negative_count":(SRC.replace("bytes_len(raw)+3","bytes_len(raw)-100"),2,True),
     }
+    # A second independently proved graph, distinct stage symbols; both calls
+    # share the same read-only backing but neither receives the other's slot.
+    # The original legacy call remains threaded.
+    extra=SRC[SRC.index("stage feed"):SRC.index("fn fold")].replace("feed","other_feed").replace("sum","other_sum").replace("flow","other_flow")
+    multi=SRC.replace("fn fold(",extra+"fn fold(",1).replace("return atomic_load(dst)","let second=atomic(0) other_flow(raw,n,k,n,k,second) return atomic_load(second)",1)
+    positives["two_graphs"]=(multi,2,False)
     negatives={
       "shadow":SRC.replace("fn byteword(", 'fn bytes_at(raw:Bytes,j:Int32)->Int32 effects {io}{print(j) return 9}\nfn byteword('),
+      "unproved_sibling":multi.replace("stage other_feed(q:Channel<Int32>,raw:Bytes,n:Int32,k:Int32) capacity 2 effects {concurrency} {","stage other_feed(q:Channel<Int32>,raw:Bytes,n:Int32,k:Int32) capacity 2 effects {concurrency,io} {print(77)").replace("fn fold(raw:Bytes,n:Int32,k:Int32)->Int32 effects {concurrency}","fn fold(raw:Bytes,n:Int32,k:Int32)->Int32 effects {concurrency,io}"),
       "division":SRC.replace("return z","return z/(j-1)"),
       "narrow":SRC.replace("let step:Int32=2","let limit:UInt8=bytes_len(raw) let step:Int32=2"),
       "observable":SRC.replace(" let first=fold", " let holder=atomic(0) let captured=fn()->Int32{return atomic_load(holder)} let first=fold"),
@@ -97,7 +104,7 @@ def main():
             assert ("call i32 @lf_plan_run_v2" in ll)==(mode=="explicit"),(label,mode)
             assert "call ptr @lf_stage(" in ll,(label,mode,"unproved fallback removed")
             if mode=="explicit":
-                assert ll.count("call void @lf_v2_call_")==1,(label,"only fold should be selected")
+                assert ll.count("call void @lf_v2_call_")==(2 if label=="two_graphs" else 1),(label,"wrong count of selected call sites")
             for opt,bc in [("-O0",False),("-O3",False),("-O3",True)]:
                 ext=".bc" if bc else ".o"
                 libs=[k/("llvm_runtime"+ext)]
