@@ -146,10 +146,14 @@ if(DIRECT_LLVM)
       -Xclang -mlink-bitcode-file -Xclang "${OUT}/stdlib.bc"
       -Xclang -mlink-bitcode-file -Xclang "${OUT}/errors.bc")
   run("${LL_CLANG}" ${runtime_flags} "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.o")
+  # Only explicit, certified pipeline plans link this host.
+  set(plan_flags -std=c11 -Wall -Werror -O2 ${threads} -c)
+  run("${LL_CLANG}" ${plan_flags} "${src}/experimental/plan_runtime.c" -o "${OUT}/plan_runtime.o")
   # Optional sidecar for the native driver's explicitly requested full LTO.
   # Keep the default runtime and platform ABI exactly as before.
-  file(REMOVE "${OUT}/runtime-lto-toolchain.txt" "${OUT}/llvm_runtime.bc")
+  file(REMOVE "${OUT}/runtime-lto-toolchain.txt" "${OUT}/llvm_runtime.bc" "${OUT}/plan_runtime.bc")
   if(LTO_RUNTIME)
+    run("${LL_CLANG}" ${plan_flags} -emit-llvm "${src}/experimental/plan_runtime.c" -o "${OUT}/plan_runtime.bc")
     run("${LL_CLANG}" ${runtime_flags} -emit-llvm "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.bc")
     execute_process(COMMAND "${LL_CLANG}" -dumpmachine OUTPUT_VARIABLE rt_target
       OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)

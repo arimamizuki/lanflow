@@ -68,3 +68,29 @@ python -m bootstrap.check_projects --build build/native --output build/proof/pro
 前一条只依赖本机工具。末两条用 Python 作对照测试。后续双代重建另见[引导链和复验](BOOTSTRAP_REPRODUCTION.md)。
 
 Optional: [cross-module optimization with runtime bitcode (--lto)](NATIVE_RUNTIME_LTO.md).
+
+### Explicit pipeline plan (experimental)
+
+Use the same native frontend, driver and source as for the ordinary threaded
+build. Without the switch, none of these commands selects a plan:
+
+```sh
+lanflow-native graph.lf emit-llvm --pipeline-plan --locations -o graph.ll
+lanflow-native graph.lf build --pipeline-plan --opt 3 -o app
+lanflow-native graph.lf run --pipeline-plan --opt 3 -- input
+```
+
+This is **require a proved plan**, not an automatic retry. The frontend must
+certify the whole eligible domain. If it rejects the source, no output file is
+installed; omit the switch to request the ordinary threaded backend. The driver
+never replays a partially executed program on a different runtime. Plans use
+the real LLVM module verifier via Clang, including emit-only. The normal
+backend retains its own verifier. The build uses the existing runtime plus
+`plan_runtime.o` from the same direct selfhost build; normal links exclude it.
+For `--lto`, build the kit with `-DLTO_RUNTIME=ON`; both runtime modules are
+linked as bitcode with the existing Clang target/version checks. The existing
+LTO optimization-level restrictions are unchanged. Custom runtime/link inputs
+and build caching are not supported for explicit plans. When moving a minimal
+kit, include these additional host artifacts if plans are needed. Use
+`--verbose` to see both the exact frontend mode and link inputs. POSIX process
+exit status still exposes only the low byte of a program's Int32 return.
