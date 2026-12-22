@@ -177,6 +177,9 @@ if(DIRECT_LLVM)
   endif()
   verify_direct(stdlib)
   verify_direct(errors)
+  # Standalone against the same C implementation, with deterministic wait hooks.
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} "${src}/runtime_spsc_test.c" -o "${OUT}/private-spsc${ext}")
+  run("${OUT}/private-spsc${ext}")
   foreach(level IN ITEMS 0 3)
     foreach(probe IN ITEMS text error policy channel_notify channel_locking)
       run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}

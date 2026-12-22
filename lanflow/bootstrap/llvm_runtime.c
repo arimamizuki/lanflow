@@ -5,6 +5,14 @@
    The direct build links the LanFlow standard library into this object.
    The standalone C path remains available for bootstrap comparisons. */
 #include "lf_boot.h"
+#include <stdatomic.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <errno.h>
+/* Strict C11 feature profiles need not expose the GNU syscall prototype. */
+extern long syscall(long, ...);
+#endif
 
 _Static_assert(sizeof(BV) == 16, "BV must be 16 bytes");
 _Static_assert(offsetof(BV, kind) == 0, "BV.kind offset");
@@ -224,15 +232,167 @@ void lf_parallel(BV *fn, int32_t lo, int32_t hi, int32_t workers) {
 }
 
 BV *lf_channel(BV *n) { return box(b_channel(*n)); }
+/* This representation is selected only for a compiler-proven private edge:
+   one ordinary Int32 writer, one ordinary Int32 reader, positive capacity.
+   A stage worker or the pipeline failure handler may still close either end.
+   No select/recv_cancel, handle alias or independently scheduled capture. */
+#define LF_SPSC_CLOSED (UINT32_C(1)<<31)
+#define LF_SPSC_MASK (LF_SPSC_CLOSED-1u)
+typedef struct {
+    BChannel q; /* same close/arena lifetime as every channel */
+    int32_t *slots;
+    _Atomic uint32_t head;
+    _Atomic int reader_waiting;
+    int read_slot;
+    unsigned char separate[64]; /* keep independent endpoint cursors apart */
+    _Atomic uint32_t tail; /* owner publishes; any closer may add CLOSED */
+    _Atomic int writer_waiting;
+    int write_slot;
+} LFSpsc;
+
+/* A compare-and-park event: if a notification occurred before entering
+   the kernel the expected value differs and the call does not sleep.
+   Resolve the Windows synchronization API once, keeping the baseline's
+   existing import requirements. Unsupported hosts keep generic channels. */
+#ifdef _WIN32
+static INIT_ONCE lf_addr_once=INIT_ONCE_STATIC_INIT;
+static BOOL (WINAPI *lf_addr_wait)(volatile VOID*,PVOID,SIZE_T,DWORD);
+static VOID (WINAPI *lf_addr_wake)(PVOID);
+static BOOL CALLBACK lf_addr_init(PINIT_ONCE once,PVOID param,PVOID *ctx){
+    (void)once;(void)param;(void)ctx;
+    HMODULE k=GetModuleHandleW(L"kernelbase.dll");
+    if(k){
+        lf_addr_wait=(BOOL (WINAPI *)(volatile VOID*,PVOID,SIZE_T,DWORD))GetProcAddress(k,"WaitOnAddress");
+        lf_addr_wake=(VOID (WINAPI *)(PVOID))GetProcAddress(k,"WakeByAddressSingle");
+    }
+    return TRUE;
+}
+#endif
+static int lf_spsc_supported(void){
+    if(sizeof(_Atomic int)!=4)return 0;
+#ifdef _WIN32
+    InitOnceExecuteOnce(&lf_addr_once,lf_addr_init,NULL,NULL);
+    return lf_addr_wait&&lf_addr_wake;
+#elif defined(__linux__) && defined(SYS_futex)
+    /* Mismatching value makes this a nonblocking availability check; some
+       sandboxes disallow the private futex operation despite a Linux ABI. */
+    int unused=0;
+    return syscall(SYS_futex,&unused,FUTEX_WAIT_PRIVATE,1,NULL,NULL,0)==-1 && errno==EAGAIN;
+#else
+    return 0;
+#endif
+}
+static void lf_wait_event(_Atomic int *event){
+#ifdef _WIN32
+    int armed=1;
+    if(!lf_addr_wait((volatile VOID*)event,&armed,sizeof(armed),INFINITE))
+        b_fail("private channel wait failed");
+#elif defined(__linux__) && defined(SYS_futex)
+    long rc=syscall(SYS_futex,event,FUTEX_WAIT_PRIVATE,1,NULL,NULL,0);
+    if(rc<0 && errno!=EINTR && errno!=EAGAIN)b_fail("private channel wait failed");
+#else
+    (void)event;b_fail("private channel wait unavailable");
+#endif
+}
+static void lf_signal_event(_Atomic int *event){
+    if(!atomic_load(event) || !atomic_exchange(event,0))return;
+#ifdef _WIN32
+    lf_addr_wake((PVOID)event);
+#elif defined(__linux__) && defined(SYS_futex)
+    if(syscall(SYS_futex,event,FUTEX_WAKE_PRIVATE,1,NULL,NULL,0)<0)
+        b_fail("private channel wake failed");
+#endif
+}
+static uint32_t lf_spsc_distance(uint32_t tail,uint32_t head){
+    return (tail-head)&LF_SPSC_MASK;
+}
+/* Called with the queue lock, after recording the original stage error.
+   CAS on the same word orders a send commit against error/ordinary close.
+   Unread buffered values retain their normal drain-before-closed behavior. */
+static void lf_spsc_close(BChannel *q){
+    LFSpsc *s=(LFSpsc*)q;
+    atomic_fetch_or(&s->tail,LF_SPSC_CLOSED);
+    lf_signal_event(&s->reader_waiting);lf_signal_event(&s->writer_waiting);
+}
+BV *lf_channel_spsc_i32(BV *n){
+    if(n->i<=0 || !lf_spsc_supported())return lf_channel(n);
+    LFSpsc *s=b_alloc(1,sizeof(*s));
+    atomic_init(&s->head,0);atomic_init(&s->tail,0);
+    atomic_init(&s->reader_waiting,0);atomic_init(&s->writer_waiting,0);
+    if(!atomic_is_lock_free(&s->head) || !atomic_is_lock_free(&s->tail) || !atomic_is_lock_free(&s->reader_waiting))
+        return lf_channel(n);
+    BChannel *q=&s->q;
+    q->cap=n->i;q->private_close=lf_spsc_close;
+    s->slots=b_alloc((size_t)q->cap,sizeof(*s->slots));
+    if(b_mutex_init(&q->mu))b_fail("channel mutex initialization failed");
+    b_lock();q->next=b_channels;b_channels=q;b_unlock();
+    return box((BV){B_CHANNEL,0,.ptr=q});
+}
+/* Register before the SC state recheck. The notifier either sees our
+   registration or its publication precedes our recheck. Clearing the
+   event before OS wake closes the check-to-park window. Only the sole
+   reader (writer) can park on its respective event. */
+static void lf_spsc_park(LFSpsc *s,int send){
+    _Atomic int *event=send?&s->writer_waiting:&s->reader_waiting;
+    atomic_store(event,1);
+    uint32_t t=atomic_load(&s->tail), h=atomic_load(&s->head);
+    uint32_t count=lf_spsc_distance(t,h);
+    if(!(t&LF_SPSC_CLOSED) && (send?count==(uint32_t)s->q.cap:count==0))
+        lf_wait_event(event);
+    atomic_store(event,0);
+}
+static void lf_spsc_put(LFSpsc *s,int32_t x){
+    BChannel *q=&s->q;
+    for(;;){
+        uint32_t t=atomic_load(&s->tail),h=atomic_load(&s->head);
+        if(t&LF_SPSC_CLOSED){
+            b_native_lock(&q->mu);
+            (void)b_send_closed(q); /* copies cause to this worker, unlocks */
+            return;
+        }
+        if(lf_spsc_distance(t,h)==(uint32_t)q->cap){lf_spsc_park(s,1);continue;}
+        int slot=s->write_slot;
+        s->slots[slot]=x;
+        uint32_t next=(t+1u)&LF_SPSC_MASK;
+        /* No other sender can own this slot. If close wins, the unwitnessed
+           write is never published; no consumer can access that free slot. */
+        if(!atomic_compare_exchange_strong(&s->tail,&t,next))continue;
+        s->write_slot=(slot+1==q->cap)?0:slot+1;
+        lf_signal_event(&s->reader_waiting);return;
+    }
+}
+static int32_t lf_spsc_take(LFSpsc *s){
+    for(;;){
+        uint32_t t=atomic_load(&s->tail),h=atomic_load(&s->head);
+        if(lf_spsc_distance(t,h)){
+            int slot=s->read_slot;int32_t x=s->slots[slot];
+            s->read_slot=(slot+1==s->q.cap)?0:slot+1;
+            atomic_store(&s->head,(h+1u)&LF_SPSC_MASK);
+            lf_signal_event(&s->writer_waiting);return x;
+        }
+        if(t&LF_SPSC_CLOSED)return 0;
+        lf_spsc_park(s,0);
+    }
+}
+
+
 BV *lf_send(BV *q, BV *x) { b_send(*q, *x); return NULL; }
 BV *lf_try_send(BV *q, BV *x) { b_try_send(*q, *x); return NULL; }
 BV *lf_recv(BV *q) { return box(b_recv(*q)); }
 BV *lf_recv_i32(BV *q) { return box(b_recv_i32(*q)); }
-/* Scalar transport changes only the call ABI. The shared queue still owns
-   a by-value BV copy, including during a rendezvous or a select. */
-void lf_send_i32_word(BV *q, int32_t x) { b_send(*q, bi(x)); }
-void lf_try_send_i32_word(BV *q, int32_t x) { b_try_send(*q, bi(x)); }
-int32_t lf_recv_i32_word(BV *q) { return b_recv_i32(*q).i; }
+/* An arbitrary typed channel is still general purpose. Only the compiler
+   constructor for a proven private edge enables single-owner operations. */
+void lf_try_send_i32_word(BV *q, int32_t x) {
+    BChannel *ch=q->ptr;
+    if(ch->private_close)lf_spsc_put((LFSpsc*)ch,x);else b_try_send(*q,bi(x));
+}
+void lf_send_i32_word(BV *q, int32_t x) {
+    lf_try_send_i32_word(q,x);if(b_error)b_fail(b_error);
+}
+int32_t lf_recv_i32_word(BV *q) {
+    BChannel *ch=q->ptr;
+    return ch->private_close?lf_spsc_take((LFSpsc*)ch):b_recv_i32(*q).i;
+}
 BV *lf_close(BV *q) { b_close(*q); return NULL; }
 BV *lf_select(BV *arg) { return box(b_select(*arg)); }
 BV *lf_select_case(BV *chs, int32_t blocking) {
@@ -250,6 +410,13 @@ BV *lf_recv_cancel(BV *q, BV *tok) { return box(b_recv_cancel(*q, *tok)); }
 
 #ifdef LF_ATOMIC_I32
 #include <stdatomic.h>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <errno.h>
+/* Strict C11 feature profiles need not expose the GNU syscall prototype. */
+extern long syscall(long, ...);
+#endif
 /* A private, immutable tag distinguishes the cell from generic Atomic<T>.
    Using unsigned storage preserves Int32 wrapping and fetch-add returns old. */
 enum { LF_WORD_CELL = B_UINT64 + 1 };

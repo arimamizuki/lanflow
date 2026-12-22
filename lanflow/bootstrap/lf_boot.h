@@ -392,6 +392,7 @@ typedef struct { BNotify cv; size_t n; } BWaitGroup;
 typedef struct { BWaitGroup send,recv; } BChannelWaits;
 typedef struct BChannel {
     BMutex mu;
+    void (*private_close)(struct BChannel *); /* private pipeline transport, under mu */
     struct BChannel *next;
     BChannelWaits *waits;
     size_t observers;
@@ -521,6 +522,7 @@ static inline BV b_recv_i32(BV handle){return b_recv_impl(handle,1);}
 static inline BV b_close_with_error(BV handle,const char *cause){
     BChannel *q=handle.ptr;b_native_lock(&q->mu);q->closed=1;
     if(!q->stage_error)q->stage_error=cause;
+    if(q->private_close)q->private_close(q);
 #ifdef LF_STDLIB
     q->count=lfcore_close_count(q->count,q->cap);
 #else
