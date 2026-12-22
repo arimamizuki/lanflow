@@ -2,7 +2,7 @@
 python bootstrap/check_local_plan_owner.py --kit path/to/R8-kit
 No timing; the same source goes through the normal driver for each mode.
 """
-import argparse, pathlib, subprocess, tempfile
+import argparse, os, pathlib, subprocess, tempfile
 
 SRC="""fn byteword(raw:Bytes,j:Int32,step:Int32)->Int32 {
  var z:Int32=0
@@ -60,7 +60,7 @@ def main():
     p.add_argument("--kit",required=True)
     a=p.parse_args()
     k=pathlib.Path(a.kit).resolve()
-    driver=k/"lanflow-native.exe"
+    driver=k/("lanflow-native.exe" if os.name=="nt" else "lanflow-native")
     clang=(k/"clang-path.txt").read_text().strip()
     positives={
       "dyn":(SRC,2,False),
@@ -86,7 +86,7 @@ def main():
       d=pathlib.Path(wd)
       src=d/"suite.lf"
       ir=d/"suite.ll"
-      exe=d/"suite.exe"
+      exe=d/("suite.exe" if os.name=="nt" else "suite.bin")
       for label,code in negatives.items():
         src.write_bytes(code.encode())
         direct=run(driver,src,"emit-llvm","-o",ir)
@@ -109,7 +109,7 @@ def main():
                 ext=".bc" if bc else ".o"
                 libs=[k/("llvm_runtime"+ext)]
                 if mode=="explicit": libs.append(k/("plan_runtime"+ext))
-                linked=run(clang,"-w","-pthread",opt,*(["-flto"] if bc else []),ir,*libs,"-o",exe)
+                linked=run(clang,"-w","-pthread",opt,*(["-flto"]+(["-fuse-ld=lld"] if os.name!="nt" else []) if bc else []),ir,*libs,"-o",exe)
                 assert not linked.returncode,(label,opt,linked.stderr)
                 for text in ["", "x", "AZz", "x\u00e9y", "abcdefg"]:
                     r=run(exe,text)
