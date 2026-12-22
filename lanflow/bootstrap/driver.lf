@@ -128,7 +128,7 @@ fn generate(d: Driver, temp: Text) -> Int32 {
     let probe = map_contains(d.flags,"--pipeline-auto")
     var plan = probe || map_contains(d.flags,"--pipeline-plan")
     if plan {
-        if d.flags["--pipeline-schedule"] == "parallel" {
+        if map_contains(d.flags,"--pipeline-schedule") && d.flags["--pipeline-schedule"] == "parallel" {
             if probe { mode = "--probe-parallel-pipeline-plan" } else { mode = "--emit-parallel-pipeline-plan" }
         } else {
             if probe { mode = "--probe-pipeline-plan" } else { mode = "--emit-pipeline-plan" }
