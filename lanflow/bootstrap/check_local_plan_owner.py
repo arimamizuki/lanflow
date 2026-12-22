@@ -2,7 +2,7 @@
 python bootstrap/check_local_plan_owner.py --kit path/to/R8-kit
 No timing; the same source goes through the normal driver for each mode.
 """
-import argparse, os, pathlib, subprocess, tempfile
+import argparse, os, pathlib, shutil, subprocess, tempfile
 
 SRC="""fn byteword(raw:Bytes,j:Int32,step:Int32)->Int32 {
  var z:Int32=0
@@ -109,7 +109,7 @@ def main():
                 ext=".bc" if bc else ".o"
                 libs=[k/("llvm_runtime"+ext)]
                 if mode=="explicit": libs.append(k/("plan_runtime"+ext))
-                linked=run(clang,"-w","-pthread",opt,*(["-flto"]+(["-fuse-ld=lld"] if os.name!="nt" else []) if bc else []),ir,*libs,"-o",exe)
+                linked=run(clang,"-w","-pthread",opt,*(["-flto"]+(["-fuse-ld=lld"] if os.name!="nt" and shutil.which("ld.lld") else []) if bc else []),ir,*libs,"-o",exe)
                 assert not linked.returncode,(label,opt,linked.stderr)
                 for text in ["", "x", "AZz", "x\u00e9y", "abcdefg"]:
                     r=run(exe,text)
