@@ -469,6 +469,13 @@ fn llCowPairIR(g: LL) -> Unit {
     llLine(g,"  ret ptr %new }")
 }
 fn llRuntimeIR(g: LL) -> Unit {
+    llSoaInitializer(g,"i1")
+    llSoaInitializer(g,"i8")
+    llSoaInitializer(g,"i16")
+    llSoaInitializer(g,"i32")
+    llSoaInitializer(g,"i64")
+    llSoaInitializer(g,"double")
+
     llCowPairIR(g)
     llFreshInitializer(g,"i32")
     llFreshInitializer(g,"i64")
@@ -2147,6 +2154,135 @@ fn llSplitUse(c: Checker, n: Int32, name: Text) -> Bool {
 // Complete eligibility before emitting any initializer. The field map stores
 // SSA operands, indexed by binding ID and field name; there is no BV object,
 // byte offset, target padding or alignment to reproduce inside this region.
+// A packed array is a private local storage class, never an ABI-visible BV.
+// Reject every whole-array/whole-row occurrence, including raw identifiers in
+// binders. A field access nested inside a borrow/closure/receiver is not a read.
+fn llSoaProjection(c: Checker, n: Int32, name: Text) -> Bool {
+    if tag(c,n) != "FieldExpr" { return false }
+    let row = child(c,n,1)
+    if tag(c,row) != "IndexExpr" { return false }
+    let obj = child(c,row,1)
+    return tag(c,obj) == "NameExpr" && atom(c,obj,1) == name && !llMentionsSnapshot(c,child(c,row,2),name)
+}
+fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
+    if !llMentionsSnapshot(c,n,name) { return true }
+    if c.words[n] != "(" { return false }
+    let k = tag(c,n)
+    if k == "BorrowExpr" || k == "LambdaExpr" || k == "AsyncExpr" || k == "SpawnStmt" || k == "ParallelForStmt" || k == "DeferStmt" { return false }
+    let lhs = child(c,n,1)
+    if k == "CallExpr" && llMentionsSnapshot(c,lhs,name) { return false }
+    if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" {
+        if llMentionsSnapshot(c,lhs,name) && !(k == "FieldAssignStmt" && llSoaProjection(c,lhs,name)) { return false }
+        return llSoaUses(c,child(c,n,2),name)
+    }
+    if llSoaProjection(c,n,name) { return true }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if !llSoaUses(c,ch,name) { return false }
+        ch = sibling(c,ch)
+    }
+    return true
+}
+fn llSoaWidth(t: Text) -> Int32 {
+    if t == "Bool" || t == "UInt8" { return 1 }
+    if t == "UInt16" { return 2 }
+    if t == "Int32" || t == "UInt32" { return 4 }
+    if t == "UInt64" || t == "Float64" { return 8 }
+    return 0
+}
+fn llSoaInitializer(g: LL, ty: Text) -> Unit {
+    if number(g.c,"ll.soa.init:"+ty) == 0 { return }
+    llLine(g,"define private void @lf_soa_init_"+ty+"(ptr %lane, i32 %i, "+ty+" %v) {")
+    llLine(g,"  %slot = getelementptr "+ty+", ptr %lane, i32 %i")
+    llLine(g,"  store "+ty+" %v, ptr %slot")
+    llLine(g,"  ret void }")
+}
+fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
+    let c = g.c
+    if tag(c,literal) != "ArrayLiteral" || number(c,"ll.core") != 0 || needsCell(g.work,name) { return false }
+    if baseType(lfTy) != "Array" || concrete(g.work,literal) != lfTy { return false }
+    let rows = child(c,literal,1)
+    let n = arity(c,rows)
+    let rowTy = typeArg(lfTy,0)
+    let decl = number(c,"record:"+baseType(rowTy))
+    if n == 0 || decl == 0 { return false }
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,rowTy)
+    var types = Map{"#":""}
+    var bytes = 0
+    var member = child(c,members,0)
+    while member != 0 {
+        let t = subst(typeAt(c,member,2),mapping)
+        let w = llSoaWidth(t)
+        if w == 0 || n > (2147483647-bytes)/w { return false }
+        bytes = bytes+n*w
+        types[atom(c,member,1)] = t
+        member = sibling(c,member)
+    }
+    if bytes == 0 { return false }
+    var row = child(c,rows,0)
+    while row != 0 {
+        if tag(c,row) != "RecordLiteral" || concrete(g.work,row) != rowTy { return false }
+        var e = child(c,child(c,row,2),0)
+        while e != 0 {
+            let field = tag(c,e)
+            if !map_contains(types,field) || concrete(g.work,child(c,e,1)) != types[field] { return false }
+            e = sibling(c,e)
+        }
+        row = sibling(c,row)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSoaUses(c,use,name) { return false }
+        use = sibling(c,use)
+    }
+    mark(c,"ll.runtime",1)
+    if c.trace { visitSite(c,literal) }
+    let id = llId(c)
+    let key = llKey(id)+"soa."
+    let raw = llReg(g,"call ptr @lf_alloc(i64 "+int_to_text(bytes)+")")
+    // Descending native lane widths ensure alignment without padding. The
+    // invocation arena already supplies alignment for BV, double and u64.
+    var width = 8
+    var off = 0
+    while width > 0 {
+        member = child(c,members,0)
+        while member != 0 {
+            let field = atom(c,member,1)
+            let t = types[field]
+            if llSoaWidth(t) == width {
+                var lane = raw
+                if off != 0 { lane = llReg(g,"getelementptr i8, ptr "+raw+", i64 "+int_to_text(off)) }
+                save(c,key+"base:"+field,lane)
+                save(c,key+"type:"+field,t)
+                off = off+n*width
+            }
+            member = sibling(c,member)
+        }
+        width = width/2
+    }
+    row = child(c,rows,0)
+    var i = 0
+    while row != 0 {
+        if c.trace { visitSite(c,row) }
+        var e = child(c,child(c,row,2),0)
+        while e != 0 {
+            let field = tag(c,e)
+            let ty = llType(c,types[field])
+            let lane = fact(c,key+"base:"+field)
+            let value = llExpr(g,child(c,e,1))
+            mark(c,"ll.soa.init:"+ty,1)
+            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+int_to_text(i)+", "+ty+" "+value+")")
+            e = sibling(c,e)
+        }
+        i = i+1
+        row = sibling(c,row)
+    }
+    mark(c,key+"count",n)
+    mark(c,"ll.name:"+name,id)
+    save(c,llKey(id)+"lf",lfTy)
+    return true
+}
 fn llSplitLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
     let c = g.c
     if tag(c,literal) != "RecordLiteral" || number(c,"ll.core") != 0 || atom(c,stmt,4) != "false" || needsCell(g.work,name) { return false }
@@ -2204,6 +2340,7 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lfTy = typeAt(c,item,2)
             if lfTy == "" { lfTy = concrete(g.work,d) }
             else { lfTy = subst(lfTy,g.work.types) }
+            if llSoaLiteral(g,item,d,name,lfTy) { continue }
             if llSplitLiteral(g,item,d,name,lfTy) { continue }
             // A replacement of xs[i] must not change the earlier value.
             // A scoped, field-only binding can keep its descriptor on the stack.
