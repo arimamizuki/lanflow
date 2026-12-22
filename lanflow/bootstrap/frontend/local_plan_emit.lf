@@ -340,6 +340,8 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
     let out = arity(c,child(c,ordered[n-1],2))-1-sc
     if sc < 1 || sc > 64 || out < 1 || out > 64 { return false }
     let id = int_to_text(graph)
+    var counts = ""
+    var tables = ""
     var fns = ""
     var caps = ""
     for i in 0..n {
@@ -351,7 +353,13 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
         let end = v2Body(g,node,role,sc,out,sym)
         if end == 0 { return false }
         v2Step(g,role,end,sym)
-        if number(c,"ll.v2.plan") != 0 { planWorkStage(g,node,role,sc,out,sym) }
+        if number(c,"ll.v2.plan") != 0 {
+            let length = planWorkStage(g,node,role,sc,out,sym)
+            if number(c,"ll.plan.adaptive") != 0 {
+                counts = appendType(counts,"i32 "+int_to_text(length))
+                tables = appendType(tables,"ptr @lf_v2_work1_"+sym)
+            }
+        }
         fns = appendType(fns,"ptr @lf_v2_step_"+sym)
         if i > 0 {
             let cap = planCap(c,node)
@@ -363,6 +371,16 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
     llLine(g,"@lf_v2_caps_"+id+" = private constant ["+int_to_text(n-1)+" x i32] ["+caps+"]")
     if number(c,"ll.v2.plan") != 0 {
         llLine(g,"@lf_v2_workshape1_"+id+" = private constant [3 x i32] [i32 "+int_to_text(n)+",i32 "+int_to_text(sc)+",i32 0]")
+    }
+    var desc = ""
+    if number(c,"ll.plan.adaptive") != 0 && number(c,"ll.v2.plan") != 0 {
+        // Share the exact coefficient rows emitted by the static inspector;
+        // no duplicate estimator or runtime evaluation of a source helper.
+        let size = int_to_text(n)
+        llLine(g,"@lf_cost_counts_"+id+" = private constant ["+size+" x i32] ["+counts+"]")
+        llLine(g,"@lf_cost_tables_"+id+" = private constant ["+size+" x ptr] ["+tables+"]")
+        llLine(g,"@lf_cost_desc_"+id+" = private constant {i32,i32,i32,i32,ptr,ptr} {i32 1,i32 "+size+",i32 "+int_to_text(sc)+",i32 0,ptr @lf_cost_counts_"+id+",ptr @lf_cost_tables_"+id+"}")
+        desc = ",ptr @lf_cost_desc_"+id
     }
     mark(c,"v2.sc:"+id,sc)
     mark(c,"v2.out:"+id,out)
@@ -382,7 +400,7 @@ fn v2Graph(g: LL, graph: Int32) -> Bool {
     llLine(g,"  %scalars = alloca ["+int_to_text(sc)+" x i32]")
     llLine(g,"  %results = alloca ["+int_to_text(out)+" x i32]")
     for i in 0..sc { llLine(g,"  store i32 %s"+int_to_text(i)+",ptr "+v2Slots(g,"%scalars",i)) }
-    llLine(g,"  %rc = call i32 "+planV2Symbol(c)+"(i32 "+int_to_text(n)+",ptr @lf_v2_fns_"+id+",ptr @lf_v2_caps_"+id+",i32 1,ptr %span,i32 "+int_to_text(sc)+",ptr %scalars,i32 "+int_to_text(out)+",ptr %results)")
+    llLine(g,"  %rc = call i32 "+planV2Symbol(c)+"(i32 "+int_to_text(n)+",ptr @lf_v2_fns_"+id+",ptr @lf_v2_caps_"+id+",i32 1,ptr %span,i32 "+int_to_text(sc)+",ptr %scalars,i32 "+int_to_text(out)+",ptr %results"+desc+")")
     llLine(g,"  %ok = icmp eq i32 %rc,0")
     llLine(g,"  br i1 %ok,label %commit,label %fail")
     llLine(g,"fail:")
@@ -436,6 +454,7 @@ fn v2Find(c: Checker) -> Bool {
 }
 
 fn planV2Symbol(c: Checker) -> Text {
+    if number(c,"ll.plan.adaptive") != 0 { return "@lf_plan_run_v2_adaptive" }
     if number(c,"ll.plan.parallel") != 0 { return "@lf_plan_run_v2_parallel" }
     return "@lf_plan_run_v2"
 }

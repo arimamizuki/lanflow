@@ -115,7 +115,7 @@ fn workBlock(c:Checker,b:Int32,env:Map<Text,Int32>,rows:Map<Int32,Int32>,w:PlanW
 // Machine-readable IR schema: i32 tuples [metric, capture, lower, upper].
 // All rows describe one accepted item. Row -1 is constant; -1 as its upper
 // means this metric has no proven finite upper in this representation.
-fn planWorkStage(g:LL,decl:Int32,role:Int32,sc:Int32,out:Int32,sym:Text)->Unit {
+fn planWorkStage(g:LL,decl:Int32,role:Int32,sc:Int32,out:Int32,sym:Text)->Int32 {
     let c=g.c
     var env=Map{"#":0}
     let ps=child(c,decl,2)
@@ -145,4 +145,5 @@ fn planWorkStage(g:LL,decl:Int32,role:Int32,sc:Int32,out:Int32,sym:Text)->Unit {
         }
     }
     llLine(g,"@lf_v2_work1_"+sym+" = private constant ["+int_to_text(cnt)+" x [4 x i32]] ["+entries+"]")
+    return cnt
 }

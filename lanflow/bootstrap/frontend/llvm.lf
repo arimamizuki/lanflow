@@ -3038,7 +3038,9 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
     }
     if number(c,"ll.v2.plan") != 0 {
         let graphs = child(c,1,10)
-        llLine(g,"declare i32 "+planV2Symbol(c)+"(i32,ptr,ptr,i32,ptr,i32,ptr,i32,ptr)")
+        var extra = ""
+        if number(c,"ll.plan.adaptive") != 0 { extra = ",ptr" }
+        llLine(g,"declare i32 "+planV2Symbol(c)+"(i32,ptr,ptr,i32,ptr,i32,ptr,i32,ptr"+extra+")")
         for i in 0..arity(c,graphs) {
             let graph = child(c,graphs,i)
             if number(c,"v2.graph:"+int_to_text(graph)) != 0 && !v2Graph(g,graph) { return planIneligible(c) }
