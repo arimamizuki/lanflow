@@ -27,6 +27,7 @@ static BV *box(BV value) {
 
 void *lf_alloc(int64_t bytes) {
     if (bytes <= 0) bytes = 1;
+    if ((uint64_t)bytes > SIZE_MAX) b_fail("allocation overflow");
     return b_alloc(1, (size_t)bytes);
 }
 #ifdef LF_PARALLEL_POOL

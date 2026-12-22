@@ -413,10 +413,16 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  %v = getelementptr %BV, ptr %p, i32 0, i32 2")
     llLine(g,"  store ptr %s, ptr %v")
     llLine(g,"  ret ptr %p }")
-    llLine(g,"define private ptr @lf_group(i32 %k, i32 %n) { %p = call ptr @lf_alloc(i64 16)")
+    // Header and fixed-size slots share the invocation arena lifetime. Keep
+    // a distinct address inside the allocation even for an empty group.
+    llLine(g,"define private ptr @lf_group(i32 %k, i32 %n) {")
     llLine(g,"  %n64 = zext i32 %n to i64")
     llLine(g,"  %bytes = shl i64 %n64, 4")
-    llLine(g,"  %items = call ptr @lf_alloc(i64 %bytes)")
+    llLine(g,"  %total = add i64 %bytes, 16")
+    llLine(g,"  %empty = icmp eq i32 %n, 0")
+    llLine(g,"  %size = select i1 %empty, i64 17, i64 %total")
+    llLine(g,"  %p = call ptr @lf_alloc(i64 %size)")
+    llLine(g,"  %items = getelementptr %BV, ptr %p, i32 1")
     llLine(g,"  store i32 %k, ptr %p")
     llLine(g,"  %l = getelementptr %BV, ptr %p, i32 0, i32 1")
     llLine(g,"  store i32 %n, ptr %l")
