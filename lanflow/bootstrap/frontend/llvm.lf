@@ -294,6 +294,7 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
             let cp = llReg(g,"getelementptr i8, ptr "+dict+", i64 4")
             return llReg(g,"load i32, ptr "+cp)
         }
+        if n == number(c,"ll.range.bound.expr") { mark(c,"ll.range.bound.size",llArraySize(c,arg0)) }
         let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
         return llReg(g,"load i32, ptr "+lp)
     }
@@ -565,7 +566,7 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"bad: %key = call ptr @lf_int(i32 %i)")
     llLine(g,"  %error = call ptr @lf_at(ptr %v, ptr %key)")
     llLine(g,"  ret ptr %error")
-    llLine(g,"good: %slot = call ptr @lf_field(ptr %v, i32 %i)")
+    llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
     llLine(g,"  ret ptr %slot }")
     llLine(g,"define private ptr @lf_snapshot(ptr %src, ptr %dst) {")
     llLine(g,"  %v = load %BV, ptr %src")
@@ -641,35 +642,97 @@ fn llType(c: Checker, ty: Text) -> Text {
     }
     return reject(c, "direct LLVM: unsupported type " + ty)
 }
-// Fixed-size array literals with an immutable binding have a known length.
-// Only accept an exact decimal index. Never infer a bound from a prior read.
-fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
-    if tag(c,key) != "IntLiteral" { return false }
-    var size = 0
+// Only literals and aliases of immutable, fixed-size array values carry a
+// shape. No inference from a previous successful read, type name, or workload.
+fn llArraySize(c: Checker, obj: Int32) -> Int32 {
+    if tag(c,obj) == "ArrayLiteral" { return arity(c,child(c,obj,1)) }
     if tag(c,obj) == "NameExpr" {
         let id = number(c,"ll.name:"+atom(c,obj,1))
-        size = number(c,llKey(id)+"array.length")
-    } else if tag(c,obj) == "ArrayLiteral" {
-        size = arity(c,child(c,obj,1))
+        return number(c,llKey(id)+"array.length")
     }
-    if size <= 0 { return false }
-    let literal = atom(c,key,1)
-    let hi = size-1
-    var index = 0
+    return 0
+}
+// A signed Int32 decimal constant; reject anything we cannot represent
+// without wrapping. An unknown upper bound never licenses an unchecked GEP.
+fn llNatural(c: Checker, n: Int32) -> Int32 {
+    if tag(c,n) != "IntLiteral" { return -1 }
+    let literal = atom(c,n,1)
+    if text_len(literal) == 0 { return -1 }
+    var v = 0
     for i in 0..text_len(literal) {
-        let digit = text_byte_at(literal,i)-48
-        if digit < 0 || digit > 9 { return false }
-        if index > hi/10 || (index == hi/10 && digit > hi%10) { return false }
-        index = index*10+digit
+        let d = text_byte_at(literal,i)-48
+        if d < 0 || d > 9 || v > 214748364 || (v == 214748364 && d > 7) { return -1 }
+        v = v*10+d
     }
-    return text_len(literal) > 0
+    return v
+}
+fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
+    let size = llArraySize(c,obj)
+    if size <= 0 { return false }
+    if tag(c,key) == "NameExpr" {
+        let id = number(c,"ll.name:"+atom(c,key,1))
+        let upper = number(c,llKey(id)+"range.end")
+        return upper > 0 && upper <= size
+    }
+    let value = llNatural(c,key)
+    return value >= 0 && value < size
+}
+fn llReadArraySlot(g: LL, obj: Int32, target: Text, key: Int32) -> Text {
+    let index = llExpr(g,key)
+    var slot = "@lf_array_slot"
+    if llKnownSlot(g.c,obj,key) { slot = "@lf_proven_slot" }
+    return llReg(g,"call ptr "+slot+"(ptr "+target+", i32 "+index+")")
+}
+// Identify *only* non-effectful scalar leaves: a[k] and a[k].field,
+// where a is an ordinary array binding and k is a literal or SSA binding.
+// These rules are deliberately local; never reuse across calls, statements,
+// short-circuit edges, dereferences or mutation of any kind.
+fn llScalarIndexLeaf(g: LL, n: Int32) -> Int32 {
+    let c = g.c
+    var idx = n
+    if tag(c,n) == "FieldExpr" { idx = child(c,n,1) }
+    if tag(c,idx) != "IndexExpr" { return 0 }
+    let obj = child(c,idx,1)
+    let key = child(c,idx,2)
+    if tag(c,obj) != "NameExpr" || baseType(concrete(g.work,obj)) != "Array" || needsCell(g.work,atom(c,obj,1)) { return 0 }
+    if tag(c,key) != "IntLiteral" && (tag(c,key) != "NameExpr" || needsCell(g.work,atom(c,key,1))) { return 0 }
+    if idx != n && number(c,"record:"+baseType(concrete(g.work,idx))) == 0 { return 0 }
+    let ty = llType(c,concrete(g.work,n))
+    if ty == "ptr" || ty == "void" { return 0 }
+    return idx
+}
+fn llScalarAtSlot(g: LL, n: Int32, idx: Int32, slot: Text) -> Text {
+    var item = slot
+    if n != idx {
+        let field = llField(g,idx,atom(g.c,n,2))
+        item = llReg(g,"call ptr @lf_field(ptr "+slot+", i32 "+field+")")
+    }
+    return llUnbox(g,llType(g.c,concrete(g.work,n)),item)
 }
 fn llBinary(g: LL, n: Int32) -> Text {
     let c = g.c
     let a = child(c,n,1)
     let op = atom(c,n,2)
     let b = child(c,n,3)
-    let left = llExpr(g,a)
+    var left = ""
+    var right = ""
+    if op != "&&" && op != "||" {
+        let lhs = llScalarIndexLeaf(g,a)
+        if lhs != 0 {
+            let rhs = llScalarIndexLeaf(g,b)
+            if rhs != 0 {
+                let obj = child(c,lhs,1)
+                let key = child(c,lhs,2)
+                let key2 = child(c,rhs,2)
+                if atom(c,obj,1) == atom(c,child(c,rhs,1),1) && tag(c,key) == tag(c,key2) && atom(c,key,1) == atom(c,key2,1) {
+                    let slot = llReadArraySlot(g,obj,llObject(g,obj),key)
+                    left = llScalarAtSlot(g,a,lhs,slot)
+                    right = llScalarAtSlot(g,b,rhs,slot)
+                }
+            }
+        }
+    }
+    if left == "" { left = llExpr(g,a) }
     if op == "&&" || op == "||" {
         let rhs = llId(c)
         let join = llId(c)
@@ -685,7 +748,7 @@ fn llBinary(g: LL, n: Int32) -> Text {
         llStart(g,join)
         return llRead(c,join,tmp)
     }
-    let right = llExpr(g,b)
+    if right == "" { right = llExpr(g,b) }
     let lfA = concrete(g.work,a)
     let isUint = unsignedType(lfA)
     let ty = llType(c,lfA)
@@ -1207,17 +1270,22 @@ fn llValue(g: LL, n: Int32) -> Text {
         if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 {
             return llVariant(g,n,0)
         }
-        let target = llObject(g,obj)
+        var target = ""
+        let nested = child(c,obj,1)
+        // The immediate record field lookup has a compile-time key: no user
+        // code can run between selecting its array slot and loading the field.
+        // Never apply this to an escaping value, a reference or an outer index
+        // with a possibly effectful key.
+        if kind == "FieldExpr" && tag(c,obj) == "IndexExpr" && !isRef(concrete(g.work,obj)) && number(c,"record:"+baseType(concrete(g.work,obj))) != 0 && baseType(targetType(concrete(g.work,nested))) == "Array" {
+            target = llReadArraySlot(g,nested,llObject(g,nested),child(c,obj,2))
+        } else { target = llObject(g,obj) }
         let key = child(c,n,2)
         var result = ""
         if kind == "FieldExpr" {
             let field = llField(g,obj,c.words[key])
             result = llReg(g,"call ptr @lf_field(ptr "+target+", i32 "+field+")")
         } else if baseType(targetType(concrete(g.work,obj))) == "Array" {
-            let index = llExpr(g,key)
-            var slot = "@lf_array_slot"
-            if llKnownSlot(c,obj,key) { slot = "@lf_proven_slot" }
-            result = llReg(g,"call ptr "+slot+"(ptr "+target+", i32 "+index+")")
+            result = llReadArraySlot(g,obj,target,key)
             // A pointer to a mutable slot must never escape as a value.
             if llType(c,concrete(g.work,n)) == "ptr" {
                 var dst = ""
@@ -1373,8 +1441,20 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
             bound = llUnbox(g,"i32",high)
         } else if tag(c,content) == "RangeExpr" {
             let start = llExpr(g,child(c,content,1))
-            bound = llExpr(g,child(c,content,2))
+            let end = child(c,content,2)
+            let prevExpr = number(c,"ll.range.bound.expr")
+            let prevSize = number(c,"ll.range.bound.size")
+            mark(c,"ll.range.bound.expr",end)
+            mark(c,"ll.range.bound.size",0)
+            bound = llExpr(g,end)
+            var upper = number(c,"ll.range.bound.size")
+            mark(c,"ll.range.bound.expr",prevExpr)
+            mark(c,"ll.range.bound.size",prevSize)
+            if upper == 0 { upper = llNatural(c,end) }
             index = llBind(c,name,"i32",start)
+            // The checker binds for-induction names immutably. A signed
+            // half-open loop increments at most to its upper endpoint.
+            if upper > 0 && llNatural(c,child(c,content,1)) >= 0 { mark(c,llKey(index)+"range.end",upper) }
         } else {
             arrayValue = llExpr(g,content)
             elementLf = typeArg(concrete(g.work,content),0)
@@ -1663,15 +1743,16 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             if block == number(c,"ll.function.body") && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
                 mark(c,"ll.local.snapshot",d)
             }
+            // Resolve the RHS before binding a same-named local (shadowing).
+            var shape = 0
+            if baseType(lfTy) == "Array" && atom(c,item,4) == "false" && !needsCell(g.work,name) { shape = llArraySize(c,d) }
             let val = llStored(g,lfTy,d)
             mark(c,"ll.local.snapshot",oldSnapshot)
             let id = llBind(c,name,llType(c,lfTy),val)
             save(c,llKey(id)+"lf",lfTy)
             llCell(g,name,id,fact(c,llKey(id)+"ty"),val)
             if atom(c,item,4) == "false" { save(c,llKey(id)+"fixed",val) }
-            if tag(c,d) == "ArrayLiteral" && atom(c,item,4) == "false" && !needsCell(g.work,name) {
-                mark(c,llKey(id)+"array.length",arity(c,child(c,d,1)))
-            }
+            if shape > 0 { mark(c,llKey(id)+"array.length",shape) }
         } else if kind == "IndexAssignStmt" {
             let obj = llObject(g,child(c,a,1))
             let key = llArgument(g,child(c,a,2))
