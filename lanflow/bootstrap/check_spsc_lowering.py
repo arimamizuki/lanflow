@@ -29,6 +29,19 @@ def cases():
     yield "consumer_close",ex(recv="close(q)"),0,1
     yield "select",ex(recv="select { case x = recv(q) => { return } default => { return } }"),0,1
     yield "cancel",ex(recv="let t = cancel_token() let v = recv_cancel(q,t)"),0,1
+    # Unrelated effects do not gain access to this particular port.
+    yield "unrelated_spawn",ex(send="spawn { let t = 1 } send(q,1)"),1,0
+    yield "unrelated_async",ex(send="let job = async { return 7 } let n = await job send(q,n)"),1,0
+    yield "unrelated_defer",ex(send="defer { let x = 7 } send(q,1)"),1,0
+    yield "unrelated_select",ex(send="let other: Channel<Int32> = channel(1) select { case x = recv(other) => { return } default => {} } send(q,1)"),1,1
+    yield "try_sync",ex(send="try { send(q,1) } catch e { return }"),1,0
+    # Name-based proof is deliberately conservative across shadowing and
+    # storage; even an alias created outside a spawned subtree fails.
+    yield "shadow_in_task",ex(send="spawn { let q = 5 } send(q,1)"),-2,0
+    yield "captured_alias",ex(send="let alias = q spawn { send(alias,1) }"),0,1
+    yield "closure_capture",ex(send="let f = fn() -> Int32 { send(q,1) return 1 } let n = f()"),0,1
+    yield "hidden_record","record Box { port: Channel<Int32> }\n"+ex(send="let b = Box { port: q } spawn { send(b.port,1) }"),0,1
+    yield "select_alias",ex(recv="let a = q select { case x = recv(a) => { return } default => { return } }"),0,1
     yield "fanout", """stage source(safe: Channel<Int32>, other: Channel<Int32>) capacity 1 effects {concurrency} {
         send(safe,1) let a = other send(a,2)
     }
@@ -48,7 +61,8 @@ def main():
             lf.write_bytes(src.encode())
             run=subprocess.run([front,lf,"--emit-llvm"],capture_output=True,timeout=30)
             ir=run.stdout.decode()
-            if special == -1 and run.returncode and 'capacity must be positive' in ir:
+            diagnostic = {-1:'capacity must be positive', -2:'duplicate binding q'}.get(special)
+            if diagnostic and run.returncode and diagnostic in ir:
                 print(name,'rejected before lowering')
                 continue
             if run.returncode:

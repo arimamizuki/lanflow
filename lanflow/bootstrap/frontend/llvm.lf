@@ -1195,12 +1195,14 @@ fn llPortUses(c: Checker, n: Int32, port: Text, producer: Bool) -> Bool {
         return w != port && w != "send" && w != "recv" && w != "close"
     }
     let kind = tag(c,n)
-    if kind == "SpawnStmt" || kind == "AsyncExpr" || kind == "LambdaExpr" || kind == "ParallelForStmt" || kind == "DeferStmt" || kind == "SelectStmt" {
-        return false
-    }
-    // Only descend through known synchronous contexts when this port occurs.
-    // New control-flow or capture constructs must opt in after review.
-    let sync = " ( Block ExprStmt LetStmt AssignStmt IfStmt WhileStmt ForStmt DoWhileStmt ReturnStmt BinaryExpr UnaryExpr RangeExpr CallExpr "
+    // Effects are checked PER PORT. A nested task, deferred block or select
+    // can do unrelated work without acquiring this edge. Any mention there
+    // (including a shadowing binder) blocks specialization. Capturing an
+    // alias is already excluded at the point the alias would be created.
+    // Keep traversing unrelated subtrees to reject builtin-name shadowing.
+    // A synchronous try/catch runs both paths on this stage's thread. Its
+    // send/recv still use the existing catch-aware ABI and failure cleanup.
+    let sync = " ( Block ExprStmt LetStmt AssignStmt IfStmt WhileStmt ForStmt DoWhileStmt TryCatchStmt ReturnStmt BinaryExpr UnaryExpr RangeExpr CallExpr "
     if !text_contains(sync," "+kind+" ") && llMentionsSnapshot(c,n,port) { return false }
     if kind == "CallExpr" {
         let callee = child(c,n,1)
