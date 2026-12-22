@@ -1501,6 +1501,15 @@ fn llPrivateEdge(c: Checker, edges: Int32, e: Int32, capWord: Text) -> Bool {
 }
 fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     let c = g.c
+    if number(c,"ll.bytes.plan") == n {
+        // The other count arguments are proven to be the very same local;
+        // the entire argument list consists of immutable local names.
+        let raw = llExpr(g,child(c,args,0))
+        let count = llExpr(g,child(c,args,1))
+        let result = llExpr(g,child(c,args,arity(c,args)-1))
+        llLine(g,"  call void @lf_bytes_invoke(ptr "+raw+", i32 "+count+", ptr "+result+")")
+        return ""
+    }
     let edges = child(c,n,2)
     var inputs = Map{0:""}
     for i in 0..arity(c,args) { inputs[i] = llArgument(g,child(c,args,i)) }
@@ -2914,11 +2923,16 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
             break
         }
     }
-    let stages = child(c,1,9)
-    for i in 0..arity(c,stages) {
-        let decl = child(c,stages,i)
-        llLift(g,decl,"@stage"+int_to_text(decl))
+    if number(c,"ll.bytes.plan") != 0 && !planGraph(g) {
+        return planIneligible(c)
     }
+    if number(c,"ll.bytes.plan") == 0 {
+        let stages = child(c,1,9)
+        for i in 0..arity(c,stages) {
+            let decl = child(c,stages,i)
+            llLift(g,decl,"@stage"+int_to_text(decl))
+        }
+    } else { mark(c,"ll.runtime",1) }
     let impls = child(c,1,8)
     for i in 0..arity(c,impls) {
         let methods = child(c,child(c,impls,i),3)

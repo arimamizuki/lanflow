@@ -1,0 +1,33 @@
+stage source(q: Channel<Int32>, buf: Bytes, amount: Int32) capacity 2 effects {concurrency} {
+    for i in 0..amount {
+        let sample: Int32 = bytes_at(buf,i)
+        send(q,sample+1)
+    }
+}
+stage mapword(a: Channel<Int32>, b: Channel<Int32>, limit: Int32) capacity 7 effects {concurrency} {
+    for j in 0..limit {
+        let x: Int32 = recv(a)
+        send(b,x*3)
+    }
+    close(b)
+}
+stage sum(q: Channel<Int32>, amount: Int32, destination: Atomic<Int32>) capacity 3 effects {concurrency} {
+    var acc: Int32 = 0
+    for i in 0..amount {
+        let x = recv(q)
+        acc = acc+x
+    }
+    atomic_store(destination,acc)
+}
+pipeline batch { source -> mapword
+                 mapword -> sum }
+fn main() -> Int32 effects {io, concurrency} {
+    let args = program_args()
+    if len(args) < 1 { return 2 }
+    let data = bytes_from_text(args[0])
+    let count = bytes_len(data)
+    let answer = atomic(0)
+    batch(data,count,count,count,answer)
+    print(atomic_load(answer))
+    return 0
+}

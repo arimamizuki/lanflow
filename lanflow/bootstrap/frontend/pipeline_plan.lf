@@ -32,21 +32,61 @@ fn planMain(c: Checker, pipe: Text) -> Bool {
 // Source emits only from the immutable induction variable. Polling prepares
 // the first word lazily; no count changes until SENT. Later words are prepared
 // at the successful preceding ACK, never on a failed/full send.
+// The input proof links each stage's bound parameter to bytes_len of the
+// exact same immutable descriptor. Do not infer from a matching runtime value.
+fn planBound(c: Checker, loop: Int32, param: Int32) -> Bool {
+    let r = child(c,loop,2)
+    let end = child(c,r,2)
+    return tag(c,loop) == "ForStmt" && tag(c,r) == "RangeExpr" && llNatural(c,child(c,r,1)) == 0 && typeAt(c,param,2) == "Int32" && tag(c,end) == "NameExpr" && atom(c,end,1) == atom(c,param,1) && inferred(c,end) == "Int32"
+}
+fn planExtent(g: LL, count: Int32, dynamic: Bool) -> Text {
+    if !dynamic { return int_to_text(count) }
+    llLine(g,"  %lenptr = getelementptr { [4 x i32], ptr, i32 }, ptr %f, i32 0, i32 2")
+    llLine(g,"  %length = load i32, ptr %lenptr")
+    return "%length"
+}
+fn planByteRead(c: Checker, n: Int32, dataName: Text, idxName: Text) -> Bool {
+    let idx = child(c,child(c,n,2),1)
+    return stepCall(c,n,"bytes_at",dataName,2) && tag(c,idx) == "NameExpr" && atom(c,idx,1) == idxName && inferred(c,n) == "Int32"
+}
 fn planSource(g: LL, decl: Int32) -> Int32 {
     let c = g.c
     let params = child(c,decl,2)
     let p = child(c,params,0)
-    if arity(c,params) != 1 || typeAt(c,p,2) != "Channel<Int32>" { return -1 }
+    let dynamic = number(c,"ll.bytes.plan") != 0
+    if typeAt(c,p,2) != "Channel<Int32>" { return -1 }
+    if dynamic {
+        if arity(c,params) != 3 || typeAt(c,child(c,params,1),2) != "Bytes" { return -1 }
+    } else if arity(c,params) != 1 { return -1 }
     let items = child(c,child(c,decl,5),1)
     let loop = child(c,items,0)
-    let n = planLoop(c,loop)
+    var n = planLoop(c,loop)
+    if dynamic {
+        if !planBound(c,loop,child(c,params,2)) { return -1 }
+        n = 0
+    }
     if n < 0 { return -1 }
     let body = child(c,child(c,loop,3),1)
-    let stmt = child(c,body,0)
-    let call = child(c,stmt,1)
+    var stmt = child(c,body,0)
     let port = atom(c,p,1)
+    let idx = atom(c,loop,1)
+    var name = idx
+    var identity = false
+    if dynamic {
+        let bytes = atom(c,child(c,params,1),1)
+        if arity(c,body) == 2 {
+            let binding = stmt
+            if !planIntBinding(c,binding) || !planByteRead(c,child(c,binding,3),bytes,idx) { return -1 }
+            name = atom(c,binding,1)
+            stmt = sibling(c,binding)
+        } else if arity(c,body) == 1 {
+            identity = true
+            if !planByteRead(c,child(c,child(c,child(c,stmt,1),2),1),bytes,idx) { return -1 }
+        } else { return -1 }
+    } else if arity(c,body) != 1 { return -1 }
+    let call = child(c,stmt,1)
     let op = child(c,child(c,call,2),1)
-    if arity(c,body) != 1 || tag(c,stmt) != "ExprStmt" || !stepCall(c,call,"send",port,2) || !stepPure(c,op,atom(c,loop,1)) { return -1 }
+    if tag(c,stmt) != "ExprStmt" || !stepCall(c,call,"send",port,2) || (!identity && !stepPure(c,op,name)) { return -1 }
     var tail = sibling(c,loop)
     var endAction = "3"
     if tail != 0 && tag(c,tail) == "ExprStmt" && stepCall(c,child(c,tail,1),"close",port,1) {
@@ -56,16 +96,18 @@ fn planSource(g: LL, decl: Int32) -> Int32 {
     if !planTail(c,tail) { return -1 }
     llLine(g,"define private i32 @lf_plan_item(i32 %input) {")
     llLine(g,"entry:")
-    let val = stepExpr(g,op)
+    var val = "%input"
+    if !identity { val = stepExpr(g,op) }
     llLine(g,"  ret i32 "+val)
     llLine(g,"}")
     llLine(g,"define private i32 @lf_plan_source(ptr %f,i32 %ev,i32 %unused) {")
     llLine(g,"entry:")
+    let lim = planExtent(g,n,dynamic)
     llLine(g,"  %p = getelementptr i32, ptr %f, i32 1")
     llLine(g,"  %w = getelementptr i32, ptr %f, i32 2")
     llLine(g,"  %i = load i32, ptr %f")
     llLine(g,"  %ph = load i32, ptr %p")
-    llLine(g,"  %done = icmp eq i32 %i, "+int_to_text(n))
+    llLine(g,"  %done = icmp eq i32 %i, "+lim)
     llLine(g,"  br i1 %done, label %end, label %active")
     llLine(g,"active:")
     llLine(g,"  switch i32 %ev, label %bad [ i32 0, label %poll i32 2, label %sent ]")
@@ -78,14 +120,23 @@ fn planSource(g: LL, decl: Int32) -> Int32 {
     llLine(g,"advance:")
     llLine(g,"  %next = add i32 %i, 1")
     llLine(g,"  store i32 %next, ptr %f")
-    llLine(g,"  %last = icmp eq i32 %next, "+int_to_text(n))
+    llLine(g,"  %last = icmp eq i32 %next, "+lim)
     llLine(g,"  br i1 %last, label %finish, label %prepare")
     llLine(g,"finish:")
     llLine(g,"  store i32 0, ptr %p")
     llLine(g,"  ret i32 "+endAction)
     llLine(g,"prepare:")
     llLine(g,"  %index = phi i32 [ %i, %poll ], [ %next, %advance ]")
-    llLine(g,"  %out = call i32 @lf_plan_item(i32 %index)")
+    var item = "%index"
+    if dynamic {
+        llLine(g,"  %dp = getelementptr { [4 x i32], ptr, i32 },ptr %f,i32 0,i32 1")
+        llLine(g,"  %data = load ptr, ptr %dp")
+        llLine(g,"  %pos = getelementptr i8, ptr %data, i32 %index")
+        llLine(g,"  %byte = load i8, ptr %pos")
+        llLine(g,"  %unsigned = zext i8 %byte to i32")
+        item = "%unsigned"
+    }
+    llLine(g,"  %out = call i32 @lf_plan_item(i32 "+item+")")
     llLine(g,"  store i32 %out, ptr %w")
     llLine(g,"  store i32 1, ptr %p")
     llLine(g,"  br label %ready")
@@ -115,15 +166,21 @@ fn planSink(g: LL, decl: Int32) -> Int32 {
     let c = g.c
     let ps = child(c,decl,2)
     let p = child(c,ps,0)
-    let result = child(c,ps,1)
-    if arity(c,ps) != 2 || typeAt(c,p,2) != "Channel<Int32>" || typeAt(c,result,2) != "Atomic<Int32>" { return -1 }
+    let dynamic = number(c,"ll.bytes.plan") != 0
+    var result = child(c,ps,1)
+    if dynamic { result = child(c,ps,2) }
+    if (dynamic && arity(c,ps) != 3) || (!dynamic && arity(c,ps) != 2) || typeAt(c,p,2) != "Channel<Int32>" || typeAt(c,result,2) != "Atomic<Int32>" { return -1 }
     let items = child(c,child(c,decl,5),1)
     let init = child(c,items,0)
     let loop = child(c,items,1)
     let publish = child(c,items,2)
     if !planIntBinding(c,init) || atom(c,init,4) != "true" || llNatural(c,child(c,init,3)) != 0 { return -1 }
     let acc = atom(c,init,1)
-    let count = planLoop(c,loop)
+    var count = planLoop(c,loop)
+    if dynamic {
+        if !planBound(c,loop,child(c,ps,1)) { return -1 }
+        count = 0
+    }
     if count < 0 || tag(c,publish) != "ExprStmt" || !planTail(c,sibling(c,publish)) { return -1 }
     let storeCall = child(c,publish,1)
     let src = child(c,child(c,storeCall,2),1)
@@ -141,8 +198,9 @@ fn planSink(g: LL, decl: Int32) -> Int32 {
     if tag(c,rhs) != "BinaryExpr" || inferred(c,rhs) != "Int32" || op == "" || tag(c,a) != "NameExpr" || atom(c,a,1) != acc || !stepPure(c,b,atom(c,read,1)) { return -1 }
     llLine(g,"define private i32 @lf_plan_sink(ptr %f,i32 %ev,i32 %input) {")
     llLine(g,"entry:")
+    let lim = planExtent(g,count,dynamic)
     llLine(g,"  %i = load i32, ptr %f")
-    llLine(g,"  %full = icmp eq i32 %i, "+int_to_text(count))
+    llLine(g,"  %full = icmp eq i32 %i, "+lim)
     llLine(g,"  %req = select i1 %full, i32 3, i32 0")
     llLine(g,"  switch i32 %ev, label %bad [ i32 0, label %poll i32 1, label %ack ]")
     llLine(g,"poll:")
@@ -157,7 +215,7 @@ fn planSink(g: LL, decl: Int32) -> Int32 {
     llLine(g,"  store i32 %new, ptr %p")
     llLine(g,"  %next = add i32 %i, 1")
     llLine(g,"  store i32 %next, ptr %f")
-    llLine(g,"  %last = icmp eq i32 %next, "+int_to_text(count))
+    llLine(g,"  %last = icmp eq i32 %next, "+lim)
     llLine(g,"  %res = select i1 %last, i32 3, i32 0")
     llLine(g,"  ret i32 %res")
     llLine(g,"bad:")
@@ -187,7 +245,9 @@ fn planGraph(g: LL) -> Bool {
     if n < 2 || n > 64 || arity(c,graphs) != 1 { return false }
     let graph = child(c,graphs,0)
     let pipe = atom(c,graph,1)
-    if intrinsic(pipe) != "" || !planMain(c,pipe) { return false }
+    let dynamic = number(c,"ll.bytes.plan") != 0
+    if intrinsic(pipe) != "" || (!dynamic && !planMain(c,pipe)) { return false }
+    if dynamic && number(c,"ll.bytes.plan") != graph { return false }
     let edges = child(c,graph,2)
     if arity(c,edges) != n-1 { return false }
     var after = Map{0:0}
@@ -229,7 +289,7 @@ fn planGraph(g: LL) -> Bool {
                 if planSink(g,cur) != length || map_contains(after,cur) { return false }
             } else {
                 symbol = "@lf_step_"+atom(c,cur,1)
-                if !stepStage(g,cur) || planLoop(c,child(c,child(c,child(c,cur,5),1),0)) != length { return false }
+                if !stepStage(g,cur) || (!dynamic && planLoop(c,child(c,child(c,child(c,cur,5),1),0)) != length) { return false }
             }
         }
         callbacks = appendType(callbacks,"ptr "+symbol)
@@ -240,6 +300,28 @@ fn planGraph(g: LL) -> Bool {
     }
     llLine(g,"@callbacks = private constant ["+int_to_text(n)+" x ptr] ["+callbacks+"]")
     llLine(g,"@caps = private constant ["+int_to_text(n-1)+" x i32] ["+caps+"]")
+    if dynamic {
+        llLine(g,"declare i32 @lf_plan_run_bytes(i32,ptr,ptr,ptr,i32,ptr)")
+        llLine(g,"define private void @lf_bytes_invoke(ptr %raw,i32 %n,ptr %slot) {")
+        llLine(g,"entry:")
+        llLine(g,"  %sink = alloca [4 x i32]")
+        llLine(g,"  %dp = getelementptr %BV, ptr %raw, i32 0,i32 2")
+        llLine(g,"  %data = load ptr, ptr %dp")
+        llLine(g,"  %rc = call i32 @lf_plan_run_bytes(i32 "+int_to_text(n)+",ptr @callbacks,ptr @caps,ptr %data,i32 %n,ptr %sink)")
+        llLine(g,"  %ok = icmp eq i32 %rc, 0")
+        llLine(g,"  br i1 %ok, label %commit, label %failure")
+        llLine(g,"commit:")
+        llLine(g,"  %vp = getelementptr i32, ptr %sink, i32 3")
+        llLine(g,"  %val = load i32, ptr %vp")
+        llLine(g,"  %word = call ptr @lf_int(i32 %val)")
+        llLine(g,"  %unused = call ptr @lf_atomic_store(ptr %slot,ptr %word)")
+        llLine(g,"  ret void")
+        llLine(g,"failure:")
+        llLine(g,"  call void @llvm.trap()")
+        llLine(g,"  unreachable")
+        llLine(g,"}")
+        return true
+    }
     llLine(g,"declare i32 @lf_plan_run(i32,ptr,ptr,ptr)")
     llLine(g,"define i32 @lf_plan_execute(ptr %out) {")
     llLine(g,"  %rc = call i32 @lf_plan_run(i32 "+int_to_text(n)+",ptr @callbacks,ptr @caps,ptr %out)")
@@ -261,10 +343,21 @@ fn planGraph(g: LL) -> Bool {
     llLine(g,"declare void @llvm.trap()")
     return true
 }
+// Probe status 3 exclusively means a well-checked but ineligible graph.
+fn planIneligible(c: Checker) -> Int32 effects {io} {
+    if number(c,"ll.plan.probe") != 0 { return 3 }
+    print("err unsupported experimental pipeline plan; use --emit-llvm")
+    return 1
+}
 fn planModule(c: Checker) -> Int32 effects {io} {
+    let graphs = child(c,1,10)
+    if arity(c,graphs) == 1 && planInputMain(c,child(c,graphs,0)) {
+        mark(c,"ll.bytes.plan",child(c,graphs,0))
+        return llProgram(c)
+    }
     let work = Emitter { c:c, lines:Map{0:""}, counters:Map{"count":0}, types:Map{"#":""}, instance:0 }
     let g = LL { c:c, lines:work.lines, work:work }
-    if !planGraph(g) { print("err unsupported experimental pipeline plan; use --emit-llvm") return 1 }
+    if !planGraph(g) { return planIneligible(c) }
     for i in 0..number(c,"ll.size") { print(g.lines[i]) }
     return 0
 }

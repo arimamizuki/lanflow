@@ -8,6 +8,7 @@ import frontend.modules
 import frontend.ssa
 import frontend.llvm
 import frontend.stage_steps
+import frontend.plan_input
 import frontend.pipeline_plan
 fn main() -> Int32 effects {io} {
     let args: Array<Text> = program_args()
@@ -26,7 +27,7 @@ fn main() -> Int32 effects {io} {
     if len(args) > 1 {
         let core = args[1] == "--emit-stdlib"
         let deps = args[1] == "--deps"
-        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || args[1] == "--emit-stage-steps" || args[1] == "--emit-pipeline-plan" || core || deps {
+        if args[1] == "--check" || args[1] == "--borrow" || args[1] == "--emit-c" || args[1] == "--emit-llvm" || args[1] == "--emit-stage-steps" || args[1] == "--emit-pipeline-plan" || args[1] == "--probe-pipeline-plan" || core || deps {
             var start = 2
             if trace { start = 3 }
             var k = start
@@ -48,7 +49,10 @@ fn main() -> Int32 effects {io} {
             if core { mark(c,"ll.core",1) }
             var diagnostic = checkTree(c)
             if diagnostic == "" && args[1] != "--check" { diagnostic = checkLoans(c) }
-            if diagnostic == "" && args[1] == "--emit-pipeline-plan" { return planModule(c) }
+            if diagnostic == "" && (args[1] == "--emit-pipeline-plan" || args[1] == "--probe-pipeline-plan") {
+                if args[1] == "--probe-pipeline-plan" { mark(c,"ll.plan.probe",1) }
+                return planModule(c)
+            }
             if diagnostic == "" && args[1] == "--emit-stage-steps" { return stepModule(c) }
             if diagnostic == "" && (args[1] == "--emit-llvm" || core) { return llProgram(c) }
             if diagnostic == "" && args[1] == "--emit-c" { return emitProgram(c) }

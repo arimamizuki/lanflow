@@ -32,7 +32,8 @@ fn stepCall(c: Checker, n: Int32, op: Text, port: Text, size: Int32) -> Bool {
 fn stepStage(g: LL, decl: Int32) -> Bool {
     let c = g.c
     let ps = child(c,decl,2)
-    if arity(c,ps) != 2 { return false }
+    let dynamic = number(c,"ll.bytes.plan") != 0
+    if (!dynamic && arity(c,ps) != 2) || (dynamic && arity(c,ps) != 3) { return false }
     let a = child(c,ps,0)
     let b = child(c,ps,1)
     if typeAt(c,a,2) != "Channel<Int32>" || typeAt(c,b,2) != "Channel<Int32>" { return false }
@@ -40,7 +41,11 @@ fn stepStage(g: LL, decl: Int32) -> Bool {
     let loop = child(c,items,0)
     if tag(c,loop) != "ForStmt" { return false }
     let r = child(c,loop,2)
-    let length = llNatural(c,child(c,r,2))
+    var length = llNatural(c,child(c,r,2))
+    if dynamic {
+        if !planBound(c,loop,child(c,ps,2)) { return false }
+        length = 0
+    }
     if tag(c,r) != "RangeExpr" || llNatural(c,child(c,r,1)) != 0 || length < 0 { return false }
     let inName = atom(c,a,1)
     let outName = atom(c,b,1)
@@ -73,9 +78,9 @@ fn stepStage(g: LL, decl: Int32) -> Bool {
     }
     var finish = "3"
     if closeAction { finish = "2" }
-    let lim = int_to_text(length)
     llLine(g,"define i32 @lf_step_"+title+"(ptr %f, i32 %ev, i32 %input) {")
     llLine(g,"entry:")
+    let lim = planExtent(g,length,dynamic)
     llLine(g,"  %pp = getelementptr i32, ptr %f, i32 1")
     llLine(g,"  %pv = getelementptr i32, ptr %f, i32 2")
     llLine(g,"  %ph = load i32, ptr %pp")
