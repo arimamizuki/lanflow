@@ -2215,10 +2215,9 @@ fn llSoaIndexedValue(c: Checker, row: Int32, name: Text) -> Bool {
 }
 fn llSoaProjection(c: Checker, n: Int32, name: Text) -> Bool {
     if tag(c,n) != "FieldExpr" { return false }
-    let row = child(c,n,1)
-    if tag(c,row) != "IndexExpr" { return false }
-    let obj = child(c,row,1)
-    return tag(c,obj) == "NameExpr" && atom(c,obj,1) == name && !llMentionsSnapshot(c,child(c,row,2),name)
+    let parent = child(c,n,1)
+    if llSoaIndexedValue(c,parent,name) { return true }
+    return tag(c,parent) == "FieldExpr" && llSoaIndexedValue(c,child(c,parent,1),name)
 }
 // A nested statement-style write (if admitted by an expression form) must
 // not change the parent value captured by the outer update before its RHS.
@@ -2235,7 +2234,8 @@ fn llSoaRhsWrites(c: Checker, n: Int32, name: Text) -> Bool {
     }
     return false
 }
-fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
+fn llSoaUses(g: LL, n: Int32, name: Text) -> Bool {
+    let c = g.c
     if !llMentionsSnapshot(c,n,name) { return true }
     if c.words[n] != "(" { return false }
     let k = tag(c,n)
@@ -2245,17 +2245,17 @@ fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
     if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" {
         if llMentionsSnapshot(c,lhs,name) {
             let whole = k == "IndexAssignStmt" && llSoaIndexedValue(c,lhs,name)
-            let field = k == "FieldAssignStmt" && llSoaProjection(c,lhs,name)
+            let field = k == "FieldAssignStmt" && llSoaProjection(c,lhs,name) && llSoaWidth(concrete(g.work,lhs)) != 0
             if !whole && !field { return false }
         }
         let rhs = child(c,n,2)
         if llSoaProjection(c,lhs,name) && llSoaRhsWrites(c,rhs,name) { return false }
-        return llSoaUses(c,rhs,name)
+        return llSoaUses(g,rhs,name)
     }
     if llSoaProjection(c,n,name) || llSoaIndexedValue(c,n,name) { return true }
     var ch = child(c,n,0)
     while ch != 0 {
-        if !llSoaUses(c,ch,name) { return false }
+        if !llSoaUses(g,ch,name) { return false }
         ch = sibling(c,ch)
     }
     return true
@@ -2274,6 +2274,67 @@ fn llSoaInitializer(g: LL, ty: Text) -> Unit {
     llLine(g,"  store "+ty+" %v, ptr %slot")
     llLine(g,"  ret void }")
 }
+// Enumerate leaves in nominal declaration order, retaining exact types
+// for both the child records and scalar leaves. Only one record nesting
+// level is admitted; recursive, opaque, reference or deeper shapes decline.
+fn llSoaPlan(c: Checker, ty: Text, prefix: Text, depth: Int32, first: Int32, paths: Map<Int32,Text>, layout: Map<Text,Text>) -> Int32 {
+    let decl = number(c,"record:"+baseType(ty))
+    if decl == 0 || depth > 1 { return -1 }
+    let fields = child(c,decl,2)
+    var field = child(c,fields,0)
+    if field == 0 { return -1 }
+    let mapping = specialize(c,decl,ty)
+    var ordered = paths
+    var types = layout
+    var next = first
+    while field != 0 {
+        let path = prefix+atom(c,field,1)
+        let member = subst(typeAt(c,field,2),mapping)
+        types[path] = member
+        if llSoaWidth(member) != 0 {
+            if next == 2147483647 { return -1 }
+            ordered[next] = path
+            next = next+1
+        } else {
+            next = llSoaPlan(c,member,path+".",depth+1,next,ordered,types)
+            if next < 0 { return -1 }
+        }
+        field = sibling(c,field)
+    }
+    return next
+}
+fn llSoaExactLiteral(g: LL, expr: Int32, ty: Text, prefix: Text, types: Map<Text,Text>) -> Bool {
+    let c = g.c
+    if tag(c,expr) != "RecordLiteral" || concrete(g.work,expr) != ty { return false }
+    var e = child(c,child(c,expr,2),0)
+    while e != 0 {
+        let path = prefix+tag(c,e)
+        let v = child(c,e,1)
+        if !map_contains(types,path) || types[path] != concrete(g.work,v) { return false }
+        if llSoaWidth(types[path]) == 0 && !llSoaExactLiteral(g,v,types[path],path+".",types) { return false }
+        e = sibling(c,e)
+    }
+    return true
+}
+// Visit initializers in written order, recursively at each nested literal.
+fn llSoaInitTree(g: LL, row: Int32, index: Int32, key: Text, prefix: Text, types: Map<Text,Text>) -> Unit {
+    let c = g.c
+    if c.trace { visitSite(c,row) }
+    var e = child(c,child(c,row,2),0)
+    while e != 0 {
+        let path = prefix+tag(c,e)
+        let v = child(c,e,1)
+        if llSoaWidth(types[path]) == 0 { llSoaInitTree(g,v,index,key,path+".",types) }
+        else {
+            let ty = llType(c,types[path])
+            let lane = fact(c,key+"base:"+path)
+            let value = llExpr(g,v)
+            mark(c,"ll.soa.init:"+ty,1)
+            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+int_to_text(index)+", "+ty+" "+value+")")
+        }
+        e = sibling(c,e)
+    }
+}
 fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
     let c = g.c
     if tag(c,literal) != "ArrayLiteral" || number(c,"ll.core") != 0 || needsCell(g.work,name) { return false }
@@ -2283,34 +2344,24 @@ fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> B
     let rowTy = typeArg(lfTy,0)
     let decl = number(c,"record:"+baseType(rowTy))
     if n == 0 || decl == 0 { return false }
-    let members = child(c,decl,2)
-    let mapping = specialize(c,decl,rowTy)
-    var types = Map{"#":""}
+    let types = Map{"#":""}
+    let paths = Map{0:""}
+    let leaves = llSoaPlan(c,rowTy,"",0,0,paths,types)
+    if leaves <= 0 { return false }
     var bytes = 0
-    var member = child(c,members,0)
-    while member != 0 {
-        let t = subst(typeAt(c,member,2),mapping)
-        let w = llSoaWidth(t)
+    for k in 0..leaves {
+        let w = llSoaWidth(types[paths[k]])
         if w == 0 || n > (2147483647-bytes)/w { return false }
         bytes = bytes+n*w
-        types[atom(c,member,1)] = t
-        member = sibling(c,member)
     }
-    if bytes == 0 { return false }
     var row = child(c,rows,0)
     while row != 0 {
-        if tag(c,row) != "RecordLiteral" || concrete(g.work,row) != rowTy { return false }
-        var e = child(c,child(c,row,2),0)
-        while e != 0 {
-            let field = tag(c,e)
-            if !map_contains(types,field) || concrete(g.work,child(c,e,1)) != types[field] { return false }
-            e = sibling(c,e)
-        }
+        if !llSoaExactLiteral(g,row,rowTy,"",types) { return false }
         row = sibling(c,row)
     }
     var use = sibling(c,stmt)
     while use != 0 {
-        if !llSoaUses(c,use,name) { return false }
+        if !llSoaUses(g,use,name) { return false }
         use = sibling(c,use)
     }
     mark(c,"ll.runtime",1)
@@ -2323,35 +2374,23 @@ fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> B
     var width = 8
     var off = 0
     while width > 0 {
-        member = child(c,members,0)
-        while member != 0 {
-            let field = atom(c,member,1)
-            let t = types[field]
+        for k in 0..leaves {
+            let path = paths[k]
+            let t = types[path]
             if llSoaWidth(t) == width {
                 var lane = raw
                 if off != 0 { lane = llReg(g,"getelementptr i8, ptr "+raw+", i64 "+int_to_text(off)) }
-                save(c,key+"base:"+field,lane)
-                save(c,key+"type:"+field,t)
+                save(c,key+"base:"+path,lane)
+                save(c,key+"type:"+path,t)
                 off = off+n*width
             }
-            member = sibling(c,member)
         }
         width = width/2
     }
     row = child(c,rows,0)
     var i = 0
     while row != 0 {
-        if c.trace { visitSite(c,row) }
-        var e = child(c,child(c,row,2),0)
-        while e != 0 {
-            let field = tag(c,e)
-            let ty = llType(c,types[field])
-            let lane = fact(c,key+"base:"+field)
-            let value = llExpr(g,child(c,e,1))
-            mark(c,"ll.soa.init:"+ty,1)
-            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+int_to_text(i)+", "+ty+" "+value+")")
-            e = sibling(c,e)
-        }
+        llSoaInitTree(g,row,i,key,"",types)
         i = i+1
         row = sibling(c,row)
     }
