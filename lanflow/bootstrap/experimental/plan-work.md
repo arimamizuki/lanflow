@@ -11,3 +11,32 @@ Unoptimized direct LLVM IR from either v2 schedule contains private constants na
 - Conditional blocks and short-circuit right sides need not execute; upper may include both paths and lower excludes optional work. A coefficient that would overflow Int32 is never wrapped: upper becomes unknown; lower is clipped or the unrepresentable term is omitted. Cross-stage / total counts may exceed 64 bits. Use checked arithmetic or arbitrary-precision integers, never wrap a threshold comparison.
 - `python bootstrap/experimental/plan_work.py app.ll --scalars 1000 5` gives per-stage and whole-region intervals for that explicit capture vector without executing the file. With multiple graphs pass `--graph` followed by the integer ID appearing in the IR. The tool rejects invalid schema or capture arity. No fitted threshold or adaptive default is provided.
 
+
+## Explicit adaptive live representation (version 1)
+
+Only a request for the adaptive schedule emits a call to
+`lf_plan_run_v2_adaptive`. Its first nine arguments are the existing v2
+signature, unchanged (including edge capacities, borrowed spans, actual
+scalar values and private output temporary). The final argument points to an
+immutable module-local object equivalent to this C layout:
+
+    struct descriptor {
+        int32_t version, stages, captures, extent_capture;
+        const int32_t *stage_row_counts;
+        const int32_t (*const *stage_tables)[4];
+    };
+
+There are exactly `stages` lengths and pointers, in callback order; each
+points at the very same work1 table used by the offline inspector. The object
+is tied to that graph even in modules with several regions. No helper is
+called, byte inspected, scalar expression re-evaluated, or live counter
+recorded to construct it. The descriptor ABI is a trusted compiler-to-host
+interface; it does not promise safety when fed arbitrary pointers.
+
+Only proven synchronous regions get this mode. No eligible region means
+probe status 3 (ordinary fallback may be selected by the driver); language
+errors still return status 1. For an eligible region, unknown bounds or
+insufficient evidence must permit conservative serial execution, with the
+same private outputs and a single commit. Neither normal nor serial/parallel
+plan ABI gains an argument. Source-work summaries alone are not timing
+evidence, and cannot authorize a new default or replay after execution.
