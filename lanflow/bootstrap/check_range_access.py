@@ -4,6 +4,7 @@ python3 bootstrap/check_range_access.py BUILD/stage3 BUILD/llvm_runtime.o --clan
 """
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -51,7 +52,7 @@ CASES = [
         fn get(data:Array<Pair>, k:Int32) -> Pair { return data[k] }
         fn main() -> Int32 { var data = [Pair { a:12,b:30 }]
         let old=get(data,0) data[0]=Pair { a:1,b:0 }
-        print(old.a+old.b) return 0 }""", 0, 1, 1, 0, "42\n", ""),
+        print(old.a+old.b) return 0 }""", 0, 1, 2, 0, "42\n", ""),
     ("separate_getters_after_store",
      """record Item { v:Int32 }
         fn get(a:Array<Item>, i:Int32) -> Int32 { let tmp=a[i] return tmp.v }
@@ -119,6 +120,21 @@ def main():
                         got = user.count("call ptr @"+symbol+"(")
                         if count is not None and got != count:
                             raise AssertionError((name, symbol, got, count))
+                    if name == "escaping_snapshots":
+                        # get(data,k) must snapshot the array element, while the
+                        # later record store must copy into the checked destination.
+                        # Checking only the module-wide count could hide a removed read
+                        # snapshot behind an unrelated extra store (or vice versa).
+                        def slots(helper):
+                            return set(re.findall(r"^\s*(%[A-Za-z0-9_.]+) = call ptr @"
+                                                  + helper + r"\(", user, re.MULTILINE))
+                        read, write = slots("lf_array_slot"), slots("lf_array_write_slot")
+                        copies = re.findall(r"call ptr @lf_snapshot\(ptr (%[A-Za-z0-9_.]+), "
+                                            r"ptr (%[A-Za-z0-9_.]+)\)", user)
+                        if (len(read) != 1 or len(write) != 1 or len(copies) != 2 or
+                                sorted((src in read, dst in write) for src, dst in copies) !=
+                                [(False, True), (True, False)]):
+                            raise AssertionError((name, "read and write snapshots", read, write, copies))
                     if name == "dynamic_accessor_pair":
                         # Unoptimized user IR has two genuinely separate accesses.
                         # After inlining the first successful guard dominates the
