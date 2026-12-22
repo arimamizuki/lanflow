@@ -19,7 +19,7 @@ GROUPS = {
     "containers": "map put at map_contains map_contains_word map_contains_i32_word map_get index_ref load store",
     "errors": "unwrap try_unwrap unwrap_result try_unwrap_result pending restore_error catch",
     "tasks": "closure invoke launch await stage parallel",
-    "channels": "channel send try_send recv recv_i32 close select select_case cancel_token cancel is_cancelled recv_cancel",
+    "channels": "channel send try_send recv recv_i32 send_i32_word try_send_i32_word recv_i32_word close select select_case cancel_token cancel is_cancelled recv_cancel",
     "synchronization": "atomic atomic_load atomic_store atomic_add mutex lock unlock mutex_get mutex_set",
     "platform": "read_file write_file now_ms sleep_ms env_get",
     "sockets": "tcp_listen tcp_listener_port tcp_accept tcp_connect tcp_read tcp_write tcp_read_bytes tcp_write_bytes tcp_close",

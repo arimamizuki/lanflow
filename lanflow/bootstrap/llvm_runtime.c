@@ -228,6 +228,11 @@ BV *lf_send(BV *q, BV *x) { b_send(*q, *x); return NULL; }
 BV *lf_try_send(BV *q, BV *x) { b_try_send(*q, *x); return NULL; }
 BV *lf_recv(BV *q) { return box(b_recv(*q)); }
 BV *lf_recv_i32(BV *q) { return box(b_recv_i32(*q)); }
+/* Scalar transport changes only the call ABI. The shared queue still owns
+   a by-value BV copy, including during a rendezvous or a select. */
+void lf_send_i32_word(BV *q, int32_t x) { b_send(*q, bi(x)); }
+void lf_try_send_i32_word(BV *q, int32_t x) { b_try_send(*q, bi(x)); }
+int32_t lf_recv_i32_word(BV *q) { return b_recv_i32(*q).i; }
 BV *lf_close(BV *q) { b_close(*q); return NULL; }
 BV *lf_select(BV *arg) { return box(b_select(*arg)); }
 BV *lf_select_case(BV *chs, int32_t blocking) {

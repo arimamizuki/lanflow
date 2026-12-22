@@ -318,6 +318,20 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
         let idx = llExpr(g,child(c,args,1))
         return llReg(g,"call i32 @lf_byte_at(ptr "+obj+", i32 "+idx+")")
     }
+    // The queue copies its BV payload by value. Do not allocate a transient
+    // wrapper for a statically known Int32 on either side of that copy.
+    if name == "send" && concrete(g.work,child(c,args,1)) == "Int32" {
+        let q = llExpr(g,child(c,args,0))
+        let item = llExpr(g,child(c,args,1))
+        var target = "lf_send_i32_word"
+        if number(c,"usesCatch") != 0 { target = "lf_try_send_i32_word" }
+        llLine(g,"  call void @"+target+"(ptr "+q+", i32 "+item+")")
+        return ""
+    }
+    if name == "recv" && concrete(g.work,n) == "Int32" {
+        let q = llExpr(g,child(c,args,0))
+        return llReg(g,"call i32 @lf_recv_i32_word(ptr "+q+")")
+    }
     if name == "bytes_slice" {
         let obj = llExpr(g,child(c,args,0))
         let lo = llExpr(g,child(c,args,1))
@@ -335,7 +349,6 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     var target = name
     if name == "unwrap" && number(c,"usesCatch") != 0 { target = "try_unwrap" }
     if name == "send" && number(c,"usesCatch") != 0 { target = "try_send" }
-    if name == "recv" && concrete(g.work,n) == "Int32" { target = "recv_i32" }
     if name == "unwrap" && baseType(concrete(g.work,child(c,args,0))) == "Result" {
         target = target + "_result"
     }
@@ -620,6 +633,9 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_recv(ptr)")
     llLine(g,"declare ptr @lf_recv_i32(ptr)")
+    llLine(g,"declare void @lf_send_i32_word(ptr, i32)")
+    llLine(g,"declare void @lf_try_send_i32_word(ptr, i32)")
+    llLine(g,"declare i32 @lf_recv_i32_word(ptr)")
     llLine(g,"declare ptr @lf_try_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_close(ptr)")
     llLine(g,"declare ptr @lf_select(ptr)")

@@ -274,5 +274,11 @@
     "source": "fn tapped(out: &mut Int32) -> Int32 {\n    *out = *out + 1\n    return -7\n}\nfn main() -> Int32 {\n    var m: Map<Int32, Int32> = Map{}\n    if map_contains(m, -7) { return 1 }\n    var alias = m\n    alias[-7] = 9\n    var calls = 0\n    if !map_contains(m, tapped(&mut calls)) || calls != 1 { return 2 }\n    let wide: UInt32 = 4294967295\n    let u: Map<UInt32, Int32> = Map{wide: 3}\n    if !map_contains(u, wide) { return 3 }\n    let t: Map<Text, Int32> = Map{\"\": 0}\n    if !map_contains(t, \"\") || map_contains(t, \"x\") { return 4 }\n    if !text_contains(\"\", \"\") || text_contains(\"\", \"x\") { return 5 }\n    if !text_contains(\"xyxy\", \"yx\") || text_contains(\"xyxy\", \"yy\") { return 6 }\n    let missing: Option<Int32> = none()\n    try {\n        if map_contains(m, unwrap(missing)) { return 7 }\n        return 8\n    } catch msg { print(msg) }\n    return 0\n}\n",
     "status": 0,
     "stdout": "unwrap called on none\n"
+  },
+  {
+    "name": "channel_native_i32_transport",
+    "source": "fn moveWord(q: Channel<Int32>, x: Int32) -> Int32 {\n    send(q,x)\n    return recv(q)\n}\nfn main() -> Int32 {\n    let q: Channel<Int32> = channel(1)\n    var x = -2147483647\n    send(q,x)\n    x = 0\n    if recv(q) != -2147483647 || moveWord(q, x) != 0 { return 1 }\n    send(q,2147483647)\n    close(q)\n    if recv(q) != 2147483647 || recv(q) != 0 { return 2 }\n    let text: Channel<Text> = channel(1)\n    send(text,\"value\")\n    if recv(text) != \"value\" { return 3 }\n    close(text)\n    try { send(q,x) } catch e { print(e) return 0 }\n    return 4\n}\n",
+    "status": 0,
+    "stdout": "send on closed channel\n"
   }
 ]
