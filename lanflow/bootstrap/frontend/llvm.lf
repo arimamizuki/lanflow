@@ -702,6 +702,7 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_stage(ptr, ptr, i32, i32)")
     llLine(g,"declare void @lf_parallel(ptr, i32, i32, i32)")
     llLine(g,"declare ptr @lf_channel(ptr)")
+    llLine(g,"declare ptr @lf_channel_spsc_i32(ptr)")
     llLine(g,"declare ptr @lf_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_recv(ptr)")
     llLine(g,"declare ptr @lf_recv_i32(ptr)")
@@ -1184,6 +1185,81 @@ fn llExpr(g: LL, n: Int32) -> Text {
 }
 
 
+// A graph edge has one assigned endpoint at each end, but a channel parameter
+// may still escape or be used in both directions. Deny every use of its name
+// except a direct typed builtin in the stage thread. Scanning raw atoms also
+// rejects shadowing, assignments, shorthand names and future unknown uses.
+fn llPortUses(c: Checker, n: Int32, port: Text, producer: Bool) -> Bool {
+    if c.words[n] != "(" {
+        let w = c.words[n]
+        return w != port && w != "send" && w != "recv" && w != "close"
+    }
+    let kind = tag(c,n)
+    if kind == "SpawnStmt" || kind == "AsyncExpr" || kind == "LambdaExpr" || kind == "ParallelForStmt" || kind == "DeferStmt" || kind == "SelectStmt" {
+        return false
+    }
+    // Only descend through known synchronous contexts when this port occurs.
+    // New control-flow or capture constructs must opt in after review.
+    let sync = " ( Block ExprStmt LetStmt AssignStmt IfStmt WhileStmt ForStmt DoWhileStmt ReturnStmt BinaryExpr UnaryExpr RangeExpr CallExpr "
+    if !text_contains(sync," "+kind+" ") && llMentionsSnapshot(c,n,port) { return false }
+    if kind == "CallExpr" {
+        let callee = child(c,n,1)
+        let op = atom(c,callee,1)
+        if tag(c,callee) == "NameExpr" && (op == "send" || op == "recv" || op == "close") {
+            let args = child(c,n,2)
+            let a = child(c,args,0)
+            if tag(c,a) == "NameExpr" && atom(c,a,1) == port {
+                if number(c,"fn:"+op) != 0 || number(c,"pipeline:"+op) != 0 || baseType(inferred(c,callee)) == "Fn" { return false }
+                if op == "recv" { return !producer && arity(c,args) == 1 && inferred(c,n) == "Int32" }
+                if op == "close" { return producer && arity(c,args) == 1 }
+                let payload = child(c,args,1)
+                return producer && arity(c,args) == 2 && inferred(c,payload) == "Int32" && llPortUses(c,payload,port,producer)
+            }
+            return llPortUses(c,args,port,producer)
+        }
+    }
+    var k = child(c,n,0)
+    while k != 0 {
+        if !llPortUses(c,k,port,producer) { return false }
+        k = sibling(c,k)
+    }
+    return true
+}
+// Use the same input-then-output edge order that llPipeline uses to bind argv.
+fn llEdgeEnd(c: Checker, edges: Int32, edge: Int32, side: Int32) -> Bool {
+    let title = atom(c,edge,side)
+    let stageId = number(c,"stage:"+title)
+    let params = child(c,stageId,2)
+    for i in 0..arity(c,params) {
+        let name = atom(c,child(c,params,i),1)
+        if name == "send" || name == "recv" || name == "close" { return false }
+    }
+    var slot = 0
+    for pass in 0..2 {
+        var e = child(c,edges,0)
+        while e != 0 {
+            if atom(c,e,1-pass) == title {
+                if edge == e && 1-pass == side {
+                    let p = child(c,params,slot)
+                    return typeAt(c,p,2) == "Channel<Int32>" && llPortUses(c,child(c,stageId,5),atom(c,p,1),side == 0)
+                }
+                slot = slot+1
+            }
+            e = sibling(c,e)
+        }
+    }
+    return false
+}
+fn llPrivateEdge(c: Checker, edges: Int32, e: Int32, capWord: Text) -> Bool {
+    // Restrict the first version to positive decimal capacities fitting i32.
+    let n = text_len(capWord)
+    if n == 0 || n > 9 || text_byte_at(capWord,0) == 48 { return false }
+    for i in 0..n {
+        let d = text_byte_at(capWord,i)
+        if d < 48 || d > 57 { return false }
+    }
+    return llEdgeEnd(c,edges,e,0) && llEdgeEnd(c,edges,e,1)
+}
 fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     let c = g.c
     let edges = child(c,n,2)
@@ -1194,7 +1270,9 @@ fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     while e != 0 {
         let target = number(c,"stage:"+atom(c,e,1))
         let cap = llBox(g,"i32",atom(c,target,3))
-        channels[e] = llReg(g,"call ptr @lf_channel(ptr "+cap+")")
+        var ctor = "lf_channel"
+        if llPrivateEdge(c,edges,e,atom(c,target,3)) { ctor = "lf_channel_spsc_i32" }
+        channels[e] = llReg(g,"call ptr @"+ctor+"(ptr "+cap+")")
         e = sibling(c,e)
     }
     var seen = Map{"":true}
