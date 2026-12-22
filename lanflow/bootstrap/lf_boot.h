@@ -26,6 +26,13 @@ static inline void b_lock(void){AcquireSRWLockExclusive(&b_mu);}
 static inline void b_unlock(void){ReleaseSRWLockExclusive(&b_mu);}
 static inline void b_wait(void){SleepConditionVariableSRW(&b_cv,&b_mu,INFINITE,0);}
 static inline void b_wake(void){WakeAllConditionVariable(&b_cv);}
+typedef CONDITION_VARIABLE BNotify;
+#define B_NOTIFY_INIT CONDITION_VARIABLE_INIT
+static inline int b_notify_init(BNotify *c){InitializeConditionVariable(c);return 0;}
+static inline void b_notify_free(BNotify *c){(void)c;}
+static inline void b_notify_wait(BNotify *c){SleepConditionVariableSRW(c,&b_mu,INFINITE,0);}
+static inline void b_notify_one(BNotify *c){WakeConditionVariable(c);}
+static inline void b_notify_all(BNotify *c){WakeAllConditionVariable(c);}
 #else
 #include <pthread.h>
 #include <unistd.h>
@@ -39,6 +46,13 @@ static inline void b_lock(void){pthread_mutex_lock(&b_mu);}
 static inline void b_unlock(void){pthread_mutex_unlock(&b_mu);}
 static inline void b_wait(void){pthread_cond_wait(&b_cv,&b_mu);}
 static inline void b_wake(void){pthread_cond_broadcast(&b_cv);}
+typedef pthread_cond_t BNotify;
+#define B_NOTIFY_INIT PTHREAD_COND_INITIALIZER
+static inline int b_notify_init(BNotify *c){return pthread_cond_init(c,NULL);}
+static inline void b_notify_free(BNotify *c){pthread_cond_destroy(c);}
+static inline void b_notify_wait(BNotify *c){pthread_cond_wait(c,&b_mu);}
+static inline void b_notify_one(BNotify *c){pthread_cond_signal(c);}
+static inline void b_notify_all(BNotify *c){pthread_cond_broadcast(c);}
 #endif
 typedef struct BBlock {
     struct BBlock *prev, *idle;
@@ -52,8 +66,10 @@ typedef struct BBlock {
 static BBlock *b_blocks, *b_idle;
 static _Thread_local BBlock *b_heap;
 static inline void b_sock_drain(void);
+static inline void b_channel_drain(void);
 static inline void b_finish(void) {
     b_sock_drain();
+    b_channel_drain();
     b_idle=NULL;
     b_heap=NULL;
     while(b_blocks){ BBlock *p=b_blocks; b_blocks=p->prev; free(p); }
@@ -339,12 +355,50 @@ static inline int b_status(BV x){
     if(b_error)b_fail(b_error);
     return x.i;
 }
+/* Single-channel waiters only depend on one queue and one direction.
+   Compound predicates (select and cancellable receives) share a separate
+   condition. All predicate checks, registration and notifications still
+   use b_mu: a select scan and its commit remain atomic across queues. */
+typedef struct { BNotify cv; size_t n; } BWaitGroup;
+typedef struct BChannelWaits {
+    struct BChannelWaits *next;
+    BWaitGroup send,recv;
+} BChannelWaits;
+static BChannelWaits *b_channel_waits;
+static BWaitGroup b_observers={B_NOTIFY_INIT,0};
+static inline void b_group_wait(BWaitGroup *g){
+    g->n++;b_notify_wait(&g->cv);g->n--;
+}
+static inline void b_group_wake(BWaitGroup *g,int all){
+    if(!g->n)return;
+    if(all)b_notify_all(&g->cv);else b_notify_one(&g->cv);
+}
+static inline void b_channel_drain(void){
+    /* b_finish runs only after all workers have joined. */
+    while(b_channel_waits){
+        BChannelWaits *w=b_channel_waits;b_channel_waits=w->next;
+        b_notify_free(&w->send.cv);b_notify_free(&w->recv.cv);free(w);
+    }
+}
 typedef struct {
+    BChannelWaits *waits;
+    size_t observers;
     BV *buf;
     int cap,read,write,count,closed;
     uint64_t received;
     const char *stage_error;
 } BChannel;
+/* Allocate OS conditions only on a channel's first plain blocking wait.
+   b_alloc may take b_mu, so do not use it inside this critical section. */
+static inline BChannelWaits *b_channel_conditions(BChannel *q){
+    if(!q->waits){
+        BChannelWaits *w=calloc(1,sizeof(*w));
+        if(!w || b_notify_init(&w->send.cv) || b_notify_init(&w->recv.cv))
+            b_fail("channel condition initialization failed");
+        w->next=b_channel_waits;b_channel_waits=q->waits=w;
+    }
+    return q->waits;
+}
 static inline int b_advance_slot(int slot,int cap){
 #ifdef LF_STDLIB
     return lfcore_next_slot(slot,cap);
@@ -376,22 +430,24 @@ static inline BV b_try_send(BV handle,BV value){
        Wait for our own receipt, not for a possibly refilled slot to be empty. */
 #ifdef LF_STDLIB
     int state;
-    while((state=lfcore_send_state(q->count,q->cap,q->closed))==0)b_wait();
+    while((state=lfcore_send_state(q->count,q->cap,q->closed))==0)b_group_wait(&b_channel_conditions(q)->send);
     if(state<0)return b_send_closed(q);
 #else
-    while(!q->closed && q->count==(q->cap?q->cap:1))b_wait();
+    while(!q->closed && q->count==(q->cap?q->cap:1))b_group_wait(&b_channel_conditions(q)->send);
     if(q->closed)return b_send_closed(q);
 #endif
     uint64_t before=q->received;
     q->buf[q->write]=value;
     q->write=b_advance_slot(q->write,q->cap);
-    q->count++;b_wake();
+    q->count++;
+    if(q->waits)b_group_wake(&q->waits->recv,0);
+    if(q->observers)b_group_wake(&b_observers,1);
     if(!q->cap){
 #ifdef LF_STDLIB
-        while((state=lfcore_ack_state(q->received!=before,q->closed))==0)b_wait();
+        while((state=lfcore_ack_state(q->received!=before,q->closed))==0)b_group_wait(&b_channel_conditions(q)->send);
         if(state<0)return b_send_closed(q);
 #else
-        while(q->received==before&&!q->closed)b_wait();
+        while(q->received==before&&!q->closed)b_group_wait(&b_channel_conditions(q)->send);
         if(q->received==before)return b_send_closed(q);
 #endif
     }
@@ -406,13 +462,16 @@ static inline BV b_send(BV handle,BV value){
 static inline BV b_take_locked(BChannel *q){
     BV value=q->buf[q->read];
     q->read=b_advance_slot(q->read,q->cap);
-    q->count--;q->received++;b_wake();
+    q->count--;q->received++;
+    /* Buffered: one slot became available. Rendezvous: the offer owner
+       needs its ACK, and a different sender can post the next offer. */
+    if(q->waits)b_group_wake(&q->waits->send,!q->cap);
     return value;
 }
 static inline BV b_recv_impl(BV handle,int zero_on_closed){
     BChannel *q=handle.ptr;b_lock();
     int state;
-    while((state=b_receive_state(q,0))==0)b_wait();
+    while((state=b_receive_state(q,0))==0)b_group_wait(&b_channel_conditions(q)->recv);
     if(state<0){
         b_unlock();
         if(zero_on_closed)return bi(0);
@@ -431,7 +490,9 @@ static inline BV b_close_with_error(BV handle,const char *cause){
 #else
     if(!q->cap)q->count=0;
 #endif
-    b_wake();b_unlock();return bi(0);
+    if(q->waits){b_group_wake(&q->waits->send,1);b_group_wake(&q->waits->recv,1);}
+    if(q->observers)b_group_wake(&b_observers,1);
+    b_unlock();return bi(0);
 }
 static inline BV b_close(BV handle){return b_close_with_error(handle,NULL);}
 static uint32_t b_sel_rr;
@@ -458,7 +519,12 @@ static inline int b_select_case(BV *chs,int n,int blocking,BV *out){
             if(!state)open=1;
         }
         if(picked>=0||!blocking||!open)break;
-        b_wait();
+        /* Register under b_mu before sleeping: no change can slip
+           between the failed scan and registration. Duplicate cases
+           increment and decrement symmetrically. */
+        for(int i=0;i<n;i++)((BChannel *)chs[i].ptr)->observers++;
+        b_group_wait(&b_observers);
+        for(int i=0;i<n;i++)((BChannel *)chs[i].ptr)->observers--;
     }
     b_unlock();
     return picked;
@@ -470,12 +536,14 @@ static inline BV b_select(BV arg){
 }
 typedef struct { int cancelled; } BCancel;
 static inline BV b_cancel_token(void){return (BV){B_CANCEL,0,.ptr=b_alloc(1,sizeof(BCancel))};}
-static inline BV b_cancel(BV tok){BCancel *c=tok.ptr;b_lock();c->cancelled=1;b_wake();b_unlock();return bi(0);}
+static inline BV b_cancel(BV tok){BCancel *c=tok.ptr;b_lock();c->cancelled=1;b_group_wake(&b_observers,1);b_unlock();return bi(0);}
 static inline BV b_is_cancelled(BV tok){BCancel *c=tok.ptr;b_lock();int r=c->cancelled;b_unlock();return bb(r);}
 static inline BV b_recv_cancel(BV handle,BV tok){
     BChannel *q=handle.ptr;BCancel *c=tok.ptr;b_lock();
     int state;
-    while((state=b_receive_state(q,c->cancelled))==0)b_wait();
+    while((state=b_receive_state(q,c->cancelled))==0){
+        q->observers++;b_group_wait(&b_observers);q->observers--;
+    }
     if(state>0){
         BV value=b_take_locked(q);
         b_unlock();return b_some(value);
