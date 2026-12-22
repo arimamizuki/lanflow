@@ -406,7 +406,70 @@ fn llByteAccess(g: LL) -> Unit {
     llLine(g,"  %r = zext i8 %b to i32")
     llLine(g,"  ret i32 %r }")
 }
+// Construct two immutable record generations in one arena block. The inner
+// header is already a field of the outer payload; only its items need storage.
+// Neither old payload is mutated. One- or odd-depth paths keep lf_with, and
+// unexpected runtime shapes retain the original inner-then-outer checks.
+fn llCowPairIR(g: LL) -> Unit {
+    if number(g.c,"ll.cow.pair") == 0 { return }
+    llLine(g,"define private void @lf_copy_siblings(ptr %dst, ptr %src, i32 %n, i32 %i) {")
+    llLine(g,"  %ix = zext i32 %i to i64")
+    llLine(g,"  %nx = zext i32 %n to i64")
+    llLine(g,"  %pre = shl i64 %ix, 4")
+    llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %pre, i1 false)")
+    llLine(g,"  %next = add i64 %ix, 1")
+    llLine(g,"  %after = sub i64 %nx, %next")
+    llLine(g,"  %bytes = shl i64 %after, 4")
+    llLine(g,"  %ds = getelementptr %BV, ptr %dst, i64 %next")
+    llLine(g,"  %ss = getelementptr %BV, ptr %src, i64 %next")
+    llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %ds, ptr %ss, i64 %bytes, i1 false)")
+    llLine(g,"  ret void }")
+    llLine(g,"define private ptr @lf_with_pair(ptr %outer, i32 %n, i32 %i, ptr %inner, i32 %m, i32 %j, ptr %x) {")
+    llLine(g,"  %olp = getelementptr %BV, ptr %outer, i32 0, i32 1")
+    llLine(g,"  %ilp = getelementptr %BV, ptr %inner, i32 0, i32 1")
+    llLine(g,"  %ol = load i32, ptr %olp")
+    llLine(g,"  %il = load i32, ptr %ilp")
+    llLine(g,"  %oc = icmp eq i32 %ol, %n")
+    llLine(g,"  %ic = icmp eq i32 %il, %m")
+    llLine(g,"  %shape = and i1 %oc, %ic")
+    llLine(g,"  %oi = icmp ult i32 %i, %n")
+    llLine(g,"  %ij = icmp ult i32 %j, %m")
+    llLine(g,"  %indices = and i1 %oi, %ij")
+    llLine(g,"  %ok = and i1 %shape, %indices")
+    llLine(g,"  br i1 %ok, label %pair, label %fallback")
+    llLine(g,"fallback: %old1 = call ptr @lf_with(ptr %inner, i32 %j, ptr %x)")
+    llLine(g,"  %old2 = call ptr @lf_with(ptr %outer, i32 %i, ptr %old1)")
+    llLine(g,"  ret ptr %old2")
+    llLine(g,"pair: %n64 = zext i32 %n to i64")
+    llLine(g,"  %m64 = zext i32 %m to i64")
+    llLine(g,"  %both = add i64 %n64, %m64")
+    llLine(g,"  %total = add i64 %both, 1")
+    llLine(g,"  %bytes = shl i64 %total, 4")
+    llLine(g,"  %new = call ptr @lf_alloc(i64 %bytes)")
+    llLine(g,"  %out = getelementptr %BV, ptr %new, i64 1")
+    llLine(g,"  %in = getelementptr %BV, ptr %out, i64 %n64")
+    llLine(g,"  %ih = getelementptr %BV, ptr %out, i32 %i")
+    llLine(g,"  %ohdr = load %BV, ptr %outer")
+    llLine(g,"  store %BV %ohdr, ptr %new")
+    llLine(g,"  %ihdr = load %BV, ptr %inner")
+    llLine(g,"  store %BV %ihdr, ptr %ih")
+    llLine(g,"  %osrcp = getelementptr %BV, ptr %outer, i32 0, i32 2")
+    llLine(g,"  %isrcp = getelementptr %BV, ptr %inner, i32 0, i32 2")
+    llLine(g,"  %osrc = load ptr, ptr %osrcp")
+    llLine(g,"  %isrc = load ptr, ptr %isrcp")
+    llLine(g,"  %op = getelementptr %BV, ptr %new, i32 0, i32 2")
+    llLine(g,"  %ip = getelementptr %BV, ptr %ih, i32 0, i32 2")
+    llLine(g,"  store ptr %out, ptr %op")
+    llLine(g,"  store ptr %in, ptr %ip")
+    llLine(g,"  call void @lf_copy_siblings(ptr %out, ptr %osrc, i32 %n, i32 %i)")
+    llLine(g,"  call void @lf_copy_siblings(ptr %in, ptr %isrc, i32 %m, i32 %j)")
+    llLine(g,"  %dst = getelementptr %BV, ptr %in, i32 %j")
+    llLine(g,"  %leaf = load %BV, ptr %x")
+    llLine(g,"  store %BV %leaf, ptr %dst")
+    llLine(g,"  ret ptr %new }")
+}
 fn llRuntimeIR(g: LL) -> Unit {
+    llCowPairIR(g)
     llFreshInitializer(g,"i32")
     llFreshInitializer(g,"i64")
     llFreshInitializer(g,"double")
@@ -1841,6 +1904,20 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     } else { updated = llBoxAs(g,leaf,raw) }
     var j = depth - 1
     while j >= 0 {
+        if j > 0 {
+            let outer = child(c,nodes[depth-j],1)
+            let inner = child(c,nodes[depth-1-j],1)
+            let od = number(c,"record:"+baseType(targetType(concrete(g.work,outer))))
+            let id = number(c,"record:"+baseType(targetType(concrete(g.work,inner))))
+            if od != 0 && id != 0 {
+                let on = int_to_text(arity(c,child(c,od,2)))
+                let inn = int_to_text(arity(c,child(c,id,2)))
+                mark(c,"ll.cow.pair",1)
+                updated = llReg(g,"call ptr @lf_with_pair(ptr "+objs[j-1]+", i32 "+on+", i32 "+fields[j-1]+", ptr "+objs[j]+", i32 "+inn+", i32 "+fields[j]+", ptr "+updated+")")
+                j = j-2
+                continue
+            }
+        }
         updated = llReg(g,"call ptr @lf_with(ptr "+objs[j]+", i32 "+fields[j]+", ptr "+updated+")")
         j = j - 1
     }

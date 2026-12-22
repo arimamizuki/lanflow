@@ -47,9 +47,9 @@ def main():
                 body = funcs[0]
                 if any(op in body for op in ("call ptr @lf_at(", "call void @lf_put(", "call ptr @lf_int(")):
                     raise RuntimeError("generic allocation/dispatch in typed nested update")
-                if (body.count("call ptr @lf_array_slot("), body.count("call ptr @lf_with("),
-                    body.count("call void @lf_write_i32(")) != (1, 2, 1):
-                    raise RuntimeError("expected one checked slot, two value copies and one scalar write")
+                if (body.count("call ptr @lf_array_slot("), body.count("call ptr @lf_with_pair("),
+                    body.count("call void @lf_write_i32(")) != (1, 1, 1):
+                    raise RuntimeError("expected one checked slot, one fused nested copy and one scalar write")
             for opt in ("-O0","-O3"):
                 command(row,"cc",[args.clang,*FLAGS,opt,ir,build/"llvm_runtime.o",*THREADS,"-o",exe],work)
                 command(row,"run",[exe],work,status,out,err)
