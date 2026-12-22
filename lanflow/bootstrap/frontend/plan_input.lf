@@ -83,6 +83,9 @@ fn planInputMain(c: Checker, graph: Int32) -> Bool {
             if atom(c,s,4) != "false" { return false }
             let name = atom(c,s,1)
             let init = child(c,s,3)
+            // A declared width can introduce a checked narrowing on storage.
+            // Treat it as a different provenance, even when the RHS is a length.
+            if atom(c,s,2) != "~" && typeAt(c,s,2) != inferred(c,init) { return false }
             if sink == name || map_contains(locals,"v:"+name) { return false }
             if inputOp(c,init,"atomic",1) {
                 if sink != "" || inferred(c,init) != "Atomic<Int32>" || llNatural(c,child(c,child(c,init,2),0)) != 0 { return false }
@@ -104,14 +107,14 @@ fn planInputMain(c: Checker, graph: Int32) -> Bool {
     let args = child(c,invoke,2)
     let raw = child(c,args,0)
     let n = child(c,args,1)
-    if tag(c,raw) != "NameExpr" || tag(c,n) != "NameExpr" { return false }
+    if tag(c,raw) != "NameExpr" || inferred(c,raw) != "Bytes" || tag(c,n) != "NameExpr" || inferred(c,n) != "Int32" { return false }
     let data = atom(c,raw,1)
     let extent = atom(c,n,1)
     if !map_contains(locals,"v:"+data) || locals["v:"+data] != "Bytes" || !map_contains(locals,"extent:"+extent) || locals["extent:"+extent] != data { return false }
     for i in 1..stages+1 {
-        if !inputNamed(c,child(c,args,i),extent) { return false }
+        if !inputNamed(c,child(c,args,i),extent) || inferred(c,child(c,args,i)) != "Int32" { return false }
     }
-    if !inputNamed(c,child(c,args,stages+1),sink) { return false }
+    if !inputNamed(c,child(c,args,stages+1),sink) || inferred(c,child(c,args,stages+1)) != "Atomic<Int32>" { return false }
     let post = sibling(c,s)
     if tag(c,post) == "ReturnStmt" && sibling(c,post) == 0 { return inputResult(c,child(c,post,1),sink) }
     let ret = sibling(c,post)
