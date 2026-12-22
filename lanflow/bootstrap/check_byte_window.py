@@ -53,6 +53,8 @@ def main():
       "commuted":(BASE.replace("raw,base+j","raw,j+base"),True,7,False),
       "text":(TEXT,True,7,True),
       "mutable":(BASE.replace("for j","var b=base for j").replace("raw,base+j","raw,b+j"),False,7,False),
+      "mutable_receiver":(BASE.replace("for j","var view=raw for j").replace("bytes_at(raw,base+j)","bytes_at(view,base+j)"),False,7,False),
+      "foreign":('extern "C" fn foreign_read(p:Int32)->Int32\n'+BASE,False,7,False),
       "unknown_bound":(BASE.replace("for j in 0..7","let bound=bytes_len(raw) for j in 0..bound"),False,None,False),
       "other_call":("fn ident(a:Int32)->Int32{return a}\n"+BASE.replace("r*5","ident(r)*5"),False,7,False),
       "two_calls":(BASE.replace("r*5","r*5+bytes_at(raw,j)*0"),False,7,False),
