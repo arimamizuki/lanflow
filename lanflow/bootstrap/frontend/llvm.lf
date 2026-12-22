@@ -285,6 +285,21 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
         let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
         return llReg(g,"load i32, ptr "+lp)
     }
+    // These predicates return a native word; no heap BV is needed to transport Bool.
+    if name == "text_contains" || name == "map_contains" {
+        let obj = llExpr(g,child(c,args,0))
+        let key = child(c,args,1)
+        var target = name + "_word"
+        var arg = ""
+        if name == "map_contains" && concrete(g.work,key) == "Int32" {
+            target = "map_contains_i32_word"
+            arg = "i32 " + llExpr(g,key)
+        } else {
+            arg = "ptr " + llArgument(g,key)
+        }
+        let bit = llReg(g,"call i32 @lf_"+target+"(ptr "+obj+", "+arg+")")
+        return llReg(g,"icmp ne i32 "+bit+", 0")
+    }
     if name == "len" {
         let arg0 = child(c,args,0)
         let obj = llExpr(g,arg0)
@@ -542,6 +557,7 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_concat(ptr, ptr)")
     llLine(g,"declare i32 @lf_compare(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_contains(ptr, ptr)")
+    llLine(g,"declare i32 @lf_text_contains_word(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_slice(ptr, ptr, ptr)")
     llLine(g,"declare ptr @lf_text_split(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_replace(ptr, ptr, ptr)")
@@ -573,6 +589,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  store %BV %v, ptr %dst")
     llLine(g,"  ret ptr %dst }")
     llLine(g,"declare ptr @lf_map_contains(ptr, ptr)")
+    llLine(g,"declare i32 @lf_map_contains_word(ptr, ptr)")
+    llLine(g,"declare i32 @lf_map_contains_i32_word(ptr, i32)")
     llLine(g,"declare ptr @lf_map_get(ptr, ptr)")
     llLine(g,"declare ptr @lf_index_ref(ptr, ptr, i32)")
     llLine(g,"declare ptr @lf_load(ptr)")

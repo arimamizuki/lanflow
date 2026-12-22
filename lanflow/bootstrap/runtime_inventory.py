@@ -15,8 +15,8 @@ from bootstrap.check_direct import EXE, HERE, find_tool
 
 GROUPS = {
     "process": "alloc start finish program_args",
-    "text": "concat compare text_contains text_slice text_split text_replace text_join int_to_text text_from_utf8 external_text external_bytes",
-    "containers": "map put at map_contains map_get index_ref load store",
+    "text": "concat compare text_contains text_contains_word text_slice text_split text_replace text_join int_to_text text_from_utf8 external_text external_bytes",
+    "containers": "map put at map_contains map_contains_word map_contains_i32_word map_get index_ref load store",
     "errors": "unwrap try_unwrap unwrap_result try_unwrap_result pending restore_error catch",
     "tasks": "closure invoke launch await stage parallel",
     "channels": "channel send try_send recv recv_i32 close select select_case cancel_token cancel is_cancelled recv_cancel",

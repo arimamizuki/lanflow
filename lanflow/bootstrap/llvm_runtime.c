@@ -51,16 +51,18 @@ int32_t lf_compare(BV *a, BV *b) { return b_cmp(*a, *b); }
 #ifdef LF_STDLIB
 extern int32_t lfcore_contains(const BV *, const BV *);
 extern int32_t lfcore_utf8_error(const BV *);
-BV *lf_text_contains(BV *x, BV *part) { return box(bb(lfcore_contains(x,part))); }
+int32_t lf_text_contains_word(BV *x, BV *part) { return lfcore_contains(x,part); }
 static BV checked_text(BV value) {
     int32_t error = lfcore_utf8_error(&value);
     if (error) return b_err(bt(error == 1 ? "NUL byte" : "invalid UTF-8"));
     return b_ok(b_text_slice(value, bi(0), bi(value.len)));
 }
 #else
-BV *lf_text_contains(BV *x, BV *part) { return box(b_text_contains(*x, *part)); }
+int32_t lf_text_contains_word(BV *x, BV *part) { return b_text_contains(*x, *part).i; }
 static BV checked_text(BV value) { return b_text_from_utf8(value); }
 #endif
+/* Preserve boxed entry points for programs built by previous compilers. */
+BV *lf_text_contains(BV *x, BV *part) { return box(bb(lf_text_contains_word(x,part))); }
 BV *lf_text_slice(BV *x, BV *a, BV *b) { return box(b_text_slice(*x, *a, *b)); }
 BV *lf_text_split(BV *x, BV *sep) { return box(b_text_split(*x, *sep)); }
 BV *lf_text_replace(BV *x, BV *old_s, BV *new_s) { return box(b_text_replace(*x, *old_s, *new_s)); }
@@ -103,7 +105,9 @@ BV *lf_external_bytes(const unsigned char *data, int32_t n) {
 BV *lf_map(void) { return box(b_map()); }
 void lf_put(BV *v, BV *k, BV *x) { b_put(*v, *k, *x); }
 BV *lf_at(BV *v, BV *k) { return box(b_at(*v, *k)); }
-BV *lf_map_contains(BV *x, BV *k) { return box(b_map_contains(*x, *k)); }
+int32_t lf_map_contains_word(BV *x, BV *k) { return b_map_contains(*x, *k).i; }
+int32_t lf_map_contains_i32_word(BV *x, int32_t k) { return b_map_contains(*x, bi(k)).i; }
+BV *lf_map_contains(BV *x, BV *k) { return box(bb(lf_map_contains_word(x,k))); }
 BV *lf_map_get(BV *v, BV *key) { return box(b_map_get(*v, *key)); }
 BV *lf_index_ref(BV *v, BV *key, int32_t mode) { return box(b_index_ref(*v, *key, mode)); }
 BV *lf_load(BV *v) { return box(b_load(*v)); }
