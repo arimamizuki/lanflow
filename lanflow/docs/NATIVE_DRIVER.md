@@ -66,3 +66,5 @@ python -m bootstrap.check_projects --build build/native --output build/proof/pro
 ```
 
 前一条只依赖本机工具。末两条用 Python 作对照测试。后续双代重建另见[引导链和复验](BOOTSTRAP_REPRODUCTION.md)。
+
+Optional: [cross-module optimization with runtime bitcode (--lto)](NATIVE_RUNTIME_LTO.md).
