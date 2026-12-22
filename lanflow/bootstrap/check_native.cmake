@@ -73,11 +73,17 @@ foreach(tag IN ITEMS first second)
   probe("${tag}-platform" 0 "" "" "${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads}
         -DLF_STDLIB -DLF_STDLIB_MESSAGES -c -Xclang -mlink-bitcode-file -Xclang "${next}/stdlib.bc"
         -Xclang -mlink-bitcode-file -Xclang "${next}/errors.bc" "${src}/llvm_runtime.c" -o "${runtime}")
+  # Rebuild this additional host from the same source and Clang. Never reuse a
+  # host from the previous kit: its ABI can differ from newly emitted callbacks.
+  probe("${tag}-plan-host" 0 "" "" "${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads}
+        -c "${src}/experimental/plan_runtime.c" -o "${next}/plan_runtime.o")
   regenerate("${tag}" verify_ssa verify-ssa verify-ssa)
   regenerate("${tag}" lanflow_front lanflow-front stage3)
   regenerate("${tag}" driver lanflow-native stage3-driver --c-src "${src}/driver/platform.c")
   set(previous "${next}")
   probe("${tag}-validate" 0 "ok\n" "^$" "${next}/lanflow-native${ext}" "${src}/lanflow_front.lf" check)
+  probe("${tag}-plan-bytes" 0 "603\n" "plan_runtime[.]o" "${next}/lanflow-native${ext}"
+        "${src}/experimental_byte_plan.lf" run --opt 3 --pipeline-auto --verbose -- ABC)
   foreach(opt IN ITEMS 0 3)
     foreach(abi IN ITEMS records bytes)
       probe("${tag}-ffi-${abi}-O${opt}" 42 "" "backend: selfhost SSA -> LLVM"
