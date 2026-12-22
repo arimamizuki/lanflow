@@ -1555,6 +1555,15 @@ fn llValue(g: LL, n: Int32) -> Text {
         if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 {
             return llVariant(g,n,0)
         }
+        if kind == "FieldExpr" && tag(c,obj) == "NameExpr" {
+            let id = number(c,"ll.name:"+atom(c,obj,1))
+            if number(c,llKey(id)+"split") != 0 {
+                if c.trace { visitSite(c,obj) }
+                let val = fact(c,llKey(id)+"ssa.field:"+atom(c,n,2))
+                if val == "" { return reject(c,"direct LLVM: missing scalarized field") }
+                return val
+            }
+        }
         var target = ""
         let nested = child(c,obj,1)
         // The immediate record field lookup has a compile-time key: no user
@@ -2116,6 +2125,65 @@ fn llOnlyFields(c: Checker, n: Int32, name: Text) -> Bool {
     }
     return true
 }
+// Admissible occurrences of the binding are exact r.field reads, not
+// receivers, lvalues, captures, borrows, or delayed evaluation. Unrecognized
+// raw identifier occurrences (including shadow declarations) reject the split.
+fn llSplitUse(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" { return c.words[n] != name }
+    let k = tag(c,n)
+    let obj = child(c,n,1)
+    if k == "BorrowExpr" || k == "LambdaExpr" || k == "AsyncExpr" || k == "SpawnStmt" || k == "ParallelForStmt" || k == "DeferStmt" || k == "FieldAssignStmt" {
+        return !llMentionsSnapshot(c,n,name)
+    }
+    if k == "CallExpr" && tag(c,obj) == "FieldExpr" && llMentionsSnapshot(c,obj,name) { return false }
+    if k == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == name { return true }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if !llSplitUse(c,ch,name) { return false }
+        ch = sibling(c,ch)
+    }
+    return true
+}
+// Complete eligibility before emitting any initializer. The field map stores
+// SSA operands, indexed by binding ID and field name; there is no BV object,
+// byte offset, target padding or alignment to reproduce inside this region.
+fn llSplitLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
+    let c = g.c
+    if tag(c,literal) != "RecordLiteral" || number(c,"ll.core") != 0 || atom(c,stmt,4) != "false" || needsCell(g.work,name) { return false }
+    if concrete(g.work,literal) != lfTy || number(c,"record:"+baseType(lfTy)) == 0 { return false }
+    let decl = number(c,"record:"+baseType(lfTy))
+    let mapping = specialize(c,decl,lfTy)
+    let entries = child(c,literal,2)
+    var e = child(c,entries,0)
+    if e == 0 { return false }
+    while e != 0 {
+        let t = concrete(g.work,child(c,e,1))
+        let member = findItem(c,child(c,decl,2),tag(c,e))
+        if member == 0 || t != subst(typeAt(c,member,2),mapping) { return false }
+        if t != "Int32" && t != "Bool" && t != "Float64" && !unsignedType(t) { return false }
+        e = sibling(c,e)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSplitUse(c,use,name) { return false }
+        use = sibling(c,use)
+    }
+    // Initializers see the outer binding if a let shadows it. Preserve
+    // source order, including calls with side effects and exception edges.
+    let id = llId(c)
+    if c.trace { visitSite(c,literal) }
+    let key = llKey(id)+"ssa.field:"
+    e = child(c,entries,0)
+    while e != 0 {
+        let val = llExpr(g,child(c,e,1))
+        save(c,key+tag(c,e),val)
+        e = sibling(c,e)
+    }
+    mark(c,"ll.name:"+name,id)
+    mark(c,llKey(id)+"split",1)
+    save(c,llKey(id)+"lf",lfTy)
+    return true
+}
 fn llBlock(g: LL, block: Int32) -> Unit {
     let c = g.c
     let items = child(c,block,1)
@@ -2136,6 +2204,7 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lfTy = typeAt(c,item,2)
             if lfTy == "" { lfTy = concrete(g.work,d) }
             else { lfTy = subst(lfTy,g.work.types) }
+            if llSplitLiteral(g,item,d,name,lfTy) { continue }
             // A replacement of xs[i] must not change the earlier value.
             // A scoped, field-only binding can keep its descriptor on the stack.
             let oldSnapshot = number(c,"ll.local.snapshot")
