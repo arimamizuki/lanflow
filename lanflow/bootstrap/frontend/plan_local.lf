@@ -1,6 +1,7 @@
 // Call-site ownership for the opt-in closed plan. Main is emitted normally;
 // no CLI conversion, slice, repeat, timer, or output expression is rebuilt.
-fn planLocalExpr(c:Checker,n:Int32,m:Map<Text,Text>)->Bool {
+fn planLocalExpr(c:Checker,n:Int32,env:Map<Text,Text>)->Bool {
+    var m=env
     let k=tag(c,n)
     if k=="NameExpr" {return map_contains(m,"v:"+atom(c,n,1))}
     if k=="StringLiteral" || k=="IntLiteral" || k=="BoolLiteral" {return true}
@@ -32,7 +33,14 @@ fn planLocalExpr(c:Checker,n:Int32,m:Map<Text,Text>)->Bool {
     else if op=="bytes_len" || op=="len" || op=="int_to_text" || op=="bytes_from_text" || op=="unwrap" {if argc!=1 {return false}}
     else {
         let decl=number(c,"fn:"+op)
-        if !planPureDecl(c,decl,true) {return false}
+        if map_contains(m,"owner:"+op) {
+            let ps=child(c,decl,2)
+            if arity(c,ps)!=argc {return false}
+            for j in 0..argc {
+                if typeAt(c,child(c,ps,j),2)!=inferred(c,child(c,args,j)) {return false}
+            }
+            m["called:"+op]="yes"
+        } else if !planPureDecl(c,decl,true) {return false}
     }
     for i in 0..argc {if !planLocalExpr(c,child(c,args,i),m) {return false}}
     return true
@@ -132,11 +140,28 @@ fn planLocalBlock(c:Checker,blk:Int32,graph:Int32,env:Map<Text,Text>,work:Map<In
             let call=child(c,s,1)
             if tag(c,call)=="CallExpr" && inputNamed(c,child(c,call,1),atom(c,graph,1)) {
                 if !planLocalInvoke(c,graph,child(c,call,2),m,sites) {return false}
+                m["hasGraph"]="yes"
             } else if !inputOp(c,call,"print",1) || !planLocalExpr(c,child(c,child(c,call,2),0),m) {return false}
         } else {return false}
         s=sibling(c,s)
     }
     return true
+}
+// One level of ordinary synchronous owner functions. They receive only an
+// immutable Bytes and/or Int32 by value; Atomic handles must be fresh in that
+// owner, cannot be parameters, leave it or be passed on. No owner recursion.
+fn planOwnerCandidate(c:Checker,decl:Int32,graph:Int32,sites:Map<Int32,Int32>)->Bool {
+    if atom(c,decl,1)=="main" || typeAt(c,decl,3)!="Int32" || atom(c,decl,8)!="false" || arity(c,child(c,decl,5))!=0 || arity(c,child(c,decl,7))!=0 {return false}
+    let ps=child(c,decl,2)
+    var env=Map{"#":""}
+    for j in 0..arity(c,ps) {
+        let p=child(c,ps,j)
+        let nm=atom(c,p,1)
+        let ty=typeAt(c,p,2)
+        if (ty!="Bytes" && ty!="Int32") || map_contains(env,"bound:"+nm) {return false}
+        env["bound:"+nm]="yes" env["v:"+nm]=ty
+    }
+    return planLocalBlock(c,child(c,decl,4),graph,env,sites) && map_contains(env,"hasGraph")
 }
 fn planLocalSites(c:Checker,graph:Int32)->Bool {
     if graph==0 || arity(c,child(c,1,10))!=1 || intrinsic(atom(c,graph,1))!="" {return false}
@@ -155,7 +180,28 @@ fn planLocalSites(c:Checker,graph:Int32)->Bool {
     if f==0 || typeAt(c,f,3)!="Int32" || atom(c,f,8)!="false" || arity(c,child(c,f,2))!=0 || arity(c,child(c,f,5))!=0 {return false}
     var m=Map{"#":""}
     var sites=Map{0:0}
-    if !planLocalBlock(c,child(c,f,4),graph,m,sites) || sites[0]==0 {return false}
+    var proposals=Map{"#":0}
+    for i in 0..arity(c,fs) {
+        let cand=child(c,fs,i)
+        var inner=Map{0:0}
+        if planOwnerCandidate(c,cand,graph,inner) {
+            let nm=atom(c,cand,1)
+            m["owner:"+nm]="yes"
+            proposals["count:"+nm]=inner[0]
+            for j in 0..inner[0] {proposals["at:"+nm+":"+int_to_text(j)]=inner[j+1]}
+        }
+    }
+    if !planLocalBlock(c,child(c,f,4),graph,m,sites) {return false}
+    for i in 0..arity(c,fs) {
+        let nm=atom(c,child(c,fs,i),1)
+        if map_contains(m,"called:"+nm) {
+            for j in 0..proposals["count:"+nm] {
+                let num=sites[0]+1
+                sites[0]=num sites[num]=proposals["at:"+nm+":"+int_to_text(j)]
+            }
+        }
+    }
+    if sites[0]==0 {return false}
     for i in 0..sites[0] {mark(c,"plan.site:"+int_to_text(sites[i+1]),1)}
     return true
 }
