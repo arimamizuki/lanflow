@@ -22,6 +22,9 @@ fn tempValue(e: Emitter, rhs: Text) -> Text {
 // Only address-taken bindings need stable cells. A function id distinguishes
 // unrelated parameters and locals with the same spelling in other functions.
 fn prepareCells(e: Emitter, n: Int32) -> Unit {
+    prepareCellsFor(e,n,false)
+}
+fn prepareCellsFor(e: Emitter, n: Int32, direct: Bool) -> Unit {
     let c = e.c
     var counters = e.counters
     counters["function"] = n
@@ -32,7 +35,14 @@ fn prepareCells(e: Emitter, n: Int32) -> Unit {
     if tag(c,n) == "ForStmt" { body = n }
     for i in body..c.jump[body] {
         if c.words[i] == "BorrowExpr" && c.words[i - 1] == "(" {
-            let root = rootNode(c, child(c, i - 1, 1))
+            let target = child(c, i - 1, 1)
+            var root = target
+            if direct {
+                // llAddress needs the binding cell for a whole variable or a
+                // chain of record fields. An indexed address is based on the
+                // collection value, not on the storage of its binding.
+                while tag(c,root) == "FieldExpr" { root = child(c,root,1) }
+            } else { root = rootNode(c,target) }
             if tag(c, root) == "NameExpr" { mark(c, "cell:" + atom(c, root, 1), n) }
         }
     }

@@ -772,7 +772,7 @@ fn llEntryValue(g: LL, source: Text, i: Int32, name: Text, ty: Text, lfTy: Text)
 fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     let c = g.c
     mark(c,"ll.runtime",1)
-    prepareCells(g.work,n)
+    prepareCellsFor(g.work,n,true)
     mark(c,"ll.lifted",1)
     let prevFnDefer = number(c,"ll.defer.fn")
     let deferBase = number(c,"ll.defer.top")
@@ -1779,7 +1779,7 @@ fn llFunction(g: LL, n: Int32) -> Unit {
     if number(c,"ll.core") != 0 { linkage = "" }
     llLine(g,"define "+linkage+ty+" "+symbol+"("+signature+") {")
     llStart(g,entry)
-    prepareCells(g.work,n)
+    prepareCellsFor(g.work,n,true)
     for i in 0..arity(c,params) {
         let name = atom(c,child(c,params,i),1)
         let paramId = number(c,"ll.name:"+name)
