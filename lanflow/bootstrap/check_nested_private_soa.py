@@ -21,13 +21,20 @@ CASES={
 fn main()->Int32{var n=0 var a=[Outer{part:Inner{flag:true,x:tick(&mut n)},x:tick(&mut n)},Outer{x:tick(&mut n),part:Inner{x:tick(&mut n),flag:false}}]
  if n!=4 || a[0].part.x!=1 || a[0].x!=2 || a[1].x!=3 || a[1].part.x!=4 {return 1}
  print(42) return 0}""",
+"nested-widths":"""record Small { f:Float64,h:UInt16 } record Wide { f:UInt64, child:Small }
+fn main()->Int32{let h:UInt16=65535 let hi:UInt64=0xFEDCBA9876543210
+ var a=[Wide{child:Small{h:h,f:-1.25},f:hi},Wide{f:hi,child:Small{f:2.5,h:h}}]
+ let snap=echoWide(a[0]) a[0]=a[1] a[1].child.f=3.5
+ if a[0].child.f!=2.5 || snap.child.f!= -1.25 || snap.f!=hi || snap.child.h!=h {return 1}
+ print(42) return 0}
+fn echoWide(w:Wide)->Wide{return w}""",
 "depth3":"record L{x:Int32} record M{v:L} record H{v:M} fn main()->Int32{let a=[H{v:M{v:L{x:42}}}] print(a[0].v.v.x) return 0}",
 "child-write-fallback":mainfn("a[0].part=Inner{x:42,flag:false} print(a[0].part.x)"),
 "captured-array":mainfn("let f=fn()->Int32{return a[0].part.x} a[0].part.x=42 print(f())"),
 "borrow-array": PRE+"fn use(a:&Array<Outer<Int32>>)->Int32{return (*a)[0].part.x+2} fn main()->Int32{"+INIT+"print(use(&a)) return 0}",
 "nonliteral-init":PRE+"fn main()->Int32{let p=Inner{x:42,flag:true} var a=[Outer{x:2,part:p}] print(a[0].part.x) return 0}",
 }
-PACKED={"snapshot-return","subrecord-value","crossrow","order"}
+PACKED={"snapshot-return":18,"subrecord-value":18,"crossrow":18,"order":18,"nested-widths":36}
 def main():
     driver,front,cc,rt,ver=sys.argv[1:6]
     inc=Path(__file__).resolve().parent
@@ -39,7 +46,7 @@ def main():
             assert r.returncode==0,(name,r.stdout,r.stderr)
             ir=ll.read_bytes()
             if name in PACKED:
-                assert b"call void @lf_soa_init_" in ir and b"call ptr @lf_alloc(i64 18)" in ir,name
+                assert b"call void @lf_soa_init_" in ir and f"call ptr @lf_alloc(i64 {PACKED[name]})".encode() in ir,name
             else: assert b"call void @lf_soa_init_" not in ir,name
             subprocess.run([ver,ll],check=True,timeout=60)
             r=subprocess.run([front,p,"--emit-c","--locations"],capture_output=True,timeout=60)
