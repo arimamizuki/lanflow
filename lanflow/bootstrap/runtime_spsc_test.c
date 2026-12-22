@@ -59,6 +59,21 @@ int main(void){
         if(!parked(q.ptr,0))return 8;
         lf_close(&q);if(b_await(p).i)return 9;
     }
+    /* Even if a consumer has seen a prefix and the producer still has
+       unused capacity, failure close must prevent *all* later publications.
+       Drain both the earlier prefix and the last commit before close. */
+    {
+        BV n=bi(7),q=*lf_channel_spsc_i32(&n);
+        for(int i=1;i<=4;i++)lf_send_i32_word(&q,i);
+        if(lf_recv_i32_word(&q)!=1)return 11;
+        lf_send_i32_word(&q,5);
+        b_close_with_error(q,"consumer stopped");
+        lf_try_send_i32_word(&q,6);
+        if(!b_error || strcmp(b_error,"consumer stopped"))return 12;
+        b_error=NULL;
+        for(int i=2;i<=5;i++)if(lf_recv_i32_word(&q)!=i)return 13;
+        if(lf_recv_i32_word(&q)!=0)return 14;
+    }
     for(int i=0;i<64;i++){
         BV n=bi(3),q=*lf_channel_spsc_i32(&n),p=launch(race_writer,q);
         b_close_with_error(q,"stop");lf_close(&q);
