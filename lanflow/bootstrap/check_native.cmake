@@ -88,6 +88,9 @@ foreach(tag IN ITEMS first second)
   probe("${tag}-parallel-schedule" 11 "before\n603\n603\n603\n603\nafter\n" "--emit-parallel-pipeline-plan"
         "${next}/lanflow-native${ext}" "${src}/experimental_mixed_cli.lf" run --opt 3 --pipeline-plan
         --pipeline-schedule parallel --verbose -- "${next}/sched-input")
+  probe("${tag}-adaptive-schedule" 11 "before\n603\n603\n603\n603\nafter\n" "--emit-adaptive-pipeline-plan"
+        "${next}/lanflow-native${ext}" "${src}/experimental_mixed_cli.lf" run --opt 3 --pipeline-plan
+        --pipeline-schedule adaptive --verbose -- "${next}/sched-input")
   foreach(opt IN ITEMS 0 3)
     foreach(abi IN ITEMS records bytes)
       probe("${tag}-ffi-${abi}-O${opt}" 42 "" "backend: selfhost SSA -> LLVM"

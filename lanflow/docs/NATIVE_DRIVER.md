@@ -126,3 +126,29 @@ Use `emit-llvm` to distinguish actual calls to `lf_plan_run_v2` and
 host object (bitcode for LTO). A symbol declaration, or presence of an object
 in a link line, does not establish how many workers actually ran. The existing
 cache, custom runtime and LTO restrictions on explicit plan modes still apply.
+
+### Experimental adaptive scheduling for v2 regions
+
+```sh
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule adaptive -- input
+```
+
+This selects the adaptive ABI, not a guarantee of concurrency or higher speed.
+The two decisions happen at different times:
+
+1. At compile time, the frontend proves the region eligible. On a legacy-only
+   or ineligible module, strict mode refuses to build; `--pipeline-auto` may
+   use ordinary threads on the dedicated not-applicable status. It never retries
+   a compiler, linker, or application failure.
+2. For an eligible invocation, the emitted code calls `lf_plan_run_v2_adaptive`
+   with the compiler's work descriptor. The bundled host chooses from certified
+   executors before starting any callbacks. It does **not** time or replay the
+   application to make this decision. In the absence of applicable calibration
+   or sufficient evidence, the conservative executor is serial. This choice is
+   inside the proved region; it is not the ordinary-thread compilation above.
+
+For a reproducible comparison, record the input, host/platform, compiler and
+`plan_runtime.o` (or `.bc`) hashes. `--verbose` shows the compiler mode and
+link inputs; `emit-llvm` exposes the actual adaptive call and its descriptor.
+These static observations do not tell you how many workers ran. The driver
+contains no workload names, machine thresholds, timing history, or user profile.

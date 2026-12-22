@@ -49,7 +49,7 @@ fn usage(msg: Text) -> Int32 {
     driver_note(msg)
     driver_note("usage: lanflow-native <file.lf|dir> [check|emit-llvm|emit-stdlib|build|run|test] [-o file] [--opt 0..3] [--release] [--clang path] [--verbose] [-- args...]")
     driver_note("       lanflow-native pkg <lock|check> [dir] [--locked]")
-    driver_note("       build options: --pipeline-plan | --pipeline-auto [--pipeline-schedule serial|parallel]; --lto --offline --locked --cache --cache-dir dir --runtime file --c-src file -l name")
+    driver_note("       build options: --pipeline-plan | --pipeline-auto [--pipeline-schedule serial|parallel|adaptive]; --lto --offline --locked --cache --cache-dir dir --runtime file --c-src file -l name")
     return 2
 }
 fn parseDriver(d: Driver) -> Int32 {
@@ -71,7 +71,7 @@ fn parseDriver(d: Driver) -> Int32 {
         } else if a == "--pipeline-schedule" {
             if map_contains(f,a) || i == len(d.args) { return -1 }
             let schedule = d.args[i]
-            if schedule != "serial" && schedule != "parallel" { return -1 }
+            if schedule != "serial" && schedule != "parallel" && schedule != "adaptive" { return -1 }
             f[a] = schedule
             i = i+1
         } else if a == "--cache" {
@@ -128,11 +128,13 @@ fn generate(d: Driver, temp: Text) -> Int32 {
     let probe = map_contains(d.flags,"--pipeline-auto")
     var plan = probe || map_contains(d.flags,"--pipeline-plan")
     if plan {
-        if map_contains(d.flags,"--pipeline-schedule") && d.flags["--pipeline-schedule"] == "parallel" {
-            if probe { mode = "--probe-parallel-pipeline-plan" } else { mode = "--emit-parallel-pipeline-plan" }
-        } else {
-            if probe { mode = "--probe-pipeline-plan" } else { mode = "--emit-pipeline-plan" }
+        var target = "pipeline-plan"
+        if map_contains(d.flags,"--pipeline-schedule") {
+            let schedule = d.flags["--pipeline-schedule"]
+            // parseDriver validated this closed set; serial is the old ABI.
+            if schedule != "serial" { target = schedule+"-pipeline-plan" }
         }
+        if probe { mode = "--probe-"+target } else { mode = "--emit-"+target }
     }
     var status = front(d,mode,ir)
     // Only a checked, unsupported plan yields 3 in the probe protocol.

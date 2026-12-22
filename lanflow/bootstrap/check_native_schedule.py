@@ -55,7 +55,7 @@ def one_cpu():
 
 def host_calls(ir):
     return {name:len(re.findall(rb"\bcall i32 @"+symbol+rb"\(",ir)) for name,symbol in (
-        ("serial",b"lf_plan_run_v2"),("parallel",b"lf_plan_run_v2_parallel"))}
+        ("serial",b"lf_plan_run_v2"),("parallel",b"lf_plan_run_v2_parallel"),("adaptive",b"lf_plan_run_v2_adaptive"))}
 
 
 def main():
@@ -80,24 +80,30 @@ def main():
         ordinary=[]; old=["--pipeline-plan"]
         serial=old+["--pipeline-schedule","serial"]; forced=old+["--pipeline-schedule","parallel"]
         auto=["--pipeline-auto","--pipeline-schedule","parallel"]
+        adapt=old+["--pipeline-schedule","adaptive"]
+        adapt_auto=["--pipeline-auto","--pipeline-schedule","adaptive"]
+        modes=[("ordinary",ordinary,None),("old",old,"serial"),("serial",serial,"serial"),
+               ("parallel",forced,"parallel"),("parallel-auto",auto,"parallel"),
+               ("adaptive",adapt,"adaptive"),("adaptive-auto",adapt_auto,"adaptive")]
         modules={}
-        for label,flags,s,pn in [("ordinary",ordinary,0,0),("old",old,1,0),("serial",serial,1,0),
-                                 ("parallel",forced,0,1),("parallel-auto",auto,0,1)]:
+        for label,flags,abi in modes:
             cli(mixed,"emit-llvm",*flags,"-o",ir)
             data=ir.read_bytes();modules[label]=data
-            assert host_calls(data)=={"serial":s,"parallel":pn},(label,host_calls(data))
+            assert host_calls(data)=={n:int(n==abi) for n in ("serial","parallel","adaptive")},(label,host_calls(data))
             report["ir"][label]=digest(ir)
         assert modules["serial"]==modules["old"] and modules["parallel-auto"]==modules["parallel"]
+        assert modules["adaptive-auto"]==modules["adaptive"]
         foo=root/"file.txt"; foo.write_bytes("ab水".encode())
         value=sum((x+1)*3 for x in foo.read_bytes())
         expected=b"before\n"+4*(str(value).encode()+b"\n")+b"after\n"
-        variants=[("serial",serial),("parallel",forced),("parallel-auto",auto)]
+        variants=[(label,flags) for label,flags,_ in modes if label not in ("old","ordinary")]
         for label,flags in variants:
             for opt,lto in ([("0",False),("3",False)]+([("3",True)] if args.lto else [])):
                 _,log=cli(mixed,"build",*flags,"--opt",opt,*(["--lto"] if lto else []),"-o",exe)
                 argv=[x[6:] for x in log if x.startswith("argv: ")]
                 mode={"serial":"--emit-pipeline-plan","parallel":"--emit-parallel-pipeline-plan",
-                      "parallel-auto":"--probe-parallel-pipeline-plan"}[label]
+                      "parallel-auto":"--probe-parallel-pipeline-plan",
+                      "adaptive":"--emit-adaptive-pipeline-plan","adaptive-auto":"--probe-adaptive-pipeline-plan"}[label]
                 suf=".bc" if lto else ".o"
                 inputs=[Path(x).name for x in argv]
                 assert mode in argv and "plan_runtime"+suf in inputs and "llvm_runtime"+suf in inputs
@@ -114,36 +120,42 @@ def main():
         text=mixed.read_text(encoding="utf-8")
         assert text.count("return 11")==1
         returning.write_text(text.replace("return 11","return 3"),encoding="utf-8")
-        out,trace=cli(returning,"run",*auto,"--",foo,status=3)
-        assert out==expected and "argv: --probe-parallel-pipeline-plan" in trace
-        assert not any("using ordinary threads" in x for x in trace)
+        for probe,sched in ((auto,"parallel"),(adapt_auto,"adaptive")):
+            out,trace=cli(returning,"run",*probe,"--",foo,status=3)
+            assert out==expected and f"argv: --probe-{sched}-pipeline-plan" in trace
+            assert not any("using ordinary threads" in x for x in trace)
         # The proof succeeded, but this genuine incomplete kit cannot link it.
         # Do not use its perfectly functional ordinary route as a rescue path.
         kit=root/"incomplete";kit.mkdir()
         for item in products[:4]: shutil.copy2(item,kit/item.name)
-        out,trace=run([kit/driver.name,mixed,"run","--clang",args.clang,*auto,"--",foo],root,1)
-        assert not out and any("missing pipeline plan host" in x for x in trace)
+        for probe in (auto,adapt_auto):
+            out,trace=run([kit/driver.name,mixed,"run","--clang",args.clang,*probe,"--",foo],root,1)
+            assert not out and any("missing pipeline plan host" in x for x in trace)
         # A legacy plan may succeed in serial mode but must not pretend to be
         # parallel. Auto falls back to ordinary LLVM on eligibility status 3 only.
         cli(legacy,"emit-llvm","-o",ir)
         plain=ir.read_bytes()
         cli(legacy,"emit-llvm",*old,"-o",ir)
         assert b"call i32 @lf_plan_run(" in ir.read_bytes()
-        _,err=cli(legacy,"emit-llvm",*auto,"-o",ir)
-        assert ir.read_bytes()==plain and any("unsupported; using ordinary threads" in x for x in err)
-        exe.write_bytes(b"old artifact")
-        cli(legacy,"build",*forced,"-o",exe,status=1)
-        assert exe.read_bytes()==b"old artifact"
-        _,logs=cli(legacy,"build",*auto,"-o",exe)
-        assert not any(x.startswith("argv: ") and Path(x[6:]).name.startswith("plan_runtime.") for x in logs)
-        run([exe],root,476 if EXT else 476%256)
+        for require,probe in ((forced,auto),(adapt,adapt_auto)):
+            _,err=cli(legacy,"emit-llvm",*probe,"-o",ir)
+            assert ir.read_bytes()==plain and any("unsupported; using ordinary threads" in x for x in err)
+            exe.write_bytes(b"old artifact")
+            cli(legacy,"build",*require,"-o",exe,status=1)
+            assert exe.read_bytes()==b"old artifact"
+            _,logs=cli(legacy,"build",*probe,"-o",exe)
+            assert not any(x.startswith("argv: ") and Path(x[6:]).name.startswith("plan_runtime.") for x in logs)
+            run([exe],root,476 if EXT else 476%256)
         for bad in (["--pipeline-schedule","parallel"], old+["--pipeline-schedule","guess"],
-                    forced+["--pipeline-schedule","serial"],forced+["--cache"],old+["--pipeline-auto"],
+                    forced+["--pipeline-schedule","serial"],forced+["--cache"],adapt+["--cache"], ["--pipeline-schedule","adaptive"],
+                    adapt_auto+["--runtime",b/"llvm_runtime.o"],old+["--pipeline-auto"],
                     old+["--pipeline-schedule"]):
             cli(mixed,"run",*bad,status=2)
         cli(mixed,"run",*forced,"--opt","0","--lto",status=2)
         invalid=root/"invalid.lf";invalid.write_text("fn main() -> Int32 { return false }")
         _,bad=cli(invalid,"run",*auto,status=1)
+        assert any("line=1" in x for x in bad) and not any("using ordinary threads" in x for x in bad)
+        _,bad=cli(invalid,"run",*adapt_auto,status=1)
         assert any("line=1" in x for x in bad) and not any("using ordinary threads" in x for x in bad)
         invalid.write_text("fn main() -> Int32 { print(99) return 3 }")
         assert cli(invalid,"run",*auto,status=3)[0]==b"99\n"
