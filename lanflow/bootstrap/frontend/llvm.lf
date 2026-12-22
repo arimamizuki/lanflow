@@ -592,6 +592,15 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  %items = load ptr, ptr %ip")
     llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %i")
     llLine(g,"  ret ptr %slot }")
+    // Reached only after an actual Array<Int32-indexed T> failed the unsigned
+    // comparison. b_at on an Array calls b_field, which exits on precisely
+    // that condition (array lengths are nonnegative signed Int32). Retain the
+    // old key boxing, allocator behavior, error message and exit code. Unlike
+    // this *typed failure edge*, lf_at itself can return and may touch memory.
+    llLine(g,"define private void @lf_array_oob(ptr %v, i32 %i) cold noinline noreturn {")
+    llLine(g,"  %key = call ptr @lf_int(i32 %i)")
+    llLine(g,"  %unused = call ptr @lf_at(ptr %v, ptr %key)")
+    llLine(g,"  unreachable }")
     // Keep the runtime's precise failure and exit status on the cold path.
     // A successful scalar read can unbox the element without either allocation.
     llLine(g,"define private ptr @lf_array_slot(ptr %v, i32 %i) {")
@@ -599,9 +608,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  %len = load i32, ptr %lp")
     llLine(g,"  %ok = icmp ult i32 %i, %len")
     llLine(g,"  br i1 %ok, label %good, label %bad")
-    llLine(g,"bad: %key = call ptr @lf_int(i32 %i)")
-    llLine(g,"  %error = call ptr @lf_at(ptr %v, ptr %key)")
-    llLine(g,"  ret ptr %error")
+    llLine(g,"bad: call void @lf_array_oob(ptr %v, i32 %i)")
+    llLine(g,"  unreachable")
     llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
     llLine(g,"  ret ptr %slot }")
     llLine(g,"define private ptr @lf_snapshot(ptr %src, ptr %dst) {")

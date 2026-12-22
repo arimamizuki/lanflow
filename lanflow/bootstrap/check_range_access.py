@@ -52,6 +52,28 @@ CASES = [
         fn main() -> Int32 { var data = [Pair { a:12,b:30 }]
         let old=get(data,0) data[0]=Pair { a:1,b:0 }
         print(old.a+old.b) return 0 }""", 0, 1, 1, 0, "42\n", ""),
+    ("separate_getters_after_store",
+     """record Item { v:Int32 }
+        fn get(a:Array<Item>, i:Int32) -> Int32 { let tmp=a[i] return tmp.v }
+        fn main() -> Int32 { var a=[Item {v:1}] let old=get(a,0)
+          a[0]=Item {v:41} print(old+get(a,0)) return 0 }""",
+     None, None, None, 0, "42\n", ""),
+    ("oob_untaken",
+     """fn at(a:Array<Int32>, i:Int32) -> Int32 { return a[i] }
+        fn choose(a:Array<Int32>, i:Int32, use:Bool) -> Int32 {
+          if use { return at(a,i)+at(a,i) } return 42 }
+        fn main() -> Int32 { print(choose([0],-1,false)) return 0 }""",
+     None, None, None, 0, "42\n", ""),
+    ("key_fails_first",
+     """fn main() -> Int32 { let a=[42] let b=Map{0:0} return a[b[1]] }""",
+     None, None, None, 70, "", "bootstrap: missing key\n"),
+    ("dynamic_accessor_pair",
+     """record Sample { p:Int32, q:Int32 }
+        fn first(a:Array<Sample>, i:Int32) -> Int32 { let r=a[i] return r.p }
+        fn second(a:Array<Sample>, i:Int32) -> Int32 { let r=a[i] return r.q }
+        fn main() -> Int32 { let a=[Sample {p:11,q:31},Sample {p:0,q:17}]
+          let i=len(program_args()) let x=first(a,i) let y=second(a,i)
+          print(x+y) return 0 }""", None, None, None, 0, "42\n", ""),
     ("negative_start",
      """fn main() -> Int32 { let a = [42] for i in -1..1 { print(a[i]) } return 0 }""",
      0, 1, 0, 70, "", "bootstrap: index out of range\n"),
@@ -97,6 +119,17 @@ def main():
                         got = user.count("call ptr @"+symbol+"(")
                         if count is not None and got != count:
                             raise AssertionError((name, symbol, got, count))
+                    if name == "dynamic_accessor_pair":
+                        # Unoptimized user IR has two genuinely separate accesses.
+                        # After inlining the first successful guard dominates the
+                        # second (one dynamic failure edge, not zero). Clang can
+                        # add a tail-call marker; match the call itself.
+                        out = subprocess.run([args.clang, "-O3", "-Wno-override-module",
+                                              "-S", "-emit-llvm", artifact, "-o", "-"],
+                                             capture_output=True, text=True, check=True, timeout=30)
+                        n_cold = sum("call " in line and "@lf_array_oob(" in line for line in out.stdout.splitlines())
+                        if user.count("call ptr @lf_array_slot(") != 2 or n_cold != 1:
+                            raise AssertionError((name, "expected 2 checked reads -> 1 failure edge", n_cold))
                 for opt in ["-O0","-O3"]:
                     exe = f.with_suffix(".exe")
                     extra = [str(runtime)] if suffix == ".ll" else ["-std=c11", "-I", str(HERE)]
@@ -106,7 +139,7 @@ def main():
                     got = run.returncode, run.stdout, run.stderr
                     if got != (rc, stdout, stderr):
                         raise AssertionError((name, backend, opt, got, (rc, stdout, stderr)))
-            if args.native and name in ("repeated_fields", "negative_start"):
+            if args.native and name in ("repeated_fields", "negative_start", "dynamic_accessor_pair", "key_fails_first"):
                 exe = work / (name+"-native.exe")
                 subprocess.run([args.native.resolve(), f, "build", "-o", exe, "--opt", "3"],
                                check=True, timeout=30)
