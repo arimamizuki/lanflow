@@ -32,7 +32,7 @@ CASES = [
     ("write_end", case("a[3].x=fail() return 0"), True,70,"","bootstrap: index out of range\n"),
     ("write_neg", case("a[-1].x=fail() return 0"), True,70,"","bootstrap: index out of range\n"),
     ("write_rhs", case("a[1].y=fail() return 0"), True,70,"","bootstrap: missing key\n"),
-    ("copy",case("let old=a[0] a[0].x=42 if old.x!=1 {return 1} print(a[0].x) return 0"),False,0,"42\n",""),
+    ("copy",case("let old=a[0] a[0].x=42 if old.x!=1 {return 1} print(a[0].x) return 0"),True,0,"42\n",""),
     ("alias",case("var b=a b[1].x=42 print(a[1].x) return 0"),False,0,"42\n",""),
     ("closure",case("let f=fn()->Int32{return a[0].x} a[0].x=42 print(f()) return 0"),False,0,"42\n",""),
     ("wide","""record W{u:UInt8, h:UInt16, w:UInt32, q:UInt64, f:Float64, b:Bool}
