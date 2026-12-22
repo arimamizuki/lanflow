@@ -11,6 +11,7 @@ def run(*args,**kwargs):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for field in ("front","runtime","clang","fixture","out"):p.add_argument("--"+field,type=Path,required=True)
+    p.add_argument("--parallel",action="store_true",help="also verify the explicitly parallel emitter against serial and ordinary")
     a=p.parse_args();a.out.mkdir(exist_ok=True,parents=True)
     out=a.out.resolve();exe=".exe" if os.name=="nt" else "";threads=[] if exe else ["-pthread"]
     def link(name,level,*inputs):
@@ -18,11 +19,18 @@ def main():
         include=["-I"+str(out)] if name=="probe" else []
         run(a.clang,level,"-Wno-override-module",*threads,*include,*inputs,"-o",path)
         return path
-    for name,flag in (("plan","--emit-pipeline-plan"),("native","--emit-llvm")):
+    modes=[("serial","--emit-pipeline-plan"),("native","--emit-llvm")]
+    if a.parallel:modes.append(("parallel","--emit-parallel-pipeline-plan"))
+    for name,flag in modes:
         with (out/(name+".ll")).open("wb") as f:run(a.front,a.fixture,flag,stdout=f)
+    chosen="parallel" if a.parallel else "serial"
+    (out/"plan.ll").write_bytes((out/(chosen+".ll")).read_bytes())
     ir=(out/"plan.ll").read_text()
+    symbol="lf_plan_run_v2_parallel" if a.parallel else "lf_plan_run_v2"
+    assert "call i32 @lf_plan_run_v2(" in (out/"serial.ll").read_text()
+    if a.parallel:assert "call i32 @lf_plan_run_v2(" not in ir
     # Capture the real graph's table names and arities; no stage C rewrites.
-    pat=r"call i32 @lf_plan_run_v2\(i32 (\d+),\s*ptr (@[\w.]+),\s*ptr (@[\w.]+),\s*i32 1,\s*ptr %[^,]+,\s*i32 (\d+),\s*ptr %[^,]+,\s*i32 2,\s*ptr %[^)]+\)"
+    pat=r"call i32 @"+symbol+r"\(i32 (\d+),\s*ptr (@[\w.]+),\s*ptr (@[\w.]+),\s*i32 1,\s*ptr %[^,]+,\s*i32 (\d+),\s*ptr %[^,]+,\s*i32 2,\s*ptr %[^)]+\)"
     found=set(re.findall(pat,ir))
     if len(found)!=1:raise ValueError("expected exactly one one-span/two-result graph descriptor; no eligible artifact")
     n,fns,caps,nk=found.pop()
@@ -34,7 +42,7 @@ define i32 @probe_actual_plan(ptr %bytes,i32 %len,ptr %k,ptr %out) {{
   store ptr %bytes,ptr %s
   %l=getelementptr {{ptr,i32}},ptr %s,i32 0,i32 1
   store i32 %len,ptr %l
-  %rc=call i32 @lf_plan_run_v2(i32 {n},ptr {fns},ptr {caps},i32 1,ptr %s,i32 {nk},ptr %k,i32 2,ptr %out)
+  %rc=call i32 @{symbol}(i32 {n},ptr {fns},ptr {caps},i32 1,ptr %s,i32 {nk},ptr %k,i32 2,ptr %out)
   ret i32 %rc
 }}
 """
@@ -42,9 +50,11 @@ define i32 @probe_actual_plan(ptr %bytes,i32 %len,ptr %k,ptr %out) {{
     inputs=[(b"",0,0),(b"",3,1),(b"0",1,0),(b"0x",4,2),
             (b"1234567890\n",1,3),(b"A123\n\r",17,1),
             (b"3141592653\n"*20,20,2),(b"9"*33,73,0)]
+    if a.parallel:inputs.extend([(b"8642097531\n"*11,11,250),(b"3141592653\n"*7,7,1000)])
     for level in ("-O0","-O3"):
         native=link("ordinary",level,out/"native.ll",a.runtime)
-        plan=link("closed",level,out/"plan.ll",a.runtime,here/"plan_runtime.c")
+        plan=link("closed",level,out/(chosen+".ll"),a.runtime,here/"plan_runtime.c")
+        serial=link("serial",level,out/"serial.ll",a.runtime,here/"plan_runtime.c") if a.parallel else None
         raw=[];rows=[]
         for i,(payload,nitem,k) in enumerate(inputs):
             infile=out/"tiny-input.txt";infile.write_bytes(payload)
@@ -53,6 +63,7 @@ define i32 @probe_actual_plan(ptr %bytes,i32 %len,ptr %k,ptr %out) {{
                 x,y,*_=line.split(b",")
                 return int(x),int(y)
             expected=observe(native);assert observe(plan)==expected
+            if serial:assert observe(serial)==expected
             raw.append("static const uint8_t d%d[]={%s};"%(i,",".join(map(str,payload)) or "0"))
             rows.append("{d%d,%d,%d,%d,%d,%d}"%(i,len(payload),nitem,k,*expected))
             if nitem==0:
