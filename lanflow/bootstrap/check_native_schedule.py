@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -107,6 +108,21 @@ def main():
                     assert run([exe,foo],root,11)[0]==expected
                 report["builds"].append({"mode":label,"opt":opt,"lto":lto,"cpu_pinned":cpu,
                                          "exe_sha256":digest(exe),"linked":inputs})
+        # The child process can legitimately return 3 even after parallel plan
+        # selection. It is not a compiler probe and must not be replayed.
+        returning=root/"return3.lf"
+        text=mixed.read_text(encoding="utf-8")
+        assert text.count("return 11")==1
+        returning.write_text(text.replace("return 11","return 3"),encoding="utf-8")
+        out,trace=cli(returning,"run",*auto,"--",foo,status=3)
+        assert out==expected and "argv: --probe-parallel-pipeline-plan" in trace
+        assert not any("using ordinary threads" in x for x in trace)
+        # The proof succeeded, but this genuine incomplete kit cannot link it.
+        # Do not use its perfectly functional ordinary route as a rescue path.
+        kit=root/"incomplete";kit.mkdir()
+        for item in products[:4]: shutil.copy2(item,kit/item.name)
+        out,trace=run([kit/driver.name,mixed,"run","--clang",args.clang,*auto,"--",foo],root,1)
+        assert not out and any("missing pipeline plan host" in x for x in trace)
         # A legacy plan may succeed in serial mode but must not pretend to be
         # parallel. Auto falls back to ordinary LLVM on eligibility status 3 only.
         cli(legacy,"emit-llvm","-o",ir)
