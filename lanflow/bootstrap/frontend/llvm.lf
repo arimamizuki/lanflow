@@ -2204,8 +2204,15 @@ fn llSplitUse(c: Checker, n: Int32, name: Text) -> Bool {
     return true
 }
 // A packed array is a private local storage class, never an ABI-visible BV.
-// Reject every whole-array/whole-row occurrence, including raw identifiers in
+// Reject whole-array occurrences, including raw identifiers in
 // binders. A field access nested inside a borrow/closure/receiver is not a read.
+// A consumed row is a record value, not a reference to the array's lanes.
+// The access emitter must materialize a stable independent BV for it.
+fn llSoaIndexedValue(c: Checker, row: Int32, name: Text) -> Bool {
+    if tag(c,row) != "IndexExpr" { return false }
+    let obj = child(c,row,1)
+    return tag(c,obj) == "NameExpr" && atom(c,obj,1) == name && !llMentionsSnapshot(c,child(c,row,2),name)
+}
 fn llSoaProjection(c: Checker, n: Int32, name: Text) -> Bool {
     if tag(c,n) != "FieldExpr" { return false }
     let row = child(c,n,1)
@@ -2236,12 +2243,16 @@ fn llSoaUses(c: Checker, n: Int32, name: Text) -> Bool {
     let lhs = child(c,n,1)
     if k == "CallExpr" && llMentionsSnapshot(c,lhs,name) { return false }
     if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" {
-        if llMentionsSnapshot(c,lhs,name) && !(k == "FieldAssignStmt" && llSoaProjection(c,lhs,name)) { return false }
+        if llMentionsSnapshot(c,lhs,name) {
+            let whole = k == "IndexAssignStmt" && llSoaIndexedValue(c,lhs,name)
+            let field = k == "FieldAssignStmt" && llSoaProjection(c,lhs,name)
+            if !whole && !field { return false }
+        }
         let rhs = child(c,n,2)
         if llSoaProjection(c,lhs,name) && llSoaRhsWrites(c,rhs,name) { return false }
         return llSoaUses(c,rhs,name)
     }
-    if llSoaProjection(c,n,name) { return true }
+    if llSoaProjection(c,n,name) || llSoaIndexedValue(c,n,name) { return true }
     var ch = child(c,n,0)
     while ch != 0 {
         if !llSoaUses(c,ch,name) { return false }
@@ -2345,6 +2356,7 @@ fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> B
         row = sibling(c,row)
     }
     mark(c,key+"count",n)
+    save(c,key+"row",rowTy)
     mark(c,"ll.name:"+name,id)
     save(c,llKey(id)+"lf",lfTy)
     return true
