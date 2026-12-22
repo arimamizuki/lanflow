@@ -855,7 +855,9 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     mark(c,"ll.defer.fn",deferBase)
     // Lifted callbacks cross the runtime boundary by address, never by linker name.
     llLine(g,"define internal ptr "+symbol+"(ptr %env, ptr %args) {")
-    llStart(g,llId(c))
+    let entry = llId(c)
+    llStart(g,entry)
+    mark(c,"ll.snapshot.entry",number(c,llKey(entry)+"slot"))
     let kind = tag(c,n)
     var body = child(c,n,1)
     var params = 0
@@ -897,6 +899,7 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     llLine(g,"}")
     mark(c,"ll.defer.fn",prevFnDefer)
     mark(c,"ll.lifted",0)
+    mark(c,"ll.snapshot.entry",0)
 }
 fn llInvoke(g: LL, n: Int32, fnValue: Text, delayed: Bool, receiver: Text) -> Text {
     let c = g.c
@@ -1289,7 +1292,7 @@ fn llValue(g: LL, n: Int32) -> Text {
             // A pointer to a mutable slot must never escape as a value.
             if llType(c,concrete(g.work,n)) == "ptr" {
                 var dst = ""
-                if n == number(c,"ll.local.snapshot") { dst = llReg(g,"alloca %BV") }
+                if n == number(c,"ll.local.snapshot") { dst = llSnapshotSlot(g) }
                 else { dst = llReg(g,"call ptr @lf_alloc(i64 16)") }
                 result = llReg(g,"call ptr @lf_snapshot(ptr "+result+", ptr "+dst+")")
             }
@@ -1700,6 +1703,26 @@ fn llRunDefers(g: LL, targetBase: Int32) -> Unit {
     mark(c,"ll.defer.loop",loopBase)
     mark(c,"ll.defer.top",saved)
 }
+// A lexical binding gets one descriptor per invocation (not per iteration).
+// Use the entry block's reserved instruction line: entry has no incoming edge
+// and never needs a phi. Repeated/deferred emissions get distinct slots.
+fn llSnapshotSlot(g: LL) -> Text {
+    let c = g.c
+    let slot = number(c,"ll.snapshot.entry")
+    let reg = "%v"+int_to_text(llId(c))
+    var lines = g.lines
+    lines[slot] = lines[slot]+"  "+reg+" = alloca %BV\n"
+    return reg
+}
+// A closure, implicit receiver or address can carry an entire descriptor.
+// Ignore unrelated constructs, but do not try to resolve shadowed names here.
+fn llMentionsSnapshot(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" { return c.words[n] == name }
+    for i in n..c.jump[n] {
+        if c.words[i] == name { return true }
+    }
+    return false
+}
 // A projected field points into the immutable record's arena-owned payload.
 // The descriptor itself must stay in the arena if it can be passed, returned,
 // captured or borrowed. Reject uncertain uses including implicit receivers.
@@ -1707,9 +1730,9 @@ fn llOnlyFields(c: Checker, n: Int32, name: Text) -> Bool {
     if c.words[n] != "(" { return true }
     let kind = tag(c,n)
     if kind == "NameExpr" { return atom(c,n,1) != name }
-    if kind == "BorrowExpr" || kind == "LambdaExpr" || kind == "AsyncExpr" || kind == "SpawnStmt" || kind == "ParallelForStmt" || kind == "FieldAssignStmt" { return false }
+    if kind == "BorrowExpr" || kind == "LambdaExpr" || kind == "AsyncExpr" || kind == "SpawnStmt" || kind == "ParallelForStmt" || kind == "FieldAssignStmt" { return !llMentionsSnapshot(c,n,name) }
     let obj = child(c,n,1)
-    if kind == "CallExpr" && tag(c,obj) == "FieldExpr" { return false }
+    if kind == "CallExpr" && tag(c,obj) == "FieldExpr" && llMentionsSnapshot(c,obj,name) { return false }
     if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == name { return true }
     var k = child(c,n,0)
     while k != 0 {
@@ -1738,9 +1761,10 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lfTy = typeAt(c,item,2)
             if lfTy == "" { lfTy = concrete(g.work,d) }
             else { lfTy = subst(lfTy,g.work.types) }
-            // Top-level locals only. Never emit a growing alloca in a loop.
+            // A replacement of xs[i] must not change the earlier value.
+            // A scoped, field-only binding can keep its descriptor on the stack.
             let oldSnapshot = number(c,"ll.local.snapshot")
-            if block == number(c,"ll.function.body") && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
+            if number(c,"ll.snapshot.entry") != 0 && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
                 mark(c,"ll.local.snapshot",d)
             }
             // Resolve the RHS before binding a same-named local (shadowing).
@@ -1892,9 +1916,9 @@ fn llFunction(g: LL, n: Int32) -> Unit {
         let paramId = number(c,"ll.name:"+name)
         llCell(g,name,paramId,fact(c,llKey(paramId)+"ty"),"%arg"+int_to_text(i))
     }
-    mark(c,"ll.function.body",child(c,n,4))
+    mark(c,"ll.snapshot.entry",number(c,llKey(entry)+"slot"))
     llBlock(g,child(c,n,4))
-    mark(c,"ll.function.body",0)
+    mark(c,"ll.snapshot.entry",0)
     if llHere(c) != 0 {
         if ty == "void" { llLine(g,"  ret void") }
         else { reject(c,"direct LLVM: missing return") }
