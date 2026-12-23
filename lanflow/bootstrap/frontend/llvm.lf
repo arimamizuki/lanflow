@@ -57,6 +57,36 @@ fn llArgument(g: LL, n: Int32) -> Text {
     let value = llExpr(g,n)
     return llBoxAs(g,concrete(g.work,n),value)
 }
+// These private scratch descriptors are never LanFlow values. A map builtin
+// reads/copies both BVs synchronously and cannot retain the descriptor address.
+// Compute every source operand before acquiring scratch: its evaluation can
+// recursively contain another map operation using the same three roles.
+fn llMapScratch(g: LL, role: Text) -> Text {
+    let key = "ll.map.scratch:"+int_to_text(number(g.c,"ll.snapshot.entry"))+":"+role
+    let old = fact(g.c,key)
+    if old != "" { return old }
+    let slot = llSnapshotSlot(g)
+    save(g.c,key,slot)
+    return slot
+}
+fn llMapOperand(g: LL, lang: Text, value: Text, role: Text) -> Text {
+    let ty = llType(g.c,lang)
+    if ty == "ptr" || ty == "void" || number(g.c,"ll.snapshot.entry") == 0 { return llBoxAs(g,lang,value) }
+    let slot = llMapScratch(g,role)
+    llStoreScalarSlot(g,slot,lang,ty,value)
+    return slot
+}
+// A scalar key remains in SSA across value evaluation. For pointer-typed
+// operands this preserves the original shallow descriptor and source order.
+fn llMapPut(g: LL, obj: Text, key: Int32, rhs: Int32, lang: Text, convert: Bool) -> Unit {
+    let k = llExpr(g,key)
+    var raw = ""
+    if convert { raw = llStored(g,lang,rhs) }
+    else { raw = llExpr(g,rhs) }
+    let kp = llMapOperand(g,concrete(g.work,key),k,"key")
+    let vp = llMapOperand(g,lang,raw,"value")
+    llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+kp+", ptr "+vp+")")
+}
 fn llIntConst(word: Text) -> Text {
     if !text_contains(word,"x") && !text_contains(word,"X") { return word }
     var v = 0
@@ -277,9 +307,8 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
         let obj = llReg(g,"call ptr @lf_map()")
         var pair = child(c,a,0)
         while pair != 0 {
-            let key = llArgument(g,child(c,pair,0))
-            let value = llArgument(g,child(c,pair,1))
-            llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            let rhs = child(c,pair,1)
+            llMapPut(g,obj,child(c,pair,0),rhs,concrete(g.work,rhs),false)
             pair = sibling(c,pair)
         }
         return obj
@@ -335,6 +364,8 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
         if name == "map_contains" && concrete(g.work,key) == "Int32" {
             target = "map_contains_i32_word"
             arg = "i32 " + llExpr(g,key)
+        } else if name == "map_contains" {
+            arg = "ptr " + llMapOperand(g,concrete(g.work,key),llExpr(g,key),"key")
         } else {
             arg = "ptr " + llArgument(g,key)
         }
@@ -728,6 +759,7 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_map()")
     llLine(g,"declare void @lf_put(ptr, ptr, ptr)")
     llLine(g,"declare ptr @lf_at(ptr, ptr)")
+    llLine(g,"declare void @lf_map_read_into(ptr, ptr, ptr)")
     llLine(g,"define private ptr @lf_proven_slot(ptr %v, i32 %i) {")
     llLine(g,"  %ip = getelementptr %BV, ptr %v, i32 0, i32 2")
     llLine(g,"  %items = load ptr, ptr %ip")
@@ -1802,8 +1834,15 @@ fn llValue(g: LL, n: Int32) -> Text {
                 result = llReg(g,"call ptr @lf_snapshot(ptr "+result+", ptr "+dst+")")
             }
         } else {
-            let index = llArgument(g,key)
-            result = llReg(g,"call ptr @lf_at(ptr "+target+", ptr "+index+")")
+            let index = llMapOperand(g,concrete(g.work,key),llExpr(g,key),"key")
+            let ty = llType(c,concrete(g.work,n))
+            if number(c,"ll.snapshot.entry") != 0 && baseType(targetType(concrete(g.work,obj))) == "Map" && (ty != "ptr" || n == number(c,"ll.local.snapshot")) {
+                // Scalar results are consumed before any later user expression.
+                // A proven field-only record needs its own live descriptor.
+                if ty == "ptr" { result = llSnapshotSlot(g) }
+                else { result = llMapScratch(g,"out") }
+                llLine(g,"  call void @lf_map_read_into(ptr "+target+", ptr "+index+", ptr "+result+")")
+            } else { result = llReg(g,"call ptr @lf_at(ptr "+target+", ptr "+index+")") }
         }
         return llUnbox(g,llType(c,concrete(g.work,n)),result)
     }
@@ -2789,6 +2828,8 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             let obj = llObject(g,child(c,a,1))
             if baseType(targetType(concrete(g.work,child(c,a,1)))) == "Array" && concrete(g.work,child(c,a,2)) == "Int32" && concrete(g.work,a) != "Unit" {
                 llArrayWrite(g,obj,child(c,a,2),a,b)
+            } else if baseType(targetType(concrete(g.work,child(c,a,1)))) == "Map" {
+                llMapPut(g,obj,child(c,a,2),b,concrete(g.work,a),true)
             } else {
                 let key = llArgument(g,child(c,a,2))
                 let value = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
