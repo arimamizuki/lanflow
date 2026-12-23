@@ -1,0 +1,19 @@
+# Compiled emulator binaries
+bin/
+
+# Generated merged translation units
+model/boot.lf
+model/boot_raw.lf
+
+# Guest OS / kernel / initramfs binaries (supplied separately, not committed)
+images/*.hex
+images/*.raw
+images/*.map
+images/*.cpio
+images/vmlinux
+
+# Large checkpoint snapshots and verbose segment logs
+logs/*/*.snap
+logs/*/seg-*.txt
+logs/*.bin
+logs/*.txt

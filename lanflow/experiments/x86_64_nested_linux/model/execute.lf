@@ -1,0 +1,1108 @@
+// Conservative negative classifier for this one *fixed* Intel Rattle board. This is used
+// only after all currently implemented MSRs. Never turn an unimplemented typed register,
+// VMX capability, x2APIC slot or a board-held register into an absent-register #GP.
+fn fixedIntelAbsentMsrR8(i:UInt64)->Bool {
+    if i>0xffffffff {return false}
+    if i==0x10 || i==0x17 || i==0x1b || i==0x1c || i==0x3a || i==0x3b || i==0x8b || i==0xce || i==0x140 || i==0x1a0 {return false}
+    if (i>=0x174 && i<=0x176) || (i>=0x1c4 && i<=0x1c5) || (i>=0x1cc && i<=0x1d4) || i==0x1d9 || i==0x277 {return false}
+    if (i>=0x480 && i<=0x493) || (i>=0x800 && i<=0x8ff) {return false}
+    if i==0x6a0 || i==0x6a2 || (i>=0x6a4 && i<=0x6a8) || i==0x6e0 || i==0x6e1 {return false}
+    if (i>=0x985 && i<=0x98a) || i==0xd93 || i==0xda0 {return false}
+    if (i>=0xc0000080 && i<=0xc0000084) || (i>=0xc0000100 && i<=0xc0000103) || (i>=0xc0011019 && i<=0xc001101b) || i==0xc0011027 {return false}
+    return true
+}
+fn boardVmxBaseCap(id:UInt64)->UInt64 {
+ if id==0x480 {return 0x1d8100000000013}
+ if id==0x481 {return 0xff00000016}
+ if id==0x482 {return 0xfffbfffe0401e172}
+ if id==0x483 {return 0x107fefff00036dff}
+ if id==0x484 {return 0x10dfff000011ff}
+ if id==0x485 {return 0x600401e7}
+ if id==0x486 {return 0x80000021}
+ if id==0x487 {return 0xffffffff}
+ if id==0x488 {return 0x2000}
+ if id==0x489 {return 0xf72fff}
+ if id==0x48a {return 0x2e}
+ if id==0x48b {return 0x2577fff00000000}
+ if id==0x48c {return 0xf01067340c1}
+ if id==0x48d {return 0xff00000016}
+ if id==0x48e {return 0xfffbfffe04006172}
+ if id==0x48f {return 0x107fefff00036dfb}
+ if id==0x490 {return 0x10dfff000011fb}
+ if id==0x491 {return 0x1}
+ if id==0x492 {return 0x10}
+ return 0
+}
+fn signedMul(s:Cpu,reg:Int32,left:UInt64,right:UInt64,width:Int32)->Cpu {
+                // Signed fit by unsigned magnitudes. No overflowing signed multiply.
+                var mask:UInt64=0xffffffff if width==8 {mask=0xffffffffffffffff} elif width==2 {mask=65535}
+                let top=(1 as UInt64)<<((width*8-1) as UInt64) let x=left&mask let y=right&mask
+                var ax=x var ay=y if (x&top)!=0 {ax=((0 as UInt64)-x)&mask} if (y&top)!=0 {ay=((0 as UInt64)-y)&mask}
+                var lim=top-1 if ((x^y)&top)!=0 {lim=top}
+                var t=s t.flags=t.flags&0xfffffffffffff7fe if ay!=0 && ax>lim/ay { t.flags=t.flags|2049}
+                return setReg(t,reg,x*y,width)
+}
+fn setReg(s:Cpu,i:Int32,v:UInt64,width:Int32)->Cpu {
+    var t=s if width==8 {t.r[i]=v} elif width==4 {t.r[i]=v&4294967295} else {t.r[i]=(t.r[i]&18446744073709486080)|(v&65535)} return t
+}
+record EA { address:UInt64, end:Int32, ok:Bool }
+// Standard 64-bit ModR/M + SIB forms; RIP-relative base uses *end of instruction*
+// for implemented opcodes (which have no trailing immediates).
+fn addressA(m:Mem,s:Cpu,off:Int32,rex:Int32,a32:Bool)->EA {
+    let mr=iget(m,s,off,1) as Int32 let md=mr>>6 let rm=mr&7
+    var n=off+1 var a:UInt64=0 var noBase=false var rip=false
+    if md==3 || mr<0 {return EA{address:0,end:n,ok:false}}
+    if rm==4 {
+        let sb=iget(m,s,n,1) as Int32 if sb<0 {return EA{address:0,end:n,ok:false}} n=n+1
+        let idx=((sb>>3)&7)+((rex&2)*4) let base=(sb&7)+((rex&1)*8)
+        if idx!=4 {a=s.r[idx]<<((sb>>6) as UInt64)}
+        if md==0 && (sb&7)==5 {noBase=true} else {a=a+s.r[base]}
+    } elif md==0 && rm==5 {rip=true noBase=true} else {a=s.r[rm+((rex&1)*8)]}
+    var width=0 if md==1 {width=1} elif md==2 || noBase {width=4}
+    if width>0 {let imm=iget(m,s,n,width) if imm==failval() {return EA{address:0,end:n,ok:false}} a=a+signoff(imm,width) n=n+width}
+    if rip {a=a+s.ip+(n as UInt64)}
+    if a32 {a=a&0xffffffff}
+    return EA{address:a,end:n,ok:true}
+}
+fn address(m:Mem,s:Cpu,off:Int32,rex:Int32)->EA {
+    return addressA(m,s,off,rex,m.pg[8]!=0)
+}
+fn step(m:Mem,s:Cpu,now:UInt64)->Cpu {
+    var t=s var n=0 var guard=m.pg guard[6]=1 guard[8]=0 var op=iget(m,s,n,1) as Int32 guard[6]=0 var width=2 var rex=0
+    if op<0 {return stop(s,3,"instruction fetch unavailable")}
+    if s.mode==2 && (op==196 || op==197 || op==98) {
+        let vec=vecExecR8(m,s,0) if vec.ok {return vec.cpu}
+        if vec.why==4 {return stop(s,3,"vector memory access fault at "+hex64(vec.va))}
+        return stop(s,2,"vector opcode/gate outside bounded execution domain class="+int_to_text(vec.why)+" address="+hex64(vec.va))
+    }
+    if s.mode==2 {width=4}
+    var dsOverride=false var locked=false var rep=false var repne=false var gsPrefix=false var fsPrefix=false var op16=false var addr32=false
+    while op==62 || op==100 || op==101 || op==102 || op==103 || op==242 || op==243 || op==46 || op==240 {
+        if n>=13 {return stop(s,2,"overlong legacy prefixes")}
+        if op==62 {dsOverride=true} if op==240 {locked=true} if op==102 {op16=true} if op==101 {gsPrefix=true} if op==100 {fsPrefix=true} if op==103 {addr32=true} if op==243 {rep=true} if op==242 {repne=true}
+        if s.mode!=2 && op!=102 {return stop(s,2,"legacy prefix outside modeled mode")}
+        n=n+1 op=iget(m,s,n,1) as Int32
+    }
+    if addr32 {guard[8]=1}
+    var segBase:UInt64=0 if gsPrefix {segBase=s.gs} elif fsPrefix {segBase=s.fsBase}
+    if op16 {if width==2 {width=4} else {width=2}}
+    if s.mode==2 && op>=64 && op<80 {rex=16+op-64 if (rex&8)!=0 {width=8} n=n+1 op=iget(m,s,n,1) as Int32}
+    if s.mode==2 && !dsOverride && !gsPrefix && !fsPrefix && !rep && !op16 && !locked && !addr32 && op==15 {
+        let sub=iget(m,s,n+1,1) var syscallOp=0
+        if n==0 && sub==5 {syscallOp=1} elif n==1 && rex==24 && sub==7 {syscallOp=2}
+        elif n==0 && sub==1 && iget(m,s,n+2,1)==248 {syscallOp=3}
+        if syscallOp!=0 {var bytes=3 if syscallOp==1 {bytes=2} let sc=sysExecR10(s,syscallOp,bytes)
+           if sc.why==0{return sc.cpu} if sc.why==2 && (s.cs&3)==0 {return faultGate(m,s,13,0)}
+           return stop(s,2,"SYSCALL/SYSRET/SWAPGS outside verified mode/result class="+int_to_text(sc.why))}
+    }
+    // 3E on long indirect register JMP/CALL has no segment memory access. In this
+    // bounded no-CET mode there is no enabled IBT state to alter; never ignore an active tracker.
+    if s.mode==2 && dsOverride && !op16 && !rep && !gsPrefix && !fsPrefix && !locked && (s.cr4&0x800000)==0 && !r6Live(s.cet,s.cr4) && op==255 {
+        let mr=iget(m,s,n+1,1) if mr>=192 && mr<=255 && ((((mr>>3)&7)==4) || (((mr>>3)&7)==2)) {dsOverride=false}
+    }
+    if s.mode==2 && op==15 && !dsOverride && !locked && (s.n14Phase==1 || (s.cr4&0x300000)!=0) {
+        let sub=iget(m,s,n+1,1)
+        if !gsPrefix && !fsPrefix && !addr32 && !repne && (((!op16 && !rep) && (sub==16 || sub==17 || sub==40 || sub==41)) || ((op16 || rep) && (sub==111 || sub==127)) || (op16 && !rep && sub==239)) {
+            let z=sseExecR11(m,s) if z.ok {return z.cpu}
+            return stop(s,2,"legacy SSE outside bounded opcode/state/operand, class="+int_to_text(z.why)+" at="+hex64(z.va))
+        }
+        if op16 && !rep && !repne && (sub==0x38 || sub==0x3a) {
+            let op3=iget(m,s,n+2,1)
+            if !(sub==0x38 && (op3==128 || op3==129 || op3==130)) {
+                let z=sse383aR16(m,s) if z.ok {return z.cpu}
+                if z.why==4 {return stop(s,3,"SSE38/3A memory access fault at "+hex64(z.va))}
+                return stop(s,2,"SSE38/3A outside bounded opcode/state/operand, class="+int_to_text(z.why)+" at="+hex64(z.va))
+            }
+        }
+        if (op16 && (sub==0x10 || sub==0x11 || sub==0x12 || sub==0x13 || sub==0x16 || sub==0x17 || sub==0x28 || sub==0x29 || sub==0x2e || sub==0x2f || sub==0x50 || (sub>=0x54 && sub<=0x57) || (sub>=0x60 && sub<=0x62) || (sub>=0x64 && sub<=0x66) || (sub>=0x68 && sub<=0x6a) || sub==0x6c || sub==0x6d || sub==0x6e || (sub>=0x70 && sub<=0x76) || sub==0x7e || sub==0xc4 || sub==0xc5 || sub==0xd4 || sub==0xd6 || sub==0xd7 || sub==0xda || sub==0xdb || sub==0xde || sub==0xdf || sub==0xeb || sub==0xef || (sub>=0xf8 && sub<=0xfe))) || (!op16 && !rep && !repne && (sub==0x12 || sub==0x13 || sub==0x16 || sub==0x17 || sub==0x50 || (sub>=0x54 && sub<=0x57))) || (rep && (sub==0x10 || sub==0x11 || sub==0x70 || sub==0x7e)) || (repne && (sub==0x10 || sub==0x11 || sub==0x2a || sub==0x2c || sub==0x2d || sub==0x58 || sub==0x59 || sub==0x5c || sub==0x5d || sub==0x5e || sub==0x5f || sub==0x70)) {
+            let z=sseExtR16(m,s) if z.ok {return z.cpu}
+            if z.why==4 {return stop(s,3,"SSE2 memory access fault at "+hex64(z.va))}
+            return stop(s,2,"SSE2 outside bounded opcode/state/operand, class="+int_to_text(z.why)+" at="+hex64(z.va))
+        }
+    }
+    if s.mode==2 && op==15 && op16 && !dsOverride && !locked && !gsPrefix && !fsPrefix && !rep && iget(m,s,n+1,1)==56 {
+        let p=iget(m,s,n+2,1)
+        if p==128 || p==129 {
+            let z=invExecR13(m,s)
+            if z.why==0 {var x=z.cpu x.vmx=z.host x.vcs=z.bank return x}
+            if z.why==2 && (s.cs&3)==0 {return faultGate(m,s,13,0)}
+            return stop(s,2,"VMX invalidation outside supported mode/encoding/translation class="+int_to_text(z.why)+" addr="+hex64(z.va))
+        }
+    }
+    if s.mode==2 && op==15 && n==0 && iget(m,s,1,1)==1 {
+        let vmop=iget(m,s,2,1) if vmop==194 || vmop==195 {return n16Enter(m,s,now,vmop==195)}
+    }
+    if s.mode==2 && op==15 && rep && !op16 && !dsOverride && !gsPrefix && !fsPrefix && !locked && iget(m,s,n+1,1)==30 {
+        let sub2=iget(m,s,n+2,1)
+        if sub2==250 || sub2==251 || (sub2>=200 && sub2<=207) {
+            if (s.cr4&0x800000)!=0 {return stop(s,2,"active CET ENDBR/RDSSP not modeled")}
+            t.ip=s.ip+((n+3) as UInt64) return t
+        }
+    }
+    if (s.cs&3)!=0 {
+        if (s.cs&3)!=3 || s.mode!=2 || (s.n14Phase!=1 && (s.cr4&0x300000)==0) {return stop(s,2,"CPL/translation profile outside bounded userspace")}
+        if s.xss!=0 && r6Live(s.cet,s.cr4) {return stop(s,2,"active user CET not in bounded decoder")}
+        let ustore=op==170 || op==171 || op==164 || op==165 || op==166 || op==167 || op==172 || op==173 || op==174 || op==175 || op==144
+        if (rep || repne) && !ustore && !(op==15 && (iget(m,s,n+1,1)==188 || iget(m,s,n+1,1)==189 || iget(m,s,n+1,1)==184)) {return stop(s,2,"user REP form outside checked subset")}
+        var plain=(op<=61 && (op&7)<=5) || (op>=80 && op<=95) || (op>=112 && op<=127) || (op>=144 && op<=151) || (op>=176 && op<=191)
+        if op==99 || op==104 || op==105 || op==106 || op==107 || op==128 || op==129 || op==131 || op==132 || op==133 || op==134 || op==135 || op==136 || op==137 || op==138 || op==139 || op==141 || op==143 || op==152 || op==153 || op==155 || op==156 || op==157 || op==168 || op==169 || op==192 || op==193 || op==194 || op==195 || op==198 || op==199 || op==201 || op==208 || op==209 || op==210 || op==211 || op==217 || op==219 || op==221 || op==223 || op==227 || op==232 || op==233 || op==235 || op==245 || op==246 || op==247 || op==248 || op==249 || op==252 || op==253 || op==254 {plain=true}
+        if op==255 {let group=(iget(m,s,n+1,1)>>3)&7 plain=group==0 || group==1 || group==2 || group==4 || group==6}
+        if op==15 {let sub=iget(m,s,n+1,1) plain=(sub>=64 && sub<80) || (sub>=128 && sub<=159) || sub==13 || sub==24 || sub==31 || sub==49 || sub==162 || sub==163 || sub==164 || sub==165 || sub==171 || sub==172 || sub==173 || sub==174 || sub==175 || sub==176 || sub==177 || sub==179 || sub==182 || sub==183 || sub==184 || sub==186 || sub==187 || sub==188 || sub==189 || sub==190 || sub==191 || sub==192 || sub==193 || sub==199 || (sub>=200 && sub<=207) || (sub==1 && (iget(m,s,n+2,1)==208 || iget(m,s,n+2,1)==249))}
+        if !plain && !ustore {return stop(s,2,"user opcode outside checked unprivileged instruction set "+hex64(op as UInt64))}
+    }
+    if op==15 && !dsOverride && !locked && !gsPrefix && s.mode==2 {
+        let sub=iget(m,s,n+1,1) if sub==199 || sub==1 || sub==120 || sub==121 {
+            let mr=iget(m,s,n+2,1)
+            if rep && !op16 && n<=2 && sub==199 && mr<192 && ((mr>>3)&7)==6 {return lifeR9(m,s,1,n+2,rex)}
+            if !rep && !op16 && n==0 && sub==1 && mr==196 {return lifeR9(m,s,2,n+2,rex)}
+            if !rep && ((sub==199 && mr<192 && ((mr>>3)&7)==6) || (!op16 && (sub==120 || sub==121))) {let z=v9Exec(m,s,s.vmx,s.vcs)
+               if z.why==0 {var out=z.cpu out.vmx=z.host out.vcs=z.bank if out.n14Phase==2 && v9Slot(out.vcs,out.n14Owner)<0 {out.n14Phase=0 out.n14Owner=0} return out}
+               if z.why==2 {return faultGate(m,s,13,0)} return stop(s,2,"VMCS instruction outside supported domain class="+int_to_text(z.why)+" address="+hex64(z.va))}
+        }
+    }
+    if dsOverride {
+        let sub=iget(m,s,n+1,1) let mb=iget(m,s,n+2,1)
+        var ordinary=false
+        if op==15 && mb<192 && (sub==163 || sub==171 || sub==176 || sub==177 || sub==179 || sub==187 || sub==192 || sub==193) {ordinary=true}
+        if op==15 && sub==186 && mb<192 && ((mb>>3)&7)>=4 {ordinary=true}
+        if op==15 && sub==199 && mb<192 && ((mb>>3)&7)==1 {ordinary=true}
+        if sub<192 && ((op==255 && ((sub>>3)&7)<=1) || op==128 || op==129 || op==131 || (op<=59 && (op&7)<=3)) {ordinary=true}
+        if s.mode!=2 || gsPrefix || locked || rep || !ordinary {return stop(s,2,"DS override outside verified long-mode memory ALU forms")}
+    }
+    if (rep || repne) && op!=144 && !(op==15 && (iget(m,s,n+1,1)==188 || iget(m,s,n+1,1)==189 || iget(m,s,n+1,1)==184 || iget(m,s,n+1,1)==174)) && op!=170 && op!=171 && op!=164 && op!=165 && op!=166 && op!=167 && op!=172 && op!=173 && op!=174 && op!=175 {return stop(s,2,"REP with unsupported operation")}
+    if gsPrefix && !(op==15 && iget(m,s,n+1,1)>=64 && iget(m,s,n+1,1)<80 && iget(m,s,n+2,1)<192) && !(op<=59 && (op&7)<=3) && op!=99 && op!=128 && op!=129 && op!=131 && op!=133 && op!=134 && op!=135 && op!=136 && op!=137 && op!=138 && op!=139 && op!=198 && op!=199 && op!=164 && op!=165 && op!=246 && op!=247 && !(op==15 && (iget(m,s,n+1,1)==176 || iget(m,s,n+1,1)==177 || iget(m,s,n+1,1)==192 || iget(m,s,n+1,1)==193 || iget(m,s,n+1,1)==182 || iget(m,s,n+1,1)==183 || iget(m,s,n+1,1)==190 || iget(m,s,n+1,1)==191)) && !(op==255 && (((iget(m,s,n+1,1)>>3)&7)<=1 || (iget(m,s,n+1,1)<192 && ((iget(m,s,n+1,1)>>3)&7)==6))) {return stop(s,2,"GS prefix outside modeled operation")}
+    n=n+1
+    if locked {
+        var ok=false
+        if op==15 && (iget(m,s,n,1)==171 || iget(m,s,n,1)==176 || iget(m,s,n,1)==177 || iget(m,s,n,1)==192 || iget(m,s,n,1)==193 || iget(m,s,n,1)==179 || iget(m,s,n,1)==187) && iget(m,s,n+1,1)<192 {ok=true}
+        if (op==134 || op==135) && iget(m,s,n,1)<192 {ok=true}
+        if op==255 {let mr=iget(m,s,n,1) if mr<192 && ((mr>>3)&7)<=1 {ok=true}}
+        if (op==128 || op==129 || op==131) && iget(m,s,n,1)<192 && ((iget(m,s,n,1)>>3)&7)!=7 {ok=true}
+        if op<=51 && (op&7)<=1 && iget(m,s,n,1)<192 {ok=true}
+        if op==15 && iget(m,s,n,1)==199 && iget(m,s,n+1,1)<192 && ((iget(m,s,n+1,1)>>3)&7)==1 {ok=true}
+        if op==15 && iget(m,s,n,1)==186 && iget(m,s,n+1,1)<192 && ((iget(m,s,n+1,1)>>3)&7)>=5 {ok=true}
+        if !ok {return stop(s,2,"LOCK target not modeled")}
+    }
+    if s.mode==2 && op<=59 && (op&7)<=3 {
+        // 00-3b register/memory ADD OR ADC SBB AND SUB XOR CMP.
+        let mr=iget(m,s,n,1) as Int32 let group=op>>3 let reverse=(op&2)!=0
+        var w=width if (op&1)==0 {w=1} var sr=((mr>>3)&7)+((rex&4)*2) var rd=(mr&7)+((rex&1)*8)
+        var srshift:UInt64=0 var rdshift:UInt64=0 if w==1 && rex==0 {if sr>=4 {sr=sr-4 srshift=8} if rd>=4 {rd=rd-4 rdshift=8}}
+        var mem=mr<192 var a:UInt64=0 var rv=s.r[rd]>>rdshift let sv=s.r[sr]>>srshift
+        if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"ALU r/m address")}
+            n=ea.end a=ea.address a=a+segBase rv=readmem(m,s,a,w,false) if rv==failval() && !canRead(m,s,a,w) {return pageFault(m,s,a)}
+        } else {n=n+1}
+        var x=rv var y=sv var dst=rd var shift=rdshift if reverse {x=sv y=rv dst=sr shift=srshift}
+        var k=0 if group==1 {k=3} elif group==2 {k=5} elif group==3 {k=6} elif group==4 {k=2} elif group==5 || group==7 {k=1} elif group==6 {k=4}
+        t=alu(s,x,y,k,w) var val=arithval(x,y,k) if k==5 {val=x+y+(s.flags&1)} elif k==6 {val=x-y-(s.flags&1)}
+        if group!=7 {if mem && !reverse {if !writeMem(m,s,a,w,val) {return stop(s,3,"ALU r/m write fault")}}
+            elif w==1 {let mask=(255 as UInt64)<<shift t.r[dst]=(s.r[dst]&(0xffffffffffffffff-mask))|((val&255)<<shift)}
+            else {t=setReg(t,dst,val,w)}}
+    } elif op>=184 && op<=191 {
+        if width!=2 && width!=4 && width!=8 {return stop(s,2,"operand width")}
+        let val=iget(m,s,n,width) if val==failval() {for i in 0..width {if iget(m,s,n+i,1)==failval() {return stop(s,3,"instruction immediate unavailable")}}}
+        t=setReg(t,op-184+((rex&1)*8),val,width) n=n+width
+    } elif op>=176 && op<=183 {
+        let v=iget(m,s,n,1) if v==failval() {return stop(s,3,"immediate byte unavailable")}
+        var r=op-176+((rex&1)*8) var sh:UInt64=0 if rex==0 && r>=4 {r=r-4 sh=8} let mask=(255 as UInt64)<<sh
+        t.r[r]=(s.r[r]&(18446744073709551615-mask))|(v<<sh) n=n+1
+    } elif op==235 || op==233 {
+        var w=1 if op==233 {if s.mode==2 {w=4} else {w=width}}
+        let v=iget(m,s,n,w) if v==failval() {return stop(s,3,"branch immediate unavailable")}
+        t.ip=s.ip+((n+w) as UInt64)+signoff(v,w) if s.mode==0 {t.ip=t.ip&65535} return t
+    } elif op==15 {
+        let op2=iget(m,s,n,1) as Int32 n=n+1
+        if op2==162 {if s.n14Phase==1 {return n16Exit(m,s,10,0,0,0,n,0,0,0,0,0,boardNow(s,now))} t=cpuid(s) if t.stopped!=0 {return t}}
+        elif op2==188 || op2==189 || (rep && op2==184) {
+            // Board features: Intel chipFeatures includes BMI1, Feature.recent
+            // includes LZCNT and POPCNT. Never query the physical CPU.
+            let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2) let rm=(mr&7)+((rex&1)*8)
+            var v=s.r[rm] if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"count bits address")}
+                n=ea.end v=readmem(m,s,ea.address,width,false) if v==failval() && !canRead(m,s,ea.address,width) {return pageFault(m,s,ea.address)}
+            } else {n=n+1}
+            let bits=width*8 var cnt=0 var nz=false for j in 0..bits {
+                var ix=j if op2==189 {ix=bits-1-j} let one=(v>>(ix as UInt64))&1
+                if one!=0 {nz=true}
+                if op2==184 {cnt=cnt+(one as Int32)} elif !nz {cnt=cnt+1}
+            }
+            if !rep {if !nz {cnt=0} elif op2==189 {cnt=bits-1-cnt} t=alu(s,cnt as UInt64,0,3,width) t.flags=t.flags&0xffffffffffffffbf if !nz {t.flags=t.flags|64}}
+            elif op2==184 {t.flags=t.flags&0xfffffffffffff72a if !nz {t.flags=t.flags|64}}
+            else {t.flags=t.flags&0xffffffffffffffbe if !nz {t.flags=t.flags|1} if cnt==0 {t.flags=t.flags|64}}
+            if rep || nz {t=setReg(t,reg,cnt as UInt64,width)}
+        }
+        elif op2>=200 && op2<=207 {
+            if s.mode!=2 || op16 || gsPrefix || dsOverride || rep || locked || (width!=4 && width!=8) {return stop(s,2,"BSWAP prefix/width outside supported r32/r64 forms")}
+            let d=(op2&7)+((rex&1)*8) let v=s.r[d] var z:UInt64=0
+            for i in 0..width {z=(z<<8)|((v>>((i*8) as UInt64))&255)}
+            t=setReg(s,d,z,width)
+        }
+        elif op2==49 {
+            if s.n14Phase==1 {
+                if (n14Field(n14View(s),0x4002)&0x1000)!=0 {return n16Exit(m,s,16,0,0,0,n,0,0,0,0,0,boardNow(s,now))}
+                t.clocks=s.clocks+1 let answer=ctlGuestTsc14(s.n14Rule,boardNow(t,now))
+                t=setReg(t,0,answer,4) t=setReg(t,2,answer>>32,4)
+            } else {
+                // BSP TSC offset is reset and TSC writes remain unsupported.
+                // .clock publishes time+100; normal retirement advances after read.
+                t.clocks=s.clocks+1 t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t} let answer=boardNow(t,now)
+                t=setReg(t,0,answer,4) t=setReg(t,2,answer>>32,4)
+            }
+        }
+        elif op2==31 || op2==24 || op2==13 {
+            let mr=iget(m,s,n,1) as Int32 if op2==31 && ((mr>>3)&7)!=0 {return stop(s,2,"unknown 0f1f extension")}
+            if mr>=192 {n=n+1} else {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"multibyte nop/prefetch address")} n=ea.end}
+        }
+        elif op2==182 || op2==183 || op2==190 || op2==191 || op2==175 {
+            let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2) var rm=(mr&7)+((rex&1)*8)
+            var from=width if op2==182 || op2==190 {from=1} elif op2==183 || op2==191 {from=2}
+            var v:UInt64=0 var sh:UInt64=0 if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"source address")}
+                n=ea.end var addr=ea.address addr=addr+segBase if op2==175 {v=readmem(m,s,addr,from,false)} else {v=pgMovRead(m,s,addr,from)} if v==failval() && !canRead(m,s,addr,from) {return stop(s,3,"source operand unavailable")}}
+            else {if from==1 && rex==0 && rm>=4 {rm=rm-4 sh=8} v=s.r[rm]>>sh n=n+1}
+            if op2==175 {
+                t=signedMul(s,reg,s.r[reg],v,width)
+            } else {
+                if from==1 {v=v&255 if op2==190 {v=signoff(v,1)}} else {v=v&65535 if op2==191 && v>=32768 {v=v-65536}}
+                t=setReg(t,reg,v,width)
+            }
+        }
+        elif op2>=64 && op2<80 {
+            let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2)
+            var v:UInt64=0 if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"CMOVcc address")}
+                n=ea.end var addr=ea.address addr=addr+segBase v=pgMovRead(m,s,addr,width) if v==failval() && !canRead(m,s,addr,width) {return stop(s,3,"CMOVcc memory fault")}}
+            else {n=n+1 v=s.r[(mr&7)+((rex&1)*8)]}
+            if condition(op2-64,s.flags) {t=setReg(t,reg,v,width)} elif width==4 {t=setReg(t,reg,s.r[reg],4)}
+        }
+        elif op2>=144 && op2<=159 {
+            let mr=iget(m,s,n,1) as Int32 var v:UInt64=0 if condition(op2-144,s.flags) {v=1}
+            if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"SETcc address")} n=ea.end if !writeMem(m,s,ea.address,1,v) {return stop(s,3,"SETcc write")}}
+            else {var r=(mr&7)+((rex&1)*8) var sh:UInt64=0 if rex==0 && r>=4 {r=r-4 sh=8} let mask=(255 as UInt64)<<sh
+                t.r[r]=(s.r[r]&(18446744073709551615-mask))|(v<<sh) n=n+1}
+        }
+        elif op2>=128 && op2<=143 {let v=iget(m,s,n,4) if v==failval() {return stop(s,3,"conditional rel32 unavailable")} n=n+4
+            if condition(op2-128,s.flags) {t.ip=s.ip+(n as UInt64)+signoff(v,4) return t}}
+        elif op2==164 || op2==165 || op2==172 || op2==173 {
+            let mr=iget(m,s,n,1) as Int32 let rr=((mr>>3)&7)+((rex&4)*2) let rm=(mr&7)+((rex&1)*8)
+            let bits=(width*8) as UInt64 var mask:UInt64=0xffffffffffffffff if width==4 {mask=0xffffffff} elif width==2 {mask=65535}
+            var addr:UInt64=0 var x=s.r[rm]&mask let y=s.r[rr]&mask var mem=mr<192
+            if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"double shift address")}
+                n=ea.end addr=ea.address if (mr&199)==5 && (op2&1)==0 {addr=addr+1}
+                x=readmem(m,s,addr,width,false) if x==failval() && !canRead(m,s,addr,width) {return pageFault(m,s,addr)}
+            } else {n=n+1}
+            var count=s.r[1]&255 if (op2&1)==0 {count=iget(m,s,n,1) if count==failval() {return stop(s,3,"double shift count unavailable")} n=n+1}
+            var c=count&31 if width==8 {c=count&63}
+            if c>bits {return stop(s,2,"undefined double shift count")}
+            if c>0 {var v=y var carry=x&1 if op2<170 {carry=(x>>(bits-c))&1 if c<bits {v=((x<<c)|(y>>(bits-c)))&mask}}
+                else {carry=(x>>(c-1))&1 if c<bits {v=((x>>c)|(y<<(bits-c)))&mask}}
+                t=alu(s,v,0,3,width) t.flags=t.flags|carry if c==1 {t.flags=t.flags|((((x^v)>>(bits-1))&1)<<11)}
+                if mem {if !writeMem(m,s,addr,width,v) {return stop(s,3,"double shift write fault")}}
+                else {t=setReg(t,rm,v,width)}}
+        }
+        elif op2==56 && op16 && !rep && s.mode==2 && iget(m,s,n,1)==130 {
+            n=n+1 let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2) let typ=s.r[reg]
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"INVPCID requires a memory descriptor")} n=ea.end
+            let id=readmem(m,s,ea.address,8,false) if id==failval() && !canRead(m,s,ea.address,8) {return pageFault(m,s,ea.address)}
+            let linear=readmem(m,s,ea.address+8,8,false) if linear==failval() && !canRead(m,s,ea.address+8,8) {return pageFault(m,s,ea.address+8)}
+            if typ>3 || id>4095 {return stop(s,2,"INVPCID reserved/outside descriptor")}
+            if typ<=1 && id!=0 && (s.cr4&0x20000)==0 || typ==0 && linear>>47!=0 && linear>>47!=131071 {return faultGate(m,s,13,0)}
+            // No TLB in this singly interpreted BSP; fresh page walk on every access.
+        }
+        elif op2==199 {
+            let mr=iget(m,s,n,1) as Int32 let group=(mr>>3)&7
+            if mr>=0 && mr<192 && group>=3 && group<=5 && !op16 && !rep {
+                let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"invalid XSAVEC address")} var a=ea.address a=a+segBase
+                let ext=cpuXr6(s) var gc=m.pg gc[6]=1 var kind=1 if group==3 {kind=4} elif group==5 {kind=3}
+                let u7=r6Area(m,s,ext,a,(rex&8)!=0,kind,((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff)) gc[6]=0
+                if u7.k==1 {return faultGate(m,s,13,0)} elif u7.k==4 {if gc[1]==1 {gc[2]=u7.addr} return stop(s,3,"XSAVEC memory fault")}
+                elif u7.k!=0 {return stop(s,2,"XSAVEC outside modeled state class "+int_to_text(u7.k))}
+                t=commitXr6(t,u7.x) t.ip=s.ip+(ea.end as UInt64) return t}
+            if mr<192 && group==1 {
+                let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"CMPXCHG pair address")}
+                var w=4 if (rex&8)!=0 {w=8 if (ea.address&15)!=0 {return faultGate(m,s,13,0)}}
+                if w==8 {
+                    if !pfCanon(ea.address) || !pfCanon(ea.address+15) {return stop(s,3,"CMPXCHG16B noncanonical outside segment domain")}
+                    var journal=m.pg journal[6]=1 let pa=access(m,s,ea.address,2) journal[6]=0
+                    if pa==failval() || pa>=67108864 || (pa&15)!=0 {return stop(s,3,"CMPXCHG16B write translation failed")}
+                    let first=pread(m,pa,8) let second=pread(m,pa+8,8) var a0=first var a1=second
+                    if first==s.r[0] && second==s.r[2] {t.flags=t.flags|64 a0=s.r[3] a1=s.r[1]} else {t.flags=t.flags&0xffffffffffffffbf t.r[0]=first t.r[2]=second}
+                    var raw=s raw.cr0=s.cr0&0xffffffff7fffffff
+                    if !writeMem(m,raw,pa,8,a0) || !writeMem(m,raw,pa+8,8,a1) {return stop(s,3,"CMPXCHG16B modeled RAM write failed")}
+                    t.ip=s.ip+(ea.end as UInt64) return t
+                }
+                let lo=readmem(m,s,ea.address,w,false) let hi=readmem(m,s,ea.address+(w as UInt64),w,false)
+                if lo==failval() && !canRead(m,s,ea.address,w) {return pageFault(m,s,ea.address)}
+                if hi==failval() && !canRead(m,s,ea.address+(w as UInt64),w) {return pageFault(m,s,ea.address+(w as UInt64))}
+                for i in 0..(2*w) {let pa=access(m,s,ea.address+(i as UInt64),2) if pa==failval() || pa>=67108864 {return stop(s,3,"CMPXCHG pair destination fault")}}
+                var mask:UInt64=0xffffffff if w==8 {mask=0xffffffffffffffff}
+                var l=lo var h=hi if lo==(s.r[0]&mask) && hi==(s.r[2]&mask) {t.flags=t.flags|64 l=s.r[3] h=s.r[1]} else {t.flags=t.flags&0xffffffffffffffbf t=setReg(t,0,lo,w) t=setReg(t,2,hi,w)}
+                if !writeMem(m,s,ea.address,w,l) || !writeMem(m,s,ea.address+(w as UInt64),w,h) {return stop(s,3,"CMPXCHG pair write fault")}
+                t.ip=s.ip+(ea.end as UInt64) return t
+            }
+            if mr<192 || (group!=6 && group!=7) {return stop(s,2,"0f c7 outside Board register draw")}
+            // Rattle deterministic synthetic test platform; not host entropy.
+            let x=boardNow(s,now) t=boardTurn(t,x) if t.stopped!=0 {return t}
+            var z=(x^(x>>30))*0xbf58476d1ce4e5b9 z=(z^(z>>27))*0x94d049bb133111eb z=z^(z>>31)
+            t=setReg(t,(mr&7)+((rex&1)*8),z,width) t.flags=(s.flags&0xfffffffffffff72a)|1 n=n+1
+        }
+        elif op2==0 && s.mode==2 {
+            let mr=iget(m,s,n,1) as Int32 let k=(mr>>3)&7 let rr=(mr&7)+((rex&1)*8)
+            var mem=mr<192 var addr:UInt64=0 var sv=s.r[rr]&65535
+            if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"system segment operand")} addr=ea.address n=ea.end
+                if k==2 || k==3 {sv=readmem(m,s,addr,2,false) if sv==failval() {return pageFault(m,s,addr)}}}
+            else {n=n+1}
+            if k==0 || k==1 {var si=s.ldtsel if k==1 {si=s.trsel} if mem {if !writeMem(m,s,addr,2,si as UInt64) {return stop(s,3,"STR/SLDT write failed")}}
+                else {t=setReg(t,rr,si as UInt64,width)}}
+            elif k==2 && sv==0 {t.ldtsel=0}
+            elif k==3 {
+                let off=sv&65528 if (sv&4)!=0 || off==0 || off+15>(s.gdlimit as UInt64) {return stop(s,3,"invalid LTR descriptor selector")}
+                let at=s.gdtr+off let lo=pgSysRead(m,s,at,8) let hi=pgSysRead(m,s,at+8,8)
+                if lo==failval() || hi==failval() || (hi>>32)!=0 || ((lo>>40)&0x9f)!=0x89 {return stop(s,3,"LTR missing/invalid/occupied descriptor")}
+                let base=((lo>>16)&65535)|((lo>>16)&0xff0000)|((lo>>32)&0xff000000)|((hi&0xffffffff)<<32)
+                if base>>47!=0 && base>>47!=131071 {return stop(s,3,"LTR noncanonical base")}
+                var lim=(lo&65535)|((lo>>32)&0xf0000) if ((lo>>55)&1)!=0 {lim=(lim<<12)|4095}
+                if !writeMem(m,s,at+5,1,((lo>>40)&255)|2) {return stop(s,3,"LTR busy bit write failed")}
+                t.trsel=sv as Int32 t.trbase=base t.trlimit=lim
+            } else {return stop(s,2,"unsupported 0f 00 group")}
+        }
+        elif op2==174 && !rep && !op16 && rex==0 && s.mode==2 && (iget(m,s,n,1)==240 || iget(m,s,n,1)==232) {
+            // Intel board's ordinary MFENCE/LFENCE (0f ae f0/e8). In this one-core model there is
+            // no delayed store, prefetch queue or speculative access; accesses have
+            // completed before the next guest instruction. It is not CPUID/SERIALIZE
+            // or an IRQ/time event and it does not change guest GPR/flags.
+            n=n+1
+        }
+        elif op2==174 && !rep && !op16 && s.mode==2 && iget(m,s,n,1)<192 && (((iget(m,s,n,1)>>3)&7)==2 || ((iget(m,s,n,1)>>3)&7)==3) {
+            let mr=iget(m,s,n,1) let st=((mr>>3)&7)==3
+            if (s.cr0&12)!=0 || (s.cr4&512)==0 {return stop(s,2,"MXCSR operation outside enabled SSE gate")}
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"invalid MXCSR memory address")} let a=ea.address
+            if st {if !pgMovWrite(m,s,a,4,s.xs.mx) {return stop(s,3,"STMXCSR memory unavailable")}}
+            else {let v=pgMovRead(m,s,a,4) if v==failval() && !canRead(m,s,a,4) {return pageFault(m,s,a)}
+                if (v&0xffff0000)!=0 {return faultGate(m,s,13,0)} var xs=s.xs xs.mx=v t.xs=xs}
+            n=ea.end
+        }
+        elif op2==174 && !rep && !op16 && s.mode==2 {
+            let mr=iget(m,s,n,1) as Int32 let group=(mr>>3)&7 if mr<0 || mr>=192 || (group>1 && group!=4 && group!=5 && group!=6) {return stop(s,2,"unimplemented XSAVE variant/fence opcode /"+int_to_text(group))}
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"bad FX state area address")} var a=ea.address a=a+segBase
+            if group>=4 {let ext=cpuXr6(s) var gx=m.pg gx[6]=1 var kind=0 if group==5 {kind=2} elif group==6 {kind=5}
+                let u7=r6Area(m,s,ext,a,(rex&8)!=0,kind,((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff)) gx[6]=0
+                if u7.k==1 {return faultGate(m,s,13,0)} elif u7.k==4 {if gx[1]==1 {gx[2]=u7.addr} return stop(s,3,"extended state memory fault")}
+                elif u7.k!=0 {return stop(s,2,"extended state area outside modeled class "+int_to_text(u7.k))}
+                t=commitXr6(t,u7.x) t.ip=s.ip+(ea.end as UInt64) return t}
+            var guard2=m.pg guard2[6]=1 let u=r6Fx(m,s,cpuXr6(s),a,(rex&8)!=0,group==0) guard2[6]=0
+            if u.k==1 {return faultGate(m,s,13,0)} elif u.k==4 {if guard2[1]==1 {guard2[2]=u.addr} return stop(s,3,"FXSAVE/restore paging fault")} elif u.k!=0 {return stop(s,2,"FXSAVE/restore outside modeled gate "+int_to_text(u.k))}
+            t=commitXr6(t,u.x) n=ea.end
+        }
+        elif op2==174 && rep && s.mode==2 && (s.cr4&0x10000)!=0 {
+            let mr=iget(m,s,n,1) as Int32 let k=(mr>>3)&7 let rr=(mr&7)+((rex&1)*8) n=n+1
+            if mr<192 || k>3 || op16 {return stop(s,2,"unknown extended FSGSBASE form")}
+            if k==0 {t=setReg(t,rr,s.fsBase,width)} elif k==1 {t=setReg(t,rr,s.gs,width)}
+            else {var v=s.r[rr] if width==4 {v=v&0xffffffff} if v>>47!=0 && v>>47!=131071 {return faultGate(m,s,13,0)}
+                if k==2 {t.fsBase=v} else {t.gs=v}}
+        }
+        elif (op2==33 || op2==35) && s.mode==2 {
+            let mr=iget(m,s,n,1) as Int32 let d=((mr>>3)&7)+((rex&4)*2) let rr=(mr&7)+((rex&1)*8) n=n+1
+            if mr<192 || d>7 || d==4 || d==5 {return stop(s,2,"unsupported debug register form")}
+            if s.n14Phase==1 && (n14Field(n14View(s),0x4002)&0x800000)!=0 {
+                var dir:UInt64=0 if op2==33 {dir=1}
+                return n16Exit(m,s,29,(d as UInt64)|(dir<<4)|((rr as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))
+            }
+            var v=s.r[rr] if op2==33 {if d==0 {v=s.dr0} elif d==1 {v=s.dr1} elif d==2 {v=s.dr2} elif d==3 {v=s.dr3} elif d==6 {v=s.dr6} else {v=s.dr7} t=setReg(t,rr,v,8)}
+            elif d==0 {t.dr0=v} elif d==1 {t.dr1=v} elif d==2 {t.dr2=v} elif d==3 {t.dr3=v}
+            elif (v>>32)!=0 {return faultGate(m,s,13,0)}
+            elif d==6 {t.dr6=0xffff0ff0|(v&0xe00f)}
+            else {if (v&0x28ff)!=0 {return stop(s,2,"active debug breakpoints outside CPU model")} t.dr7=(v&0xffff0300)|0x400}
+        }
+        elif op2==192 || op2==193 {
+            let mr=iget(m,s,n,1) as Int32 var rs=((mr>>3)&7)+((rex&4)*2) var rd=(mr&7)+((rex&1)*8)
+            var w=width var sr:UInt64=0 var sd:UInt64=0 if op2==192 {w=1 if rex==0 && rs>=4 {rs=rs-4 sr=8} if rex==0 && rd>=4 {rd=rd-4 sd=8}}
+            let y=s.r[rs]>>sr var x=s.r[rd]>>sd var a:UInt64=0 var mem=mr<192
+            if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"XADD address")} n=ea.end a=ea.address a=a+segBase
+                x=readmem(m,s,a,w,false) if x==failval() && !canRead(m,s,a,w) {return pageFault(m,s,a)}
+            } else {n=n+1}
+            let sum=x+y t=alu(s,x,y,0,w)
+            if mem {if !writeMem(m,s,a,w,sum) {return stop(s,3,"XADD write fault")}}
+            if w==1 {let mask=(255 as UInt64)<<sr t.r[rs]=(t.r[rs]&(0xffffffffffffffff-mask))|((x&255)<<sr)}
+            else {t=setReg(t,rs,x,w)}
+            if !mem {if w==1 {let mask=(255 as UInt64)<<sd t.r[rd]=(t.r[rd]&(0xffffffffffffffff-mask))|((sum&255)<<sd)}
+                else {t=setReg(t,rd,sum,w)}}
+        }
+        elif op2==176 || op2==177 {
+            // One CPU ordinary RAM, no DMA, no interleaving within an instruction.
+            let mr=iget(m,s,n,1) as Int32 var src=((mr>>3)&7)+((rex&4)*2) var rm=(mr&7)+((rex&1)*8)
+            var w=width var shr:UInt64=0 var shd:UInt64=0 if op2==176 {w=1 if rex==0 && src>=4 {src=src-4 shr=8} if rex==0 && rm>=4 {rm=rm-4 shd=8}}
+            var v=s.r[rm]>>shd var a:UInt64=0 if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"CMPXCHG address")}
+                n=ea.end a=ea.address a=a+segBase v=readmem(m,s,a,w,false) if v==failval() && !canRead(m,s,a,w) {return pageFault(m,s,a)}
+            } else {n=n+1}
+            t=alu(s,s.r[0],v,1,w) var result=v let yes=(t.flags&64)!=0 if yes {result=s.r[src]>>shr}
+            if mr<192 {if !writeMem(m,s,a,w,result) {return stop(s,3,"CMPXCHG destination fault")}}
+            elif yes {if w==1 {let mask=(255 as UInt64)<<shd t.r[rm]=(s.r[rm]&(0xffffffffffffffff-mask))|((result&255)<<shd)} else {t=setReg(t,rm,result,w)}}
+            if !yes {if w==1 {t.r[0]=(s.r[0]&0xffffffffffffff00)|(v&255)} else {t=setReg(t,0,v,w)}}
+        }
+        elif op2==163 || op2==171 || op2==179 || op2==187 {
+            // BTS r/m,reg: signed bit-string index for memory; one vCPU.
+            let mr=iget(m,s,n,1) as Int32 let rr=((mr>>3)&7)+((rex&4)*2) let rm=(mr&7)+((rex&1)*8)
+            let bits=(width*8) as UInt64 var mask:UInt64=0xffffffffffffffff if width==4 {mask=0xffffffff} elif width==2 {mask=0xffff}
+            let idx=s.r[rr]&mask let bit=(1 as UInt64)<<(idx&(bits-1)) var v=s.r[rm] var a:UInt64=0
+            if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"BTS address")}
+                var off=(idx/bits)*(width as UInt64)
+                if ((idx>>(bits-1))&1)!=0 {let mag=((0 as UInt64)-idx)&mask off=(0 as UInt64)-(((mag+bits-1)/bits)*(width as UInt64))}
+                n=ea.end a=ea.address+off v=readmem(m,s,a,width,false) if v==failval() && !canRead(m,s,a,width) {return pageFault(m,s,a)}
+                var result=v|bit if op2==179 {result=v&(0xffffffffffffffff-bit)} elif op2==187 {result=v^bit} if op2!=163 && !writeMem(m,s,a,width,result) {return stop(s,3,"bit destination fault")}
+            } else {n=n+1 var result=v|bit if op2==179 {result=v&(0xffffffffffffffff-bit)} elif op2==187 {result=v^bit} if op2!=163 {t=setReg(t,rm,result,width)}}
+            t.flags=t.flags&0xfffffffffffffffe if (v&bit)!=0 {t.flags=t.flags|1}
+        }
+        elif op2==186 {
+            let mr=iget(m,s,n,1) as Int32 let which=(mr>>3)&7 if which<4 {return stop(s,2,"0f ba outside BT family")}
+            if mr<192 {
+                let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"bit memory form")}
+                let ix=iget(m,s,ea.end,1) if ix==failval() {return stop(s,3,"bit immediate unreadable")}
+                var ptr=ea.address if (mr&199)==5 {ptr=ptr+1}
+                let mask=(1 as UInt64)<<(ix&((width*8-1) as UInt64)) let read=readmem(m,s,ptr,width,false) if read==failval() && !canRead(m,s,ptr,width) {return pageFault(m,s,ptr)}
+                var next=read if which==5 {next=read|mask} elif which==6 {next=read&(18446744073709551615-mask)} elif which==7 {next=read^mask}
+                if which!=4 && !writeMem(m,s,ptr,width,next) {return stop(s,3,"bit memory write failed")}
+                t.flags=t.flags&18446744073709551614 if (read&mask)!=0 {t.flags=t.flags|1}
+                t.ip=s.ip+((ea.end+1) as UInt64) return t
+            }
+            let ri=(mr&7)+((rex&1)*8) let idx=iget(m,s,n+1,1) if idx==failval() {return stop(s,3,"BTR immediate")}
+            let bm=(1 as UInt64)<<(idx&((width*8-1) as UInt64)) let v=s.r[ri]
+            if which==5 {t=setReg(t,ri,v|bm,width)} elif which==6 {t=setReg(t,ri,v&(18446744073709551615-bm),width)} elif which==7 {t=setReg(t,ri,v^bm,width)}
+            t.flags=s.flags&18446744073709551614 if (v&bm)!=0 {t.flags=t.flags|1} n=n+2
+        }
+        elif op2==50 || op2==48 {
+            let id=s.r[1]&4294967295 var val:UInt64=0
+            if s.n14Phase==1 {
+                let gmsr=n16MsrCheck(m,s,id,op2==48,n,boardNow(s,now))
+                if gmsr.n14Phase!=1 || gmsr.ip!=s.ip || gmsr.stopped!=0 {return gmsr}
+            }
+            if id==0x10 && op2==50 && s.mode==2 && (s.cs&3)==0 {
+                // The only accepted TSC offset is still its reset value; writes remain
+                // explicit unsupported. Time comes from the same board .clock as RDTSC.
+                t.clocks=s.clocks+1 t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t}
+                let stamp=boardNow(t,now) t=setReg(t,0,stamp,4) t=setReg(t,2,stamp>>32,4) t.ip=s.ip+(n as UInt64) return t
+            }
+            if (id>=0x800 && id<=0x8ff) || id==0x6e0 {
+                let tim=boardNow(s,now) let adv=lapAdvance(s.lap,tim,tim)
+                if adv.code!=0 {return stop(s,2,"LAPIC unsupported clock movement")}
+                var result=adv if op2==50 {result=lapRead(adv.s,id as Int32,(s.apic&3072)==3072)}
+                else {let vv=((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff) result=lapWrite(adv.s,id as Int32,vv,(s.apic&3072)==3072)}
+                if result.code==1 {return faultGate(m,s,13,0)} elif result.code!=0 {return stop(s,2,"unsupported LAPIC operation "+hex64(id))}
+                t.lap=result.s if op2==48 {t=boardTurn(t,tim) if t.stopped!=0 {return t}} if op2==50 {t=setReg(t,0,result.v,4) t=setReg(t,2,result.v>>32,4)} t.ip=s.ip+(n as UInt64) return t
+            }
+            // Reset DEBUGCTL=0; no nonzero write is accepted in this host-only profile.
+            // Before ever supporting DEBUGCTL VM guest/host state load, replace this invariant with stored state.
+            if id==0x1d9 {
+                if op2==50 {t=setReg(t,0,0,4) t=setReg(t,2,0,4)}
+                else {let v=((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff)
+                    if v!=0 {return stop(s,2,"DEBUGCTL nonzero requests outside bounded inactive-debug profile")}
+                    t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t}}
+                t.ip=s.ip+(n as UInt64) return t
+            }
+            if id==0x493 {return faultGate(m,s,13,0)}
+            if id>=0x480 && id<=0x492 {if op2!=50 {return faultGate(m,s,13,0)} let v=boardVmxBaseCap(id) t=setReg(t,0,v,4) t=setReg(t,2,v>>32,4) t.ip=s.ip+(n as UInt64) return t}
+            if id==0xda0 || id==0x6a0 || id==0x6a2 || (id>=0x6a4 && id<=0x6a8) {
+                let actual=((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff) let req=r6Msr(cpuXr6(s),id as Int32,op2==48,actual,s.cs&3,s.cr4)
+                if req.k==1 {return faultGate(m,s,13,0)} elif req.k!=0 {return stop(s,2,"unsupported active CET/XSS MSR or privilege transition "+hex64(id))}
+                t=commitXr6(t,req.x) if op2==50 {t=setReg(t,0,req.v,4) t=setReg(t,2,req.v>>32,4)}
+                t.ip=s.ip+(n as UInt64) return t }
+            if id==0x140 {if op2==50 {t=setReg(t,0,0,4) t=setReg(t,2,0,4)} else {if (s.r[0]&0xffffffff)!=0 || (s.r[2]&0xffffffff)!=0 {return stop(s,2,"miscFeatureEnables nonzero CPUID-fault mode outside subset")}}
+                t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t} t.ip=s.ip+(n as UInt64) return t}
+            if id==0x3a {
+                if op2==50 {t=setReg(t,0,s.featureCtl,4) t=setReg(t,2,s.featureCtl>>32,4)}
+                else {let v=((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff) if (s.featureCtl&1)!=0 {return faultGate(m,s,13,0)}
+                    if (v&0xfffffffffffffffa)!=0 {return stop(s,2,"feature control outside lock/VMX-on-normal-BSP subset")} t.featureCtl=v}
+                t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t} t.ip=s.ip+(n as UInt64) return t
+            }
+            if id==0x174 {val=s.scs} elif id==0x175 {val=s.ssp} elif id==0x176 {val=s.sentry} elif id==0xc0000103 {val=s.tscAux} elif id==0xc0000100 {val=s.fsBase} elif id==0xc0000102 {val=s.kGs}
+            elif id==0xc0000081 {val=s.star} elif id==0xc0000082 {val=s.lstar} elif id==0xc0000083 {val=s.cstar} elif id==0xc0000084 {val=s.fmask}
+            elif id==0x277 {val=s.pat} elif id==0x4e || id==0x3b || id==0x1c4 || id==0x1c5 || id==0x198 || id==0x199 {return faultGate(m,s,13,0)} elif id==139 {val=0x2c0003f700000000} elif id==23 && op2==50 {val=0} elif id==206 && op2==50 {val=256} elif id==0x803 && op2==50 && (s.apic&3072)==3072 {val=0x50014} elif id==2050 && op2==50 && (s.apic&3072)==3072 {val=0} elif id==416 && op2==50 {val=6144} elif id==3221225729 {val=s.gs} elif id==27 {val=s.apic} elif id==3221225600 {val=s.efer} elif fixedIntelAbsentMsrR8(id) {return faultGate(m,s,13,0)} else {return stop(s,2,"unsupported MSR "+hex64(id))}
+            if op2==50 {t=setReg(t,0,val,4) t=setReg(t,2,val>>32,4)}
+            else {val=((s.r[2]&4294967295)<<32)|(s.r[0]&4294967295)
+                if id==0x174 {if val>65535 {return stop(s,2,"SYSENTER_CS reserved profile")} t.scs=val}
+                elif id==0x175 || id==0x176 {if val>>47!=0 && val>>47!=131071 {return stop(s,2,"SYSENTER pointer outside supported profile")}
+                    if id==0x175 {t.ssp=val} else {t.sentry=val}}
+                elif id==0xc0000103 {if val>0xffffffff {return stop(s,2,"TSC_AUX high bits need vendor profile")} t.tscAux=val}
+                elif id==0xc0000081 {if (val&0xffffffff)!=0 {return stop(s,2,"nonzero STAR low half outside profile")} t.star=val}
+                elif id==0xc0000084 {if val>0xffffffff {return stop(s,2,"FMASK high bits outside profile")} t.fmask=val}
+                elif id==0xc0000082 || id==0xc0000083 || id==0xc0000100 || id==0xc0000102 {
+                    if val>>47!=0 && val>>47!=131071 {return stop(s,2,"noncanonical system MSR outside supported profile")}
+                    if id==0xc0000082 {t.lstar=val} elif id==0xc0000083 {t.cstar=val} elif id==0xc0000100 {t.fsBase=val} else {t.kGs=val}}
+                elif id==0x277 {for i in 0..8 {let k=(val>>((8*i) as UInt64))&255 if k==2 || k==3 || k>7 {return faultGate(m,s,13,0)}} t.pat=val} elif id==139 {if val!=0 {return stop(s,2,"nonzero BIOS_SIGN_ID write outside modeled subset")}} elif id==3221225729 {if val>>47!=0 && val>>47!=131071 {return stop(s,3,"noncanonical GS base")} t.gs=val} elif id==27 {if ((val^s.apic)&18446744073709550591)!=0 {return stop(s,2,"APIC_BASE write outside modeled range")} t.apic=val}
+                else {if ((val^s.efer)|0x901)!=0x901 || (s.mode!=0 && ((val^s.efer)&256)!=0) {return stop(s,2,"EFER write outside modeled range")} t.efer=val}
+            }
+        } elif op2==34 || op2==32 {
+            let mr=iget(m,s,n,1) as Int32 n=n+1 let cn=((mr>>3)&7)+((rex&4)*2) let rn=(mr&7)+((rex&1)*8)
+            if mr<192 {return stop(s,2,"invalid control register form")}
+            if s.n14Phase==1 {
+                let vw=n14View(s) let pri=n14Field(vw,0x4002)
+                if op2==32 {
+                    if cn==0 {let m0=n14Field(vw,0x6000) let sh0=n14Field(vw,0x6004) t=setReg(t,rn,(s.cr0&(0xffffffffffffffff-m0))|(sh0&m0),8)}
+                    elif cn==4 {let m4=n14Field(vw,0x6002) let sh4=n14Field(vw,0x6006) t=setReg(t,rn,(s.cr4&(0xffffffffffffffff-m4))|(sh4&m4),8)}
+                    elif cn==2 {t=setReg(t,rn,s.cr2,8)}
+                    elif cn==3 {if (pri&0x10000)!=0 {return n16Exit(m,s,28,19|((rn as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))} t=setReg(t,rn,s.cr3,8)}
+                    elif cn==8 {if (pri&0x200000)!=0 {t=setReg(t,rn,(n16Read32Phys(m,n14Field(vw,0x2012)+0x80)>>4)&15,8)} elif (pri&0x100000)!=0 {return n16Exit(m,s,28,24|((rn as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))} else {return stop(s,2,"guest CR8 read without TPR shadow")}}
+                    else {return stop(s,2,"unknown guest control register read")}
+                } else {
+                    let v=s.r[rn]
+                    if cn==0 {let m0=n14Field(vw,0x6000) let sh0=n14Field(vw,0x6004) if ((v^sh0)&m0)!=0 {return n16Exit(m,s,28,(rn as UInt64)<<8,0,0,n,0,0,0,0,0,boardNow(s,now))} t.cr0=(s.cr0&m0)|(v&(0xffffffffffffffff-m0))}
+                    elif cn==4 {let m4=n14Field(vw,0x6002) let sh4=n14Field(vw,0x6006) if ((v^sh4)&m4)!=0 {return n16Exit(m,s,28,4|((rn as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))} t.cr4=(s.cr4&m4)|(v&(0xffffffffffffffff-m4))}
+                    elif cn==2 {t.cr2=v}
+                    elif cn==3 {if (pri&0x8000)!=0 {return n16Exit(m,s,28,3|((rn as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))} if (s.cr4&0x20000)!=0 {t.cr3=v&0x7fffffffffffffff} else {t.cr3=v}}
+                    elif cn==8 {if v>15 {return n16Deliver(m,s,13,3,true,0,0,false,s.ip,boardNow(s,now),0)} if (pri&0x200000)!=0 {let vapic=n14Field(vw,0x2012) n16Write32Phys(m,vapic+0x80,(v&15)<<4) let sl=v9Slot(s.vcs,s.vmx.current) n16SyncVppr(m,vapic,((exVal14(s.vcs,sl,0x810)>>8)&255) as Int32)} elif (pri&0x80000)!=0 {return n16Exit(m,s,28,8|((rn as UInt64)<<8),0,0,n,0,0,0,0,0,boardNow(s,now))} else {return stop(s,2,"guest CR8 write without TPR shadow")}}
+                    else {return stop(s,2,"unknown guest control register write")}
+                }
+            } elif op2==32 {var v:UInt64=0 if cn==0 {v=s.cr0} elif cn==2 {v=s.cr2} elif cn==3 {v=s.cr3} elif cn==4 {v=s.cr4} else {return stop(s,2,"unknown control register")} var w=4 if s.mode==2 {w=8} t=setReg(t,rn,v,w)}
+            else {
+                let v=s.r[rn]
+                if cn==4 {if s.vmx.on && !vmxRootCr4R9(s.vmx,v){return faultGate(m,s,13,0)} if s.vmx.on && (v&0x300000)==0 {return stop(s,2,"root-mode nonprotected paging unsupported")} if ((v^s.cr4)&0x2000)!=0 && (s.mode!=2 || (s.cs&3)!=0) {return stop(s,2,"VMXE transition outside modeled long CPL0 mode")} if (v&0x800000)!=0 {return stop(s,2,"CR4.CET activation not modeled: proposed="+hex64(v)+" U_CET="+hex64(s.cet.u)+" S_CET="+hex64(s.cet.s))} if (((v|0x3726b0)!=0x3726b0) || ((v&0x300000)!=0 && s.mode!=2)) || (s.mode!=0 && (v&32)==0) || ((v^s.cr4)&0x20000)!=0 && (s.mode!=2 || (s.cr3&4095)!=0) {return stop(s,2,"unsupported CR4 features value="+hex64(v))} t.cr4=v}
+                elif cn==2 {if s.mode!=2 || (s.cs&3)!=0 {return stop(s,2,"CR2 write outside 64-bit supervisor mode")} t.cr2=v}
+                elif cn==3 {if (s.cr4&0x20000)!=0 {if (v&0x7fffc00000000000)!=0 {return stop(s,3,"reserved bits in PCID CR3")} t.cr3=v&0x7fffffffffffffff} else {if (v&0xffffc00000000fe7)!=0 {return stop(s,3,"reserved bits in physical CR3")} t.cr3=v}}
+                elif cn==0 {if s.vmx.on && !vmxFixedR9(v,s.cr4){return faultGate(m,s,13,0)} if (v&0x80000011)!=0x80000011 || (v|0x8005003f)!=0x8005003f || (s.cr4&32)==0 || (s.efer&256)==0 {return stop(s,2,"CR0 transition outside subset")} t.cr0=v t.efer=s.efer|1024 if s.mode==0 {t.mode=1}}
+                else {return stop(s,2,"unknown control register")}
+            }
+        } elif op2==6 && s.n14Phase==1 {
+            let vw=n14View(s) let m0=n14Field(vw,0x6000) let sh0=n14Field(vw,0x6004)
+            if (m0&8)!=0 && (sh0&8)!=0 {return n16Exit(m,s,28,32,0,0,n,0,0,0,0,0,boardNow(s,now))}
+            t.cr0=s.cr0&0xfffffffffffffff7
+        } elif op2==8 && s.n14Phase==1 {
+            return n16Exit(m,s,13,0,0,0,n,0,0,0,0,0,boardNow(s,now))
+        } elif op2==9 && s.n14Phase==1 {
+            if (n14Field(n14View(s),0x401e)&0x40)!=0 {return n16Exit(m,s,54,0,0,0,n,0,0,0,0,0,boardNow(s,now))}
+        } elif op2==11 && s.n14Phase==1 {
+            return n16Deliver(m,s,6,3,false,0,0,false,s.ip,boardNow(s,now),0)
+        } elif op2==1 {
+            let mr=iget(m,s,n,1) as Int32 n=n+1
+            if s.n14Phase==1 && mr==193 && !op16 && !rep {return n16Exit(m,s,18,0,0,0,n,0,0,0,0,0,boardNow(s,now))}
+            if s.mode==2 && mr==248 && !op16 && !rep {
+                if (s.cs&3)!=0 {return stop(s,3,"SWAPGS outside verified CPL0 domain")}
+                t.gs=s.kGs t.kGs=s.gs t.ip=s.ip+(n as UInt64) return t
+            }
+            if s.mode==2 && (mr==208 || mr==209) && !op16 && !rep {
+                if s.n14Phase==1 && mr==209 {return n16Exit(m,s,55,0,0,0,n,0,0,0,0,0,boardNow(s,now))}
+                let id=s.r[1]&0xffffffff let os=(s.cr4&0x40000)!=0 let ext=XstateE7R5{legacy:s.xs,ext:s.xext} var u=e7Op(ext,0,0,0)
+                if mr==208 {u=e7Get(ext,id,os)} else {let value=((s.r[2]&0xffffffff)<<32)|(s.r[0]&0xffffffff) u=e7Set(ext,id,value,os,s.cs&3)
+                  if u.k==5 {return stop(s,2,"architecturally valid XCR0 requires unmodeled extended components: "+hex64(value))}}
+                if u.k==1 {return faultGate(m,s,13,0)} elif u.k!=0 {return stop(s,2,"OSXSAVE/extended operation requires #UD or unsupported state")}
+                t.xs=u.x.legacy t.xext=u.x.ext if mr==208 {t=setReg(t,0,u.v,4) t=setReg(t,2,u.v>>32,4)} t.ip=s.ip+(n as UInt64) return t}
+            elif s.mode==2 && (s.cs&3)==0 && (mr==202 || mr==203) && !op16 && !rep {if mr==202 {t.flags=s.flags&0xfffffffffffbffff} else {t.flags=s.flags|0x40000} t.ip=s.ip+(n as UInt64) return t}
+            elif s.mode==2 && mr==249 && !op16 && !rep {
+                if s.n14Phase==1 {
+                    if (n14Field(n14View(s),0x4002)&0x1000)!=0 {return n16Exit(m,s,51,0,0,0,n,0,0,0,0,0,boardNow(s,now))}
+                    t.clocks=s.clocks+1 let a=ctlGuestTsc14(s.n14Rule,boardNow(t,now))
+                    t=setReg(t,0,a,4) t=setReg(t,2,a>>32,4) t=setReg(t,1,s.tscAux,4) t.ip=s.ip+(n as UInt64) return t
+                }
+                // LFENCE has no pending load to drain in this sequential host.
+                t.clocks=s.clocks+1 t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t} let a=boardNow(t,now)
+                t=setReg(t,0,a,4) t=setReg(t,2,a>>32,4) t=setReg(t,1,s.tscAux,4) t.ip=s.ip+(n as UInt64) return t
+            }
+            elif s.mode==2 && mr<192 && ((mr>>3)&7)<=1 {
+                let ea=address(m,s,n-1,rex) if !ea.ok {return stop(s,2,"descriptor store address")}
+                var lim=s.gdlimit var base=s.gdtr if ((mr>>3)&7)==1 {lim=s.idlimit base=s.idtr}
+                for i in 0..10 {let pa=access(m,s,ea.address+(i as UInt64),2) if pa==failval() || pa>=67108864 {return stop(s,3,"descriptor store fault")}}
+                if !writeMem(m,s,ea.address,2,lim as UInt64) || !writeMem(m,s,ea.address+2,8,base) {return stop(s,3,"descriptor store fault")}
+                t.ip=s.ip+(ea.end as UInt64) return t
+            }
+            elif s.mode==2 && mr<192 && ((mr>>3)&7)==7 {
+                let ea=address(m,s,n-1,rex) if !ea.ok {return stop(s,2,"INVLPG address syntax")}
+                if s.n14Phase==1 && (n14Field(n14View(s),0x4002)&0x200)!=0 {return n16Exit(m,s,14,ea.address,0,0,ea.end,0,0,0,0,0,boardNow(s,now))}
+                // No TLB or negative translation cache. Never read the operand.
+                t.ip=s.ip+(ea.end as UInt64) return t
+            }
+            elif s.mode==2 && mr==232 && !op16 && !rep {t.ip=s.ip+(n as UInt64) return t}
+            elif s.mode==2 && (((mr>>3)&7)==2 || ((mr>>3)&7)==3) {
+                let ea=address(m,s,n-1,rex) if !ea.ok {return stop(s,2,"bad descriptor operand")}
+                let lim=readmem(m,s,ea.address,2,false) let base=readmem(m,s,ea.address+2,8,false)
+                if lim==failval() || base==failval() {return stop(s,3,"invalid descriptor table read")}
+                if ((mr>>3)&7)==2 {t.gdlimit=lim as Int32 t.gdtr=base} else {t.idlimit=lim as Int32 t.idtr=base}
+                t.ip=s.ip+(ea.end as UInt64) return t
+            }
+            if s.mode!=0 || mr!=22 {return stop(s,2,"0f 01 outside LGDT/LIDT subset")}
+            let a=iget(m,s,n,2) n=n+2 let lim=readmem(m,s,a,2,false) let base=readmem(m,s,a+2,3,false)
+            if lim==failval() || base==failval() {return stop(s,3,"GDTR unreadable")} t.gdlimit=lim as Int32 t.gdtr=base
+        } else {return stop(s,2,"unsupported 0f escape "+hex64(op2 as UInt64))}
+    } elif op==128 || op==198 || op==136 || op==138 {
+        let mr=iget(m,s,n,1) as Int32 if mr<0 {return stop(s,3,"missing byte ModRM")}
+        let which=(mr>>3)&7 var reg=which+((rex&4)*2) var rm=(mr&7)+((rex&1)*8)
+        var sh:UInt64=0 var rh:UInt64=0
+        if rex==0 && reg>=4 {reg=reg-4 rh=8} if rex==0 && rm>=4 {rm=rm-4 sh=8}
+        var addr:UInt64=0 var src=(s.r[reg]>>rh)&255 var mem=mr<192 var riprel=false
+        if mem {if s.mode!=2 {return stop(s,2,"byte form legacy addressing outside subset")}
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"invalid byte address")} addr=ea.address addr=addr+segBase n=ea.end riprel=(mr&199)==5}
+        else {n=n+1}
+        if op==128 || op==198 {src=iget(m,s,n,1) if src==failval() {return stop(s,3,"byte immediate")} n=n+1 if riprel {addr=addr+1}}
+        if op==198 && which!=0 {return stop(s,2,"reserved C6")}
+        var v=(s.r[rm]>>sh)&255
+        if mem && (op==128 || op==138) {if op==138 && (s.cr4&0x300000)!=0 {v=pgMovRead(m,s,addr,1) if v==failval() {return stop(s,3,"precise byte read unavailable")}} else {v=readmem(m,s,addr,1,false) if v==failval() {return pageFault(m,s,addr)}}}
+        if op==138 {let mask=(255 as UInt64)<<rh t.r[reg]=(s.r[reg]&(18446744073709551615-mask))|(v<<rh)}
+        else {
+            var result=src var write=true
+            if op==128 {var k=0 if which==1 {k=3} elif which==4 {k=2} elif which==5 || which==7 {k=1 write=which!=7} elif which==6 {k=4} elif which!=0 {return stop(s,2,"ADC/SBB byte immediate not modeled")}
+                t=alu(s,v,src,k,1) result=arithval(v,src,k)&255}
+            if write {if mem {if (op==136 || op==198) && (s.cr4&0x300000)!=0 {if !pgMovWrite(m,s,addr,1,result){return stop(s,3,"precise byte write unavailable")}} elif !writeMem(m,s,addr,1,result) {return stop(s,3,"byte destination fault")}} else {let mask=(255 as UInt64)<<sh t.r[rm]=(t.r[rm]&(18446744073709551615-mask))|(result<<sh)}}
+        }
+    } elif op==234 {
+        if s.mode!=1 || width!=4 {return stop(s,2,"unsupported far jump mode")}
+        let v=iget(m,s,n,4) let sel=iget(m,s,n+4,2) as Int32 let d=desc(m,s,sel)
+        if v==failval() || d==failval() || ((d>>40)&254)!=154 || ((d>>53)&3)!=1 {return stop(s,3,"invalid long code descriptor")}
+        t.cs=sel t.csbase=0 t.mode=2 t.ip=v return t
+    } elif op==142 {
+        let mr=iget(m,s,n,1) as Int32 n=n+1
+        if s.mode!=2 || mr<192 {return stop(s,2,"segment load form")}
+        let v=(s.r[(mr&7)+((rex&1)*8)]&65535) as Int32 let d=desc(m,s,v) let seg=(mr>>3)&7
+        if v!=0 && (d==failval() || ((d>>40)&254)!=146) {return stop(s,3,"invalid writable data descriptor")}
+        if seg==0 {t.es=v} elif seg==2 {t.ss=v} elif seg==3 {t.ds=v} elif seg==4 && v==0 {t.fsSel=0} elif seg==5 && v==0 {t.gsSel=0} else {return stop(s,2,"unsupported segment")}
+    } elif op==246 || op==247 || op==99 || (op==255 && ((iget(m,s,n,1)>>3)&7)<=1) {
+        let mr=iget(m,s,n,1) as Int32 let group=(mr>>3)&7 let reg=((mr>>3)&7)+((rex&4)*2)
+        var ri=(mr&7)+((rex&1)*8) var sh:UInt64=0 var w=width
+        if op==246 {w=1 if rex==0 && ri>=4 {ri=ri-4 sh=8}} elif op==99 {w=4}
+        var a:UInt64=0 var mem=mr<192 var riprel=false
+        if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"invalid integer operand")} n=ea.end a=ea.address a=a+segBase riprel=(mr&199)==5}
+        else {n=n+1}
+        var imm:UInt64=0
+        if (op==246 || op==247) && group==0 {
+            var iw=w if iw==8 {iw=4} imm=iget(m,s,n,iw) if imm==failval() {return stop(s,3,"TEST immediate")}
+            if w==8 {imm=signoff(imm,4)} n=n+iw if riprel {a=a+(iw as UInt64)}
+        }
+        var v=s.r[ri]>>sh if mem {v=readmem(m,s,a,w,false) if v==failval() && !canRead(m,s,a,w) {return pageFault(m,s,a)}}
+        if op==99 {
+            if width!=8 {return stop(s,2,"MOVSXD width unsupported")} t=setReg(t,reg,signoff(v&4294967295,4),8)
+        } elif op==255 {
+            var k=0 if group==1 {k=1} t=alu(t,v,1,k,w) t.flags=(t.flags&18446744073709551614)|(s.flags&1)
+            let val=arithval(v,1,k) if mem {if !writeMem(m,s,a,w,val) {return stop(s,3,"INC/DEC write fault")}} else {t=setReg(t,ri,val,w)}
+        } elif group==0 {t=alu(t,v,imm,2,w)}
+        elif group==2 || group==3 {var result=v^0xffffffffffffffff if group==3 {result=(0 as UInt64)-v t=alu(s,0,v,1,w)}
+            if mem {if !writeMem(m,s,a,w,result) {return stop(s,3,"unary write fault")}}
+            elif w==1 {let mask=(255 as UInt64)<<sh t.r[ri]=(s.r[ri]&(0xffffffffffffffff-mask))|((result&255)<<sh)}
+            else {t=setReg(t,ri,result,w)}}
+        elif group==4 || group==5 {
+            var mask:UInt64=0xffffffffffffffff if w==4 {mask=0xffffffff} elif w==2 {mask=65535} elif w==1 {mask=255}
+            let x=s.r[0]&mask let y=v&mask let bits=(w*8) as UInt64 let low=x*y var high:UInt64=0
+            if w==8 {
+                let x0=x&0xffffffff let x1=x>>32 let y0=y&0xffffffff let y1=y>>32
+                let p00=x0*y0 let middle=x1*y0+(p00>>32) let q=x0*y1+(middle&0xffffffff)
+                high=x1*y1+(middle>>32)+(q>>32)
+            } else {high=(low>>bits)&mask}
+            if group==5 {if (x>>(bits-1))!=0 {high=(high-y)&mask} if (y>>(bits-1))!=0 {high=(high-x)&mask}}
+            var want:UInt64=0 if group==5 && ((low>>(bits-1))&1)!=0 {want=mask}
+            t.flags=s.flags&0xfffffffffffff7fe if high!=want {t.flags=t.flags|2049}
+            if w==1 {t=setReg(t,0,((high&255)<<8)|(low&255),2)} else {t=setReg(t,0,low,w) t=setReg(t,2,high,w)}
+        }
+        elif op==247 && w==8 && (group==6 || group==7) {
+            var hi=s.r[2] var lo=s.r[0] var den=v if den==0 {return stop(s,3,"integer divide by zero")}
+            var nd=false var nn=false if group==7 {nd=(den>>63)!=0 nn=(hi>>63)!=0 if nd {den=(0 as UInt64)-den}
+                if nn {hi=0xffffffffffffffff-hi if lo==0 {hi=hi+1} lo=(0 as UInt64)-lo}}
+            if hi>=den {return stop(s,3,"integer quotient overflow")}
+            var q:UInt64=0 var rem=hi
+            for j in 0..64 {let i=(63-j) as UInt64 let top=rem>>63 rem=(rem<<1)|((lo>>i)&1)
+                if top!=0 || rem>=den {rem=rem-den q=q|((1 as UInt64)<<i)}}
+            if group==7 {if (nd==nn && q>0x7fffffffffffffff) || (nd!=nn && q>0x8000000000000000) {return stop(s,3,"signed integer quotient overflow")}
+                if nd!=nn {q=(0 as UInt64)-q} if nn {rem=(0 as UInt64)-rem}}
+            t=setReg(t,0,q,8) t=setReg(t,2,rem,8)
+        }
+        elif op==247 && w==4 && (group==6 || group==7) {
+            let raw=((s.r[2]&4294967295)<<32)|(s.r[0]&4294967295)
+            var denom=v&4294967295 var numer=raw var negN=false var negD=false
+            if denom==0 {return stop(s,3,"integer divide by zero")}
+            if group==7 {negN=(raw>>63)!=0 negD=(denom>>31)!=0
+                if negN {numer=(0 as UInt64)-raw} if negD {denom=4294967296-denom}}
+            var q=numer/denom var rem=numer%denom
+            if group==6 && q>4294967295 || group==7 && (negN==negD && q>2147483647 || negN!=negD && q>2147483648) {return stop(s,3,"integer division quotient overflow")}
+            if negN!=negD {q=(0 as UInt64)-q} if negN {rem=(0 as UInt64)-rem}
+            t=setReg(t,0,q,4) t=setReg(t,2,rem,4)
+        } else {return stop(s,2,"unsupported F6/F7 group "+int_to_text(group))}
+    } elif op==105 || op==107 {
+        let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2) let rm=(mr&7)+((rex&1)*8)
+        var w=1 if op==105 {w=4 if width==2 {w=2}}
+        var a:UInt64=0 var v=s.r[rm] if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"IMUL address")}
+            a=ea.address n=ea.end if (mr&199)==5 {a=a+(w as UInt64)}
+            v=readmem(m,s,a,width,false) if v==failval() && !canRead(m,s,a,width) {return pageFault(m,s,a)}
+        } else {n=n+1}
+        var imm=iget(m,s,n,w) if imm==failval() {return stop(s,3,"IMUL immediate")} n=n+w if w==1 || w==4 {imm=signoff(imm,w)}
+        t=signedMul(s,reg,v,imm,width)
+    } elif op==152 || op==153 {
+        if width!=8 && width!=4 {return stop(s,2,"unsupported sign-extension width")}
+        if op==152 {var v=s.r[0]&4294967295 if width==8 {v=signoff(v,4)} else {v=v&65535 if v>=32768 {v=v-65536}} t=setReg(t,0,v,width)}
+        else {var sign=((s.r[0]>>((width*8-1) as UInt64))&1) t=setReg(t,2,(0 as UInt64)-sign,width)}
+    } elif op==254 && s.mode==2 {
+        let mr=iget(m,s,n,1) as Int32 let k=(mr>>3)&7 if mr<0 || k>1 {return stop(s,2,"INC/DEC byte outside subset")}
+        if mr<192 {
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"INC/DEC byte address")} n=ea.end
+            let a=ea.address+segBase let b=readmem(m,s,a,1,false) if b==failval() && !canRead(m,s,a,1) {return pageFault(m,s,a)}
+            t=alu(s,b,1,k,1) t.flags=(t.flags&0xfffffffffffffffe)|(s.flags&1)
+            var v=(b+1)&255 if k==1 {v=(b-1)&255}
+            if !writeMem(m,s,a,1,v) {return stop(s,3,"INC/DEC byte write fault")}
+        } else {
+            var ri=(mr&7)+((rex&1)*8) var shift:UInt64=0 if rex==0 && ri>=4 {ri=ri-4 shift=8}
+            let b=(s.r[ri]>>shift)&255 t=alu(s,b,1,k,1) t.flags=(t.flags&0xfffffffffffffffe)|(s.flags&1)
+            var v=(b+1)&255 if k==1 {v=(b-1)&255} t.r[ri]=(s.r[ri]&(0xffffffffffffffff-(255<<shift)))|(v<<shift) n=n+1
+        }
+    } elif op==134 && s.mode==2 {
+        let mr=iget(m,s,n,1) as Int32 if mr<0 {return stop(s,2,"XCHG8 ModRM missing")}
+        var ri=((mr>>3)&7)+((rex&4)*2) var sr:UInt64=0 if rex==0 && ri>=4 {ri=ri-4 sr=8}
+        let old=(s.r[ri]>>sr)&255 let rmask=(255 as UInt64)<<sr
+        if mr>=192 {
+            var rm=(mr&7)+((rex&1)*8) var sd:UInt64=0 if rex==0 && rm>=4 {rm=rm-4 sd=8}
+            let other=(s.r[rm]>>sd)&255 let dmask=(255 as UInt64)<<sd
+            t.r[ri]=(t.r[ri]&(0xffffffffffffffff-rmask))|(other<<sr)
+            t.r[rm]=(t.r[rm]&(0xffffffffffffffff-dmask))|(old<<sd)
+            n=n+1
+        } else {
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"XCHG8 address unavailable")} n=ea.end
+            var addr=ea.address addr=addr+segBase
+            if !pfCanon(addr) {return stop(s,2,"XCHG8 noncanonical address")}
+            var journal=m.pg journal[6]=1 let pa=access(m,s,addr,2) journal[6]=0
+            if pa==failval() || pa>=67108864 {return stop(s,3,"XCHG8 write translation failed")}
+            let other=pread(m,pa,1)&255 var raw=s raw.cr0=s.cr0&0xffffffff7fffffff
+            if !writeMem(m,raw,pa,1,old) {return stop(s,3,"XCHG8 ordinary RAM write failed")}
+            t.r[ri]=(t.r[ri]&(0xffffffffffffffff-rmask))|(other<<sr)
+        }
+    } elif op==135 && s.mode==2 {
+        let mr=iget(m,s,n,1) as Int32 if mr<0 {return stop(s,2,"XCHG ModRM missing")}
+        let ri=((mr>>3)&7)+((rex&4)*2) let old=s.r[ri]
+        if mr>=192 {let rm=(mr&7)+((rex&1)*8) let other=s.r[rm] t=setReg(t,ri,other,width) t=setReg(t,rm,old,width) n=n+1}
+        else {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"XCHG address unavailable")} n=ea.end var addr=ea.address addr=addr+segBase
+            if !pfCanon(addr) || (addr&((width-1) as UInt64))!=0 {return stop(s,2,"XCHG outside aligned single-page ordinary RAM domain")}
+            var journal=m.pg journal[6]=1 let pa=access(m,s,addr,2) journal[6]=0 if pa==failval() || pa>=67108864 {return stop(s,3,"XCHG write translation failed")}
+            let other=pread(m,pa,width) var raw=s raw.cr0=s.cr0&0xffffffff7fffffff
+            if !writeMem(m,raw,pa,width,old) {return stop(s,3,"XCHG ordinary RAM write failed")} t=setReg(t,ri,other,width)}
+    } elif op==140 && s.mode==2 {
+        let mr=iget(m,s,n,1) as Int32 let k=(mr>>3)&7 if mr<0 || k>5 {return stop(s,2,"unsupported MOV Sreg source")}
+        var seg=s.es if k==1 {seg=s.cs} elif k==2 {seg=s.ss} elif k==3 {seg=s.ds} elif k==4 {seg=s.fsSel} elif k==5 {seg=s.gsSel}
+        if mr>=192 {n=n+1 t=setReg(t,(mr&7)+((rex&1)*8),seg as UInt64,width)}
+        else {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"segment selector destination unavailable")} n=ea.end if !pgMovWrite(m,s,ea.address,2,seg as UInt64) {return stop(s,3,"segment selector write unavailable")}}
+    } elif op==143 && s.mode==2 {
+        let mr=iget(m,s,n,1) as Int32 if mr<0 || ((mr>>3)&7)!=0 {return stop(s,2,"POP unsupported r/m class")}
+        var w=8 if op16 {w=2} let old=s.r[4] let next=old+(w as UInt64)
+        var a:UInt64=0 if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"POP destination address missing")} a=ea.address
+            if (mr&7)==4 && (rex&1)==0 && (iget(m,s,n+1,1)&7)==4 {a=a+(w as UInt64)} n=ea.end
+        } else {n=n+1}
+        if !pfCanon(old) || next<old || !pfCanon(next-1) {return stop(s,3,"POP stack segment fault outside modeled domain")}
+        let v=pgMovRead(m,s,old,w) if v==failval() && !canRead(m,s,old,w) {return pageFault(m,s,old)}
+        if mr<192 {if !pfCanon(a) || a>0xffffffffffffffff-((w-1) as UInt64) || !pfCanon(a+((w-1) as UInt64)) {return stop(s,3,"POP target segment outside modeled domain")}
+            if !pgMovWrite(m,s,a,w,v) {return stop(s,3,"POP memory unavailable")} t.r[4]=next
+        } else {t.r[4]=next t=setReg(t,(mr&7)+((rex&1)*8),v,w)}
+    } elif op==255 || op==141 || op==139 {
+        if s.mode!=2 {return stop(s,2,"requires supported long address form")}
+        let mr=iget(m,s,n,1) as Int32 let reg=((mr>>3)&7)+((rex&4)*2)
+        if op==255 && mr>=0 && ((mr>>3)&7)==6 {
+            var w=8 if op16 {w=2} var v:UInt64=0
+            if mr>=192 {v=s.r[(mr&7)+((rex&1)*8)] n=n+1} else {
+                let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"unsupported PUSH memory addressing")} n=ea.end
+                var a=ea.address a=a+segBase if !pfCanon(a) || a>0xffffffffffffffff-((w-1) as UInt64) || !pfCanon(a+((w-1) as UInt64)) {return stop(s,3,"PUSH operand segment fault outside modeled domain")}
+                v=pgMovRead(m,s,a,w) if v==failval() && !canRead(m,s,a,w) {return pageFault(m,s,a)}
+            }
+            let dest=s.r[4]-(w as UInt64) if !pfCanon(dest) || !pfCanon(dest+((w-1) as UInt64)) {return stop(s,3,"PUSH stack segment outside modeled domain")}
+            if !pgMovWrite(m,s,dest,w,v) {return stop(s,3,"PUSH stack memory unavailable")} t.r[4]=dest
+        } elif mr>=192 && op==255 && (reg==2 || reg==4) {
+            let target=s.r[(mr&7)+((rex&1)*8)] n=n+1 if target>>47!=0 && target>>47!=131071 {return stop(s,3,"indirect noncanonical branch")}
+            if reg==2 {if !writeMem(m,s,s.r[4]-8,8,s.ip+(n as UInt64)) {return stop(s,3,"indirect call stack write")} t.r[4]=s.r[4]-8}
+            t.ip=target return t
+        } elif mr>=192 && op==139 {t=setReg(t,reg,s.r[(mr&7)+((rex&1)*8)],width) n=n+1}
+        else {
+            let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"unsupported ModRM/SIB")}
+            n=ea.end
+            if op==141 {t=setReg(t,reg,ea.address,width)}
+            elif op==139 {var addr=ea.address addr=addr+segBase let v=pgMovRead(m,s,addr,width) if v==failval() && !canRead(m,s,addr,width) {return pageFault(m,s,addr)} t=setReg(t,reg,v,width)}
+            else {if reg!=4 && reg!=2 {return stop(s,2,"group ff outside indirect jump/call")} let v=readmem(m,s,ea.address,8,false)
+                if v==failval() {return stop(s,3,"indirect target unavailable")} if reg==2 {if !writeMem(m,s,s.r[4]-8,8,s.ip+(n as UInt64)) {return stop(s,3,"indirect call stack write")} t.r[4]=s.r[4]-8} t.ip=v return t}
+        }
+    } elif (op<=59 && (op&7)<=3 && (op>>3)!=2 && (op>>3)!=3) || op==132 {
+        // 00..03 ADD, 08..0b OR, 20..23 AND, 28..2b SUB, 30..33 XOR,
+        // 38..3b CMP and byte TEST. Two operand directions share one decoder.
+        let mr=iget(m,s,n,1) as Int32 if mr<0 {return stop(s,3,"missing ModRM")}
+        let ri=((mr>>3)&7)+((rex&4)*2) let rm=(mr&7)+((rex&1)*8)
+        let regdest=(op&2)!=0 && op!=132 let byte=(op&1)==0 var w=width if byte {w=1}
+        var regShift:UInt64=0 var rmShift:UInt64=0 var src=ri var dst=rm
+        if byte && rex==0 && ri>=4 {src=ri-4 regShift=8}
+        if byte && rex==0 && rm>=4 {dst=rm-4 rmShift=8}
+        let b=(s.r[src]>>regShift) var a=(s.r[dst]>>rmShift) var eaAddr:UInt64=0
+        if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"arithmetic address")}
+            eaAddr=ea.address n=ea.end a=readmem(m,s,eaAddr,w,false) if a==failval() && !canRead(m,s,eaAddr,w) {return pageFault(m,s,eaAddr)}}
+        else {n=n+1}
+        var k=0 let group=op>>3 if group==1 {k=3} elif group==4 || op==132 {k=2} elif group==5 || group==7 {k=1} elif group==6 {k=4}
+        var value:UInt64=0 if regdest {t=alu(s,b,a,k,w) value=arithval(b,a,k)} else {t=alu(s,a,b,k,w) value=arithval(a,b,k)}
+        if group!=7 && op!=132 {
+            if regdest {if w==1 {let mask=(255 as UInt64)<<regShift t.r[src]=(t.r[src]&(18446744073709551615-mask))|((value&255)<<regShift)} else {t=setReg(t,src,value,w)}}
+            elif mr<192 {if !writeMem(m,s,eaAddr,w,value) {return stop(s,3,"arithmetic store fault")}}
+            else {if w==1 {let mask=(255 as UInt64)<<rmShift t.r[dst]=(t.r[dst]&(18446744073709551615-mask))|((value&255)<<rmShift)} else {t=setReg(t,dst,value,w)}}
+        }
+    } elif op==137 || op==199 || op==49 || op==133 || op==131 || op==129 {
+        if s.mode!=2 {return stop(s,2,"long-only ALU/store subset")}
+        let mr=iget(m,s,n,1) as Int32 let rs=((mr>>3)&7)+((rex&4)*2) let rd=(mr&7)+((rex&1)*8)
+        if mr<0 {return stop(s,3,"missing ModRM")}
+        var a:UInt64=0 var v=s.r[rd] var mem=false var riprel=false
+        if mr<192 {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"bad memory address")} n=ea.end a=ea.address a=a+segBase mem=true riprel=(mr&199)==5}
+        else {n=n+1}
+        var value=s.r[rs] var store=true
+        if op==49 || op==133 || op==131 || op==129 {
+            var k=4 var b=s.r[rs]
+            if op==133 {k=2 store=false}
+            if op==131 || op==129 {if rs==0 {k=0} elif rs==1 {k=3} elif rs==2 {k=5} elif rs==3 {k=6} elif rs==4 {k=2} elif rs==5 || rs==7 {k=1 store=rs!=7} elif rs==6 {k=4} else {return stop(s,2,"unmodeled group1 operation")}
+                var iw=1 if op==129 {iw=4 if width==2 {iw=2}}
+                let x=iget(m,s,n,iw) if x==failval() {return stop(s,3,"operand immediate")}
+                b=x if iw==1 || (iw==4 && width==8) {b=signoff(x,iw)} n=n+iw if riprel {a=a+(iw as UInt64)}}
+            if mem {if store && (s.cr4&0x300000)!=0 {v=pgLoadRmw12(m,s,a,width) if m.pg[1]!=0{return stop(s,3,"RMW preflight failed")}} else {v=pgMovRead(m,s,a,width)} if v==failval() && !canRead(m,s,a,width){return pageFault(m,s,a)}}
+            t=alu(s,v,b,k,width) value=arithval(v,b,k) if k==5 {value=v+b+(s.flags&1)} elif k==6 {value=v-b-(s.flags&1)}
+        } elif op==199 {
+            if rs!=0 {return stop(s,2,"reserved C7 form")} var iw=4 if width==2 {iw=2}
+            value=iget(m,s,n,iw) if value==failval() {return stop(s,3,"C7 immediate unreadable")}
+            if width==8 {value=signoff(value,4)} if riprel {a=a+(iw as UInt64)} n=n+iw
+        }
+        if store {if mem {var ok=false if op==137 || op==199 || op==129 || op==131 {ok=pgMovWrite(m,s,a,width,value)} else {ok=writeMem(m,s,a,width,value)} if !ok {return stop(s,3,"invalid write")}} else {t=setReg(t,rd,value,width)}}
+    } elif op==232 || op==106 || op==104 || (op>=80 && op<88) {
+        if s.mode!=2 || width==2 {return stop(s,2,"stack requires 64-bit mode")}
+        var v:UInt64=0 var dest:UInt64=0
+        if op==232 {let rel=iget(m,s,n,4) if rel==failval() {return stop(s,3,"unreadable rel32")} n=n+4 v=s.ip+(n as UInt64) dest=v+signoff(rel,4)}
+        elif op==104 {let imm=iget(m,s,n,4) if imm==failval() {return stop(s,3,"push immediate unavailable")} v=signoff(imm,4) n=n+4}
+        elif op==106 {let imm=iget(m,s,n,1) if imm==failval() {return stop(s,3,"push immediate unavailable")} v=signoff(imm,1) n=n+1}
+        else {v=s.r[(op-80)+((rex&1)*8)]}
+        if !writeMem(m,s,s.r[4]-8,8,v) {return stop(s,3,"stack push fault")} t.r[4]=s.r[4]-8
+        if op==232 {t.ip=dest return t}
+    } elif op==207 {
+        if s.mode!=2 || width!=8 {return stop(s,2,"IRET outside long CPL0 subset")}
+        let sp=s.r[4] let pc=readmem(m,s,sp,8,false) let c=readmem(m,s,sp+8,8,false)
+        let f=readmem(m,s,sp+16,8,false) let newSp=readmem(m,s,sp+24,8,false) let ss=readmem(m,s,sp+32,8,false)
+        if c!=failval() && (c&3)==3 {
+            if pc==failval() || ss==failval() || f==failval() || newSp==failval(){return stop(s,3,"outer IRET stack read failed")}
+            if s.n14Phase==1 {
+                let cx=(c&65535) as Int32 let sx=(ss&65535) as Int32
+                if !pfCanon(pc) {return n16Deliver(m,s,13,3,true,0,0,false,s.ip,boardNow(s,now),0)}
+                t.ip=pc t.cs=cx t.ss=sx t.r[4]=newSp t.flags=(f&0x257fd5)|2 return t
+            }
+            return prIretCpu11(m,s,PrFrame10{rip:pc,cs:c,flags:f,sp:newSp,ss:ss})
+        }
+        let cx=(c&65535) as Int32 let sx=(ss&65535) as Int32 let cd=desc(m,s,cx)
+        if pc==failval() || c==failval() || f==failval() || newSp==failval() || ss==failval() || (pc>>47!=0 && pc>>47!=131071) || (newSp>>47!=0 && newSp>>47!=131071) || ((cd>>40)&254)!=154 || ((cd>>53)&3)!=1 || (sx!=0 && ((desc(m,s,sx)>>40)&254)!=146) || (f&0x24100)!=0 {return stop(s,3,"IRET frame outside modeled CPL0 domain")}
+        t.ip=pc t.cs=cx t.ss=sx t.r[4]=newSp t.flags=(f&0x257fd5)|2 return t
+    } elif op==195 || op==201 || op==203 || (op>=88 && op<96) {
+        if s.mode!=2 || width==2 {return stop(s,2,"stack read requires 64-bit mode")}
+        var stack=s.r[4] if op==201 {stack=s.r[5]}
+        let v=readmem(m,s,stack,8,false) if v==failval() && !canRead(m,s,stack,8) {return stop(s,3,"stack read fault")}
+        t.r[4]=stack+8
+        if op==195 {t.ip=v return t} elif op==203 {
+            if width!=8 {return stop(s,2,"far return not 64-bit")}
+            let sel=(readmem(m,s,stack+8,8,false)&65535) as Int32 let d=desc(m,s,sel)
+            if d==failval() || ((d>>40)&254)!=154 || ((d>>53)&3)!=1 {return stop(s,3,"far return invalid code segment")}
+            t.r[4]=stack+16 t.cs=sel t.ip=v return t
+        } elif op==201 {t.r[5]=v} else {t.r[(op-88)+((rex&1)*8)]=v}
+    } elif op>=112 && op<=127 {
+        let v=iget(m,s,n,1) if v==failval() {return stop(s,3,"unreadable conditional jump")}
+        n=n+1 if condition(op-112,s.flags) {t.ip=s.ip+(n as UInt64)+signoff(v,1) return t}
+    } elif op==156 || op==157 {
+        if s.mode!=2 || width==2 {return stop(s,2,"unsupported FLAGS stack width")}
+        if op==156 {let v=s.flags&18446744073709355007 if !writeMem(m,s,s.r[4]-8,8,v) {return stop(s,3,"PUSHFQ stack write fault")} t.r[4]=s.r[4]-8}
+        else {let v=readmem(m,s,s.r[4],8,false) if v==failval() {return stop(s,3,"POPFQ stack read fault")}
+            if (v&16640)!=0 {return stop(s,2,"single-step/nested-task FLAGS outside subset")} t.r[4]=s.r[4]+8 var fmask:UInt64=2392021 if (s.cs&3)!=0 {fmask=fmask&0xffffffffffffcdff} t.flags=(s.flags&(0xffffffffffffffff-fmask))|(v&fmask)|2}
+    } elif op==4 || op==12 || op==20 || op==28 || op==36 || op==44 || op==52 || op==60 || op==168 {
+        let b=iget(m,s,n,1) if b==failval() {return stop(s,3,"ALU immediate byte")}
+        var k=0 if op==12 {k=3} elif op==20 {k=5} elif op==28 {k=6} elif op==36 || op==168 {k=2} elif op==44 || op==60 {k=1} elif op==52 {k=4}
+        let v=s.r[0]&255 t=alu(s,v,b,k,1) if op!=60 && op!=168 {var a=arithval(v,b,k) if k==5 {a=v+b+(s.flags&1)} elif k==6 {a=v-b-(s.flags&1)} t.r[0]=(s.r[0]&0xffffffffffffff00)|(a&255)} n=n+1
+    } elif op==5 || op==13 || op==21 || op==29 || op==37 || op==45 || op==53 || op==61 || op==169 {
+        var iw=4 if width==2 {iw=2} var b=iget(m,s,n,iw) if b==failval() {return stop(s,3,"ALU immediate")}
+        if width==8 {b=signoff(b,4)} var k=0 if op==13 {k=3} elif op==21 {k=5} elif op==29 {k=6} elif op==37 || op==169 {k=2} elif op==45 || op==61 {k=1} elif op==53 {k=4}
+        t=alu(t,s.r[0],b,k,width) if op!=61 && op!=169 {var a=arithval(s.r[0],b,k) if k==5 {a=s.r[0]+b+(s.flags&1)} elif k==6 {a=s.r[0]-b-(s.flags&1)} t=setReg(t,0,a,width)} n=n+iw
+    } elif op==192 || op==193 || op==208 || op==209 || op==210 || op==211 {
+        let mr=iget(m,s,n,1) as Int32 var ri=(mr&7)+((rex&1)*8) let k=(mr>>3)&7
+        var shift:UInt64=0 if op%2==0 {width=1 if rex==0 && ri>=4 {ri=ri-4 shift=8}}
+        var addr:UInt64=0 var mem=mr<192 if mem {let ea=address(m,s,n,rex) if !ea.ok {return stop(s,2,"shift address")}
+            n=ea.end addr=ea.address if (mr&199)==5 && (op==192 || op==193) {addr=addr+1}
+        } else {n=n+1}
+        var imm=s.r[1]&255 if op==209 || op==208 {imm=1} if op==193 || op==192 {imm=iget(m,s,n,1) if imm==failval() {return stop(s,3,"shift immediate")} n=n+1}
+        var mask:UInt64=0xffffffff if width==8 {mask=0xffffffffffffffff} elif width==2 {mask=65535} elif width==1 {mask=255}
+        var x=(s.r[ri]>>shift)&mask if mem {x=readmem(m,s,addr,width,false) if x==failval() && !canRead(m,s,addr,width) {return pageFault(m,s,addr)}}
+        let bits=(width*8) as UInt64 var count=imm&31 if width==8 {count=imm&63}
+        var c=count if k==2 || k==3 {c=count%(bits+1)}
+        if c>0 {
+            var v=x var carry=s.flags&1 var j:UInt64=0
+            while j<c {
+                let low=v&1 let hi=(v>>(bits-1))&1 var oldCarry=carry
+                if k==0 || k==2 || k==4 || k==6 {v=(v<<1)&mask carry=hi if k==0 {v=v|hi} elif k==2 {v=v|oldCarry}}
+                else {v=v>>1 carry=low if k==1 {v=v|(low<<(bits-1))} elif k==3 {v=v|(oldCarry<<(bits-1))} elif k==7 {v=v|(hi<<(bits-1))}}
+                j=j+1
+            }
+            if k>=4 {t=alu(s,v,0,3,width)} t.flags=(t.flags&0xfffffffffffffffe)|carry
+            if count==1 {var ofl:UInt64=0 if k==0 || k==2 || k==4 || k==6 {ofl=((v>>(bits-1))&1)^carry} elif k==1 || k==3 {ofl=((v>>(bits-1))^(v>>(bits-2)))&1} elif k==5 {ofl=(x>>(bits-1))&1} t.flags=(t.flags&0xfffffffffffff7ff)|(ofl<<11)}
+            if mem {if !writeMem(m,s,addr,width,v) {return stop(s,3,"shift write fault")}}
+            elif width==1 {let msk=(255 as UInt64)<<shift t.r[ri]=(s.r[ri]&(0xffffffffffffffff-msk))|((v&255)<<shift)} else {t=setReg(t,ri,v,width)}
+        }
+    } elif op==0x9b || op==0xdb || op==0xd9 || op==0xdd || op==0xdf {
+        if s.mode!=2 || ((s.cs&3)!=0 && (s.cs&3)!=3) || rep || op16 {return stop(s,2,"x87 unsupported prefix or mode")}
+        if op==0x9b {let st=x87GateR4(s.cr0,s.xs.f,2) if st!=0 {return stop(s,2,"FWAIT requires unimplemented FP exception "+int_to_text(st))}}
+        else {let mr=iget(m,s,n,1) as Int32 if mr<0 {return stop(s,3,"x87 ModRM unavailable")}
+            let grp=(mr>>3)&7 var cls=0 if op==0xd9 && mr<192 && grp==5 {cls=1}
+            let st=x87GateR4(s.cr0,s.xs.f,cls) if st!=0 {return stop(s,2,"x87 instruction requires unimplemented FP exception "+int_to_text(st))}
+            if op==0xdb && mr==0xe3 {var candidate=s.xs candidate.f=x87FninitR4(s.xs.f) t.xs=candidate n=n+1}
+            elif op==0xdb && mr==0xe2 {var candidate=s.xs candidate.f=x87FnclexR4(s.xs.f) t.xs=candidate n=n+1}
+            elif op==0xdf && mr==0xe0 {t=setReg(t,0,x87StatusR4(s.xs.f) as UInt64,2) n=n+1}
+            elif mr<192 && ((op==0xd9 && (grp==5 || grp==7)) || (op==0xdd && grp==7)) {
+                let ea=address(m,s,n,rex) if !ea.ok {return stop(s,3,"invalid x87 control/status operand")} n=ea.end var a=ea.address a=a+segBase
+                if grp==5 {let w=pgMovRead(m,s,a,2) if w==failval() {return pageFault(m,s,a)} var candidate=s.xs candidate.f=x87LoadControlR4(s.xs.f,w as Int32) t.xs=candidate}
+                else {var w=s.xs.f.fcw if op==0xdd {w=x87StatusR4(s.xs.f)} if !pgMovWrite(m,s,a,2,w as UInt64) {return stop(s,3,"x87 status/control store failed")}}
+            } else {return stop(s,2,"unmodeled x87 operation "+hex64(op as UInt64)+"/"+hex64(mr as UInt64))}
+        }
+    } elif op==170 || op==171 || op==164 || op==165 || op==166 || op==167 || op==172 || op==173 || op==174 || op==175 {
+        if s.mode!=2 {return stop(s,2,"string mode outside subset")}
+        var w=width if (op&1)==0 {w=1}
+        let hasRep=rep || repne
+        if !hasRep || s.r[1]>0 {
+            var inc=w as UInt64 if (s.flags&1024)!=0 {inc=(0 as UInt64)-inc}
+            if op==170 || op==171 || op==164 || op==165 {
+                var v=s.r[0]
+                if op==164 || op==165 {var src=s.r[6] src=src+segBase v=readmem(m,s,src,w,false)
+                    if v==failval() && !canRead(m,s,src,w) {return pageFault(m,s,src)} t.r[6]=s.r[6]+inc}
+                var h=m.pg if (s.cs&3)==3 && (op==170 || op==171) {h[6]=1} let stored=writeMem(m,s,s.r[7],w,v) h[6]=0 if !stored {return stop(s,3,"string destination fault")}
+                t.r[7]=s.r[7]+inc
+                if hasRep {t.r[1]=s.r[1]-1 if t.r[1]>0 {return t}}
+            } elif op==172 || op==173 {
+                let src=s.r[6]+segBase let v=readmem(m,s,src,w,false) if v==failval() && !canRead(m,s,src,w) {return pageFault(m,s,src)}
+                if w==1 {t.r[0]=(s.r[0]&0xffffffffffffff00)|(v&255)} else {t=setReg(t,0,v,w)}
+                t.r[6]=s.r[6]+inc
+                if hasRep {t.r[1]=s.r[1]-1 if t.r[1]>0 {return t}}
+            } elif op==174 || op==175 {
+                let v=readmem(m,s,s.r[7],w,false) if v==failval() && !canRead(m,s,s.r[7],w) {return pageFault(m,s,s.r[7])}
+                t=alu(s,s.r[0],v,1,w) t.r[7]=s.r[7]+inc
+                if hasRep {t.r[1]=s.r[1]-1 let zf=(t.flags&64)!=0 if t.r[1]>0 && ((rep && zf) || (repne && !zf)) {return t}}
+            } else {
+                let src=s.r[6]+segBase let a=readmem(m,s,src,w,false) if a==failval() && !canRead(m,s,src,w) {return pageFault(m,s,src)}
+                let b=readmem(m,s,s.r[7],w,false) if b==failval() && !canRead(m,s,s.r[7],w) {return pageFault(m,s,s.r[7])}
+                t=alu(s,a,b,1,w) t.r[6]=s.r[6]+inc t.r[7]=s.r[7]+inc
+                if hasRep {t.r[1]=s.r[1]-1 let zf=(t.flags&64)!=0 if t.r[1]>0 && ((rep && zf) || (repne && !zf)) {return t}}
+            }
+        }
+    } elif (op>=228 && op<=231) || (op>=236 && op<=239) {
+        // Privileged IN/OUT; model is CPL0 only. TX marker is emitted by main
+        // only for byte(s) accepted by upstream UART, never guessed from RAM.
+        var port=(s.r[2]&65535) as Int32 if op<232 {port=iget(m,s,n,1) as Int32 if port<0 {return stop(s,3,"I/O operand unavailable")} n=n+1}
+        var w=1 if (op&1)!=0 {if s.mode==2 {w=4 if op16 {w=2}} else {w=2 if op16 {w=4}}}
+        if s.n14Phase==1 {
+            let gio=n16IoCheck(m,s,port,w,(op&2)==0,false,false,op<232,n,boardNow(s,now))
+            if gio.n14Phase!=1 {return gio}
+        }
+        // Platform port request: hardware effects at this board tick before instruction retirement.
+        let d=devAt(s.board,boardNow(s,now)) if (op&2)!=0 {
+            let io=portWrite(d,port,w,s.r[0]) if !io.ok {return stop(s,2,"unsupported port write")}
+            t.board=io.state if io.tx>=0 {t.ntx=s.ntx+1 t.lastTx=io.tx}
+        } else {let io=portRead(d,port,w) if !io.ok {return stop(s,2,"unsupported port read")}
+            t.board=io.state if w==1 {t.r[0]=(s.r[0]&0xffffffffffffff00)|(io.value&255)} else {t=setReg(t,0,io.value,w)}}
+        t=boardTurn(t,boardNow(t,now)) if t.stopped!=0 {return t}
+    } elif op>=108 && op<=111 && s.n14Phase==1 {
+        let port=(s.r[2]&65535) as Int32 var w=1 if (op&1)!=0 {w=4 if op16 {w=2}}
+        let gio=n16IoCheck(m,s,port,w,op<=109,true,rep,false,n,boardNow(s,now))
+        if gio.n14Phase!=1 {return gio}
+        return stop(s,2,"unintercepted guest string I/O")
+    } elif op==251 {if (s.flags&512)==0 {t.irqBlock=true} t.flags=t.flags|512
+    } elif op==250 {t.flags=t.flags&0xfffffffffffffdff
+    } elif op==252 || op==253 {if op==252 {t.flags=t.flags&0xfffffffffffffbff} else {t.flags=t.flags|1024}
+    } elif op==248 {t.flags=t.flags&0xfffffffffffffffe
+    } elif op==249 {t.flags=t.flags|1
+    } elif op==245 {t.flags=t.flags^1
+    } elif op==227 {
+        let rel=iget(m,s,n,1) if rel==failval() {return stop(s,3,"JRCXZ immediate unavailable")} n=n+1
+        let cnt=if addr32 {s.r[1]&0xffffffff} else {s.r[1]}
+        if cnt==0 {t.ip=s.ip+(n as UInt64)+signoff(rel,1) return t}
+    } elif op==194 && s.mode==2 {
+        let imm=iget(m,s,n,2) if imm==failval() {return stop(s,3,"RET imm16 unavailable")}
+        let v=readmem(m,s,s.r[4],8,false) if v==failval() && !canRead(m,s,s.r[4],8) {return stop(s,3,"RET imm16 stack read fault")}
+        t.r[4]=s.r[4]+8+(imm&65535) t.ip=v return t
+    } elif (op>=145 && op<=151) || (op==144 && (rex&1)!=0) {
+        let ri=(op-144)+((rex&1)*8) let old0=s.r[0] let oldR=s.r[ri]
+        t=setReg(t,0,oldR,width) t=setReg(t,ri,old0,width)
+    } elif op==144 {if s.n14Phase==1 && rep && (n14Field(n14View(s),0x4002)&0x40000000)!=0 {return n16Exit(m,s,40,0,0,0,n,0,0,0,0,0,boardNow(s,now))} }
+    elif op==204 {if s.n14Phase==1 {return n16Deliver(m,s,3,6,false,0,0,false,s.ip+(n as UInt64),boardNow(s,now),0)} let bp=bpGateR7(m,s,s.ip+(n as UInt64)) if !bp.ok {return stop(s,3,"software #BP outside verified same-CPL three-state gate reason="+int_to_text(bp.why))} return bp.cpu}
+    elif op==244 {if s.n14Phase==1 && (n14Field(n14View(s),0x4002)&0x80)!=0 {return n16Exit(m,s,12,0,0,0,n,0,0,0,0,0,boardNow(s,now))} if (s.cs&3)!=0 {return stop(s,2,"HLT outside supervisor")} if (s.flags&512)!=0 && (s.board.timer.armed || s.lap.left>0 || s.lap.deadline>0 || cpuPending(s) || devMayInterrupt(s.board)) {t.sleepBsp=true} else {t.stopped=1 t.why="HLT reached; explicit stop, not proof of experiment success"}}
+    else {return stop(s,2,"unsupported opcode "+hex64(op as UInt64))}
+    t.ip=s.ip+(n as UInt64) if s.mode!=2 {t.ip=t.ip&65535}
+    return t
+}
+
+fn stepBoundary(m:Mem,s:Cpu,now:UInt64)->Cpu {
+ if s.vmx.on || m.pg[9]!=0 {syncLeaseR9(m,s)}
+ if s.n14Phase!=1 && (s.cr4&0x300000)==0 {return step(m,s,now)}
+ var h=m.pg var saved=m.pgRegs h[0]=1 h[1]=0 h[4]=0 h[5]=0 h[6]=0 h[7]=0 h[8]=0
+ for i in 0..16 {saved[i]=s.r[i]}
+ let t=step(m,s,now)
+ h[0]=0 if h[1]==0 {h[4]=0 return t}
+ var original=s for i in 0..16 {original.r[i]=saved[i]}
+ let count=h[4] as Int32 for j in 0..count {let k=count-1-j pgRawUndo(m,m.pgAddr[k],m.pgByte[k] as Int32)}
+ let reason=h[1] let va=h[2] let qual64=h[3] let err=qual64 as Int32 let gpa=h[5] let explicit=h[7]!=0 h[1]=0 h[4]=0 h[5]=0 h[8]=0
+ if original.n14Phase==1 {
+  if reason==48 || reason==49 {return n16Exit(m,original,reason as Int32,qual64,gpa,va,0,0,0,0,0,0,boardNow(original,now))}
+  if reason==1 {return n16Deliver(m,original,14,3,true,qual64,va,true,original.ip,boardNow(original,now),0)}
+  if reason==2 {return n16Deliver(m,original,13,3,true,0,0,false,original.ip,boardNow(original,now),0)}
+  return stop(original,3,"guest translation outside supported domain at "+hex64(va)+" reason="+int_to_text(reason as Int32))
+ }
+ if count!=0 {return stop(original,3,"fault after earlier intra-instruction write: refusing partially verified restart")}
+ if h[13]!=0 {return stop(original,3,"ownership boundary: ordinary access to leased physical memory "+hex64(va))}
+ if reason!=1 {return stop(original,3,"translation outside verified canonical/paging domain at "+hex64(va))}
+ if (original.cs&3)==3 {return prCross11(m,original,0,14,err,va)}
+ let p=lapEnterPf(m,original,va,err)
+ if !p.ok {return stop(original,3,"PF gate outside verified supervisor same-CPL domain "+int_to_text(p.why))}
+ return p.cpu
+}
+fn main()->Int32 effects {io} {
+    let args=program_args() if len(args)<1 || len(args)>3 {print("usage: boot sparse.hex [trace|quiet] [steps]") return 64}
+    var loud=true var limit=200000 if len(args)>=2 {loud=args[1]=="trace" if !loud && args[1]!="quiet" {return 64}}
+    if len(args)==3 {let raw=bytes_from_text(args[2]) var k=0 for pos in 0..bytes_len(raw) {let c=bytes_at(raw,pos) if c<48 || c>57 || k>100000000 {return 64} k=k*10+c-48} if k<=0 {return 64} limit=k}
+    let m=loadImage(bytes_from_text(unwrap(read_file(file_cap(),args[0]))))
+    if m.count<0 {print("BAD_IMAGE") return 65}
+    var s=resetCpu() var ticks=0
+    while s.stopped==0 && ticks<limit {
+        if s.vmx.on || m.pg[9]!=0 {syncLeaseR9(m,s)}
+        if loud && s.n14Phase!=1 && (ticks<4000 || ticks%1000==0) {let linear=s.csbase+s.ip let pa=walk(m,s,linear,true) let op=iget(m,s,0,1) print("pc="+hex64(linear)+" phys="+hex64(pa)+" byte="+hex64(op)+" mode="+int_to_text(s.mode)+" ax="+hex64(s.r[0])+" cx="+hex64(s.r[1])+" sp="+hex64(s.r[4])+" si="+hex64(s.r[6])+" flags="+hex64(s.flags))}
+        if !loud && ticks%50000==0 {print("confirmed="+int_to_text(ticks)+" pc="+hex64(s.csbase+s.ip)+" phase="+int_to_text(s.n14Phase)+" exits="+int_to_text(s.n14Exits)+" guest="+int_to_text(s.n15Ret))}
+        var now=boardNow(s,ticks as UInt64)
+        if s.n14Phase==1 {
+            let before=s.ip let nEx=s.n14Exits let hadShadow=s.irqBlock
+            s=n16GuestBoundary(m,s,ticks as UInt64)
+            if s.n14Phase==1 && s.stopped==0 && s.ip==before {
+                let oldFaults=s.faults let oldGp=s.gps
+                s=stepBoundary(m,s,ticks as UInt64)
+                if s.n14Phase==1 && s.stopped==0 {
+                    if hadShadow {s.irqBlock=false}
+                    if s.faults==oldFaults && s.gps==oldGp {s.n15Ret=s.n15Ret+1 ticks=ticks+1}
+                }
+            }
+            if s.n14Exits!=nEx && (loud || s.n14Exits<=40 || s.n14Exits%200==0 || n16W(s,39)==2) {
+                print("event=NESTED_EXIT count="+int_to_text(s.n14Exits)+" reason="+int_to_text(n16W(s,39) as Int32)+" qual="+hex64(n16W(s,77))+" guest_ip="+hex64(before)+" host_ip="+hex64(s.ip)+" gpa="+hex64(n16W(s,140))+" guest_insns="+int_to_text(s.n15Ret))
+            }
+            continue
+        }
+        if s.sleepBsp {let was=now s=idleBsp12(m,s,now) now=boardNow(s,ticks as UInt64) print("event=HLT_WAIT ticks="+int_to_text(ticks)+" from="+hex64(was)+" to="+hex64(now)+" next="+hex64(s.ip))} elif now>=s.nextTurn {s=boardTurn(s,now)}
+        let priorIrqs=s.irqs let origIp=s.ip let origSp=s.r[4] if s.stopped==0 && cpuPending(s) {s=boardIRQ(m,s)}
+        if m.pg[13]!=0 {s=stop(s,3,"ownership boundary during fetch or external interrupt") }
+        if s.irqs!=priorIrqs {s.sleepBsp=false if loud || s.n14Exits==0 {print("event=EXT vector="+int_to_text(s.irqVec)+" saved="+hex64(origIp)+" handler="+hex64(s.ip)+" sp="+hex64(s.r[4])+" old_sp="+hex64(origSp)+" board_now="+hex64(now)+" lvt_timer="+hex64(s.lap.ltimer as UInt64)+" isr_high="+int_to_text(lapHigh(s.lap.isr)))}} elif s.sleepBsp && s.stopped==0 {s=stop(s,2,"HLT wait returned without committed interrupt")} elif s.stopped==0 {
+        var wasService:Int32= -1 if s.irqs>0 && s.r[1]==0x80b {wasService=lapHigh(s.lap.isr)} let hadShadow=s.irqBlock let oldGp=s.gps let oldTx=s.ntx let oldFaults=s.faults let oldIp=s.ip let oldCpl=s.cs&3 let sysNr=s.r[0] let arg1=s.r[7] let arg2=s.r[6] let arg3=s.r[2] let oldVmx=s.vmx.on let oldCur=s.vmx.current let oldPhase=s.n14Phase s=stepBoundary(m,s,ticks as UInt64)
+        if oldVmx!=s.vmx.on {var bit=0 if s.vmx.on{bit=1} print("event=VMX_ROOT on="+int_to_text(bit)+" at="+hex64(oldIp)+" next="+hex64(s.ip)+" region="+hex64(s.vmx.region)+" flags="+hex64(s.flags))}
+        if oldCur!=s.vmx.current {print("event=VMCS_CURRENT from="+hex64(oldCur)+" to="+hex64(s.vmx.current)+" at="+hex64(oldIp))}
+        if s.n14Phase==1 && oldPhase!=1 && (loud || s.n14Exits<=40) {print("event=NESTED_ENTRY source="+hex64(oldIp)+" guest_ip="+hex64(s.ip)+" guest_cr3="+hex64(s.cr3)+" eptp="+hex64(n14Field(n14View(s),0x201a))+" timer_due="+hex64(s.n14Rule.due))}
+        if hadShadow && s.stopped==0 {s.irqBlock=false}
+        if oldCpl==3 && (s.cs&3)==0 && s.ip==s.lstar && s.faults==oldFaults && s.gps==oldGp && (loud || s.n14Exits<=40) {print("event=SYSCALL nr="+hex64(sysNr)+" arg1="+hex64(arg1)+" arg2="+hex64(arg2)+" arg3="+hex64(arg3)+" user="+hex64(oldIp)+" kernel="+hex64(s.ip)+" ret="+hex64(s.r[1]))}
+        if oldCpl!=(s.cs&3) && (loud || s.n14Exits<=40) {print("event=CPL from="+int_to_text(oldCpl)+" to="+int_to_text(s.cs&3)+" at="+hex64(oldIp)+" next="+hex64(s.ip)+" sp="+hex64(s.r[4])+" ax="+hex64(s.r[0]))}
+        if wasService>=0 && s.stopped==0 && wasService!=lapHigh(s.lap.isr) && (loud || s.n14Exits==0) {print("irq_eoi_msr="+int_to_text(wasService)+" at="+hex64(oldIp)+" after="+hex64(s.ip)+" after_isr="+int_to_text(lapHigh(s.lap.isr)))}
+        if s.ntx!=oldTx {print("uart_byte="+int_to_text(s.lastTx))}
+        if s.faults!=oldFaults {if loud || s.n14Exits<=10 {print("event=PF vector=14 err="+int_to_text(readmem(m,s,s.r[4],8,false) as Int32)+" saved="+hex64(oldIp)+" cr2="+hex64(s.cr2)+" handler="+hex64(s.ip)+" sp="+hex64(s.r[4]))}}
+        elif s.gps!=oldGp {print("event=GP vector=13 err=0 saved="+hex64(oldIp)+" handler="+hex64(s.ip))}
+        elif s.stopped==0 || s.stopped==1 {ticks=ticks+1}
+        }
+        if s.faults+s.gps>100000 {s=stop(s,4,"exception delivery safety budget")}
+    }
+    if s.stopped==0 {s.stopped=4 s.why="explicit safety step budget reached"}
+    var bhex="" if s.stopped==2 {for j in 0..8 {let ib=iget(m,s,j,1) if ib!=failval() {bhex=bhex+hex64(ib&255)+","}}}
+    print("stop="+int_to_text(s.stopped)+" retired="+int_to_text(ticks)+" pc="+hex64(s.csbase+s.ip)+" cr0="+hex64(s.cr0)+" cr3="+hex64(s.cr3)+" cr4="+hex64(s.cr4)+" efer="+hex64(s.efer)+" apic="+hex64(s.apic)+" cs="+int_to_text(s.cs)+" es="+int_to_text(s.es)+" ds="+int_to_text(s.ds)+" ss="+int_to_text(s.ss)+" rsp="+hex64(s.r[4])+" rsi="+hex64(s.r[6])+" faults="+int_to_text(s.faults)+" cr2="+hex64(s.cr2)+" why="+s.why+" bytes="+bhex)
+    if s.stopped==1 {return 0} return 2
+}
+
+
+fn lifeR9(m:Mem,s:Cpu,op:Int32,off:Int32,rex:Int32)->Cpu {
+ if s.mode!=2 || (s.cs&3)!=0 || (s.cr4&0x300000)==0 {return stop(s,2,"VMX lifecycle outside covered long supervisor paging domain")}
+ if !v9Valid(s.vcs,s.vmx) {return stop(s,2,"VMCS bank consistency")}
+ var end=off+1 var a:UInt64=0
+ if op==1 {var g=m.pg g[6]=1 let ea=address(m,s,off,rex) g[6]=0 if !ea.ok{return stop(s,2,"VMX operand decode not available")} end=ea.end a=ea.address}
+ var x=vmxStartR9(s.vmx,op,s.cr0,s.cr4,s.featureCtl,s.cs&3,(s.efer&1024)!=0,s.mode==2,(s.flags&131072)!=0,true,s.vmx.current==failval() || v9Slot(s.vcs,s.vmx.current)>=0,s.flags)
+ if x.action==3 {let q=v9Xfer(m,s,s.vmx,s.vcs,a,false,0) if q.k!=0{return stop(s,2,"VMX pointer unavailable class="+int_to_text(q.k))}
+ x=vmxGotPointerR9(x,q.v)}
+ if x.action==4 {if !v9Ram(x.addr){return stop(s,2,"VMX physical region is not regular RAM")} x=vmxGotHeaderR9(x,v9HWRead(m,x.addr,4),true)}
+ if x.action==2 {return faultGate(m,s,13,0)}
+ if x.action<5 || x.action>8{return stop(s,2,"VMX transition outside covered semantics class="+int_to_text(x.action))}
+ var t=s if x.action==6 {if !v9Err(s.vcs,s.vmx,x.error){return stop(s,2,"VMX error field unresolved")}}
+ if x.action==8 && (s.vcs.p0!=failval() || s.vcs.p1!=failval()){return stop(s,2,"VMXOFF with live active VMCS outside covered lifecycle")}
+ t.vmx=x.next t.flags=x.flags t.ip=s.ip+(end as UInt64) return t
+}

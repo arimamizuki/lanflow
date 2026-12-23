@@ -1,0 +1,18 @@
+[    0.000000] Linux version 7.0.0 (user@x86) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP PREEMPT Thu Jan  1 00:00:00 UTC 2026
+[    0.020432] Kernel command line: console=ttyS0 noapic reboot=t panic=-1 loglevel=6 retain_initrd thp_anon=2M:always kvm_intel.nested=0 kvm_amd.nested=0
+[    0.021528] random: crng init done
+[    0.090920] kvm_amd: CPU 0 isn't AMD or Hygon
+host| Linux 7.0.0 starts a virtual machine
+guest| [    0.000000] Linux version 7.0.0 (user@x86) (gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42) #1 SMP PREEMPT Thu Jan  1 00:00:00 UTC 2026
+guest| [    0.006825] CPU topo: CPU limit of 1 reached. Ignoring further CPUs
+guest| [    0.029028] Kernel command line: console=ttyS0 loglevel=6 nosmp retain_initrd reboot=t panic=-1
+guest| [    0.029883] random: crng init done
+guest| [    0.074566] kvm_intel: VMX not supported by CPU 0
+guest| [    0.078217] kvm_amd: CPU 0 isn't AMD or Hygon
+guest| Linux 7.0.0
+guest| Hypervisor detected: KVM
+guest| d632eba71107bf7bc3ec423eab256d78  -
+guest| [    0.179702] reboot: Restarting system
+guest| [    0.181317] reboot: machine restart
+host| the guest has reset
+[    0.440966] reboot: System halted

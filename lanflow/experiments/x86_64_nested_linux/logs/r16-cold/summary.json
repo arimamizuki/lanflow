@@ -1,0 +1,21 @@
+{
+  "executable_sha256": "42a0f65776f80fbc8c73efcfca54040040b80e2037c8e372336c221bb68bb0f9",
+  "uart_sha256": "fc4b0243e35d8fe5a380661cfbddfb42b30c4d391adc3ada1cbe20c08c8bb7a5",
+  "uart_bytes": 1256,
+  "segments": 241,
+  "elapsed_s": 382.21,
+  "max_peak_mib": 631,
+  "final_rc": 0,
+  "terminal": "stop=1 retired=48170543 pc=ffffffff80495644 cr0=0000000080050033 cr3=0000000001076003 cr4=00000000003706b0 efer=0000000000000d01 apic=00000000fee00d00 cs=16 es=0 ds=0 ss=24 rsp=ffff8880001a3de8 rsi=000000000000000f faults=407 cr2=00007f49ad966028 why=HLT reached; explicit stop, not proof of experiment success bytes=",
+  "expected_matched": {
+    "host| Linux 7.0.0 starts a virtual machine": true,
+    "guest| Linux 7.0.0": true,
+    "guest| Hypervisor detected: KVM": true,
+    "guest| d632eba71107bf7bc3ec423eab256d78  -": true,
+    "reboot: Restarting system": true,
+    "reboot: machine restart": true,
+    "host| the guest has reset": true,
+    "reboot: System halted": true
+  },
+  "all_expected_ok": true
+}
