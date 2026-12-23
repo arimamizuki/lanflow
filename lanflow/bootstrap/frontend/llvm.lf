@@ -2201,7 +2201,35 @@ fn llStoreScalarSlot(g: LL, slot: Text, lfTy: Text, ty: Text, val: Text) -> Unit
     }
     llLine(g,"  call void @lf_write_"+width+"(ptr "+slot+", i32 "+tagValue+", "+width+" "+stored+")")
 }
-fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
+// Only an unaddressed local is eligible. A preceding COW of that binding
+// allocated a distinct OUTER group. No loan, receiver, capture, map slot or
+// earlier alias can already point at this newly created descriptor/backing.
+fn llFreshWriteOwner(g: LL, a: Int32) -> Int32 {
+    let c = g.c
+    let root = child(c,a,1)
+    if tag(c,a) != "FieldExpr" || tag(c,root) != "NameExpr" { return 0 }
+    if isRef(concrete(g.work,root)) || number(c,"record:"+baseType(concrete(g.work,root))) == 0 { return 0 }
+    let id = number(c,"ll.name:"+atom(c,root,1))
+    if id == 0 || fact(c,llKey(id)+"cell") != "" || number(c,llKey(id)+"split") != 0 { return 0 }
+    return id
+}
+// Mentions of the owner must be immediate *scalar* projections under pure
+// arithmetic. Never allow a pointer-valued field, closure, borrow, whole
+// record or method receiver into an expression that might retain its address.
+fn llFreshRhs(g: LL, n: Int32, owner: Text) -> Bool {
+    let c = g.c
+    if !llMentionsSnapshot(c,n,owner) { return true }
+    let kind = tag(c,n)
+    let obj = child(c,n,1)
+    if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == owner {
+        let ty = llType(c,concrete(g.work,n))
+        return ty != "ptr" && ty != "void"
+    }
+    if kind == "BinaryExpr" { return llFreshRhs(g,child(c,n,1),owner) && llFreshRhs(g,child(c,n,3),owner) }
+    if kind == "UnaryExpr" { return llFreshRhs(g,child(c,n,2),owner) }
+    return false
+}
+fn llFieldAssign(g: LL, a: Int32, b: Int32, reuse: Bool) -> Unit {
     let c = g.c
     let soa = llSoaOwner(c,a)
     if soa != 0 { llSoaAccess(g,a,soa,b) return }
@@ -2268,6 +2296,13 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
         updated = llSnapshotSlot(g)
         llStoreScalarSlot(g,updated,leaf,ty,raw)
     } else { updated = llBoxAs(g,leaf,raw) }
+    if reuse && mode == 0 && depth == 1 {
+        // Same field check/trap AFTER RHS; copy the BV by value. There is
+        // exactly one live owner, so no older generation is changed.
+        llLine(g,"; private generation")
+        llLine(g,"  call void @lf_init(ptr "+rootObj+", i32 "+fields[0]+", ptr "+updated+")")
+        return
+    }
     var j = depth - 1
     while j >= 0 {
         if j > 0 {
@@ -2786,6 +2821,7 @@ fn llBlock(g: LL, block: Int32) -> Unit {
     let c = g.c
     let items = child(c,block,1)
     let blockDefer = number(c,"ll.defer.top")
+    var lastOwner = 0
     var count = 0
     while count < arity(c,items) && llHere(c) != 0 && c.facts["!"] == "" {
         let item = child(c,items,count)
@@ -2795,6 +2831,8 @@ fn llBlock(g: LL, block: Int32) -> Unit {
         let b = child(c,item,2)
         let d = child(c,item,3)
         let name = c.words[a]
+        let previousOwner = lastOwner
+        lastOwner = 0
         if kind == "DeferStmt" {
             llPushDefer(c,a,blockDefer)
         } else if kind == "LetStmt" {
@@ -2840,7 +2878,10 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             let value = llBoxAs(g,typeArg(concrete(g.work,a),0),llExpr(g,b))
             llLine(g,"  call void @lf_store(ptr "+refValue+", ptr "+value+")")
         } else if kind == "FieldAssignStmt" {
-            llFieldAssign(g,a,b)
+            let owner = llFreshWriteOwner(g,a)
+            let same = owner != 0 && owner == previousOwner && llFreshRhs(g,b,atom(c,child(c,a,1),1))
+            llFieldAssign(g,a,b,same)
+            lastOwner = owner
         } else if kind == "AssignStmt" {
             let val = llExpr(g,b)
             llUpdate(g,number(c,"ll.name:"+name),val)
