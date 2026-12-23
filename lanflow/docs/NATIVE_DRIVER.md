@@ -147,6 +147,14 @@ The two decisions happen at different times:
    or sufficient evidence, the conservative executor is serial. This choice is
    inside the proved region; it is not the ordinary-thread compilation above.
 
+In the current v1 host, **no platform profile is approved for automatic
+parallel execution**. The Windows x86-64 and Linux x86-64 candidates did
+not clear independent held-out validation, and other targets have no
+profile. An eligible adaptive region therefore executes serially once.
+This is a correctness-preserving fallback, not a guarantee of performance
+parity with explicit serial or parallel mode. To request parallel execution
+of a certified v2 region, use `--pipeline-schedule parallel` explicitly.
+
 For a reproducible comparison, record the input, host/platform, compiler and
 `plan_runtime.o` (or `.bc`) hashes. `--verbose` shows the compiler mode and
 link inputs; `emit-llvm` exposes the actual adaptive call and its descriptor.
