@@ -279,3 +279,93 @@ int32_t lf_plan_run_v2_parallel(int32_t n,const LfStepFn *f,const int32_t *c,
     int32_t ns,const LfPlanSpanV2 *sp,int32_t nk,const int32_t *k,int32_t nr,int32_t *o){
     return lf_plan_v2_mode(1,n,f,c,ns,sp,nk,k,nr,o);
 }
+
+/* Adaptive ABI v1: fixed extent = scalar[0], counts[i] rows per stage,
+   each [metric,capture,lower,upper], capture=-1 denotes a constant.
+   A static source counter is neither machine work nor a time bound. */
+typedef struct {
+    int32_t version,stages,nscalars,extent;
+    const int32_t *counts;
+    const int32_t (*const *tables)[4];
+} LfAdaptiveDesc;
+_Static_assert(offsetof(LfAdaptiveDesc,counts)==16 &&
+               offsetof(LfAdaptiveDesc,tables)==16+sizeof(void*),"adaptive descriptor ABI");
+typedef struct {double start,edge[3],alu,byte;int admitted;} LfPlanProfile;
+enum { LA_UNKNOWN, LA_CPU, LA_SERIAL, LA_PARALLEL, LA_NO_PROFILE };
+static int la_cpus(void){
+#ifdef LF_PLAN_TEST_CORES
+    return LF_PLAN_TEST_CORES();
+#elif defined(_WIN32)
+    DWORD_PTR m=0,sys=0;int cpus=0;
+    if(GetProcessAffinityMask(GetCurrentProcess(),&m,&sys))while(m){m&=m-1;cpus++;}
+    return cpus;
+#elif defined(__linux__)
+    cpu_set_t s;return sched_getaffinity(0,sizeof(s),&s)?0:CPU_COUNT(&s);
+#else
+    return 0;
+#endif
+}
+static int la_reason(int32_t n,const int32_t *caps,int32_t nk,const int32_t *k,
+                     const LfAdaptiveDesc *d,int cpus,const LfPlanProfile *p){
+    if(n<2 || n>64 || nk<1 || nk>64 || !k || !caps || !d || d->version!=1 ||
+       d->stages!=n || d->nscalars!=nk || d->extent!=0 || !d->counts || !d->tables)return LA_UNKNOWN;
+    for(int i=0;i<n-1;i++)if(caps[i]<1)return LA_UNKNOWN;
+    if(cpus<n)return LA_CPU;
+    /* No calibrated cases outside 2..5 stages, or with zero items. */
+    if(n>5 || k[0]<=0)return LA_SERIAL;
+    /* Every represented whole-graph operation count must fit exactly in a
+       double integer. Accumulate all upper rows before floating conversion.
+       Products of two nonnegative i32s fit uint64_t. */
+    const uint64_t count_limit=UINT64_C(9007199254740991)/(uint32_t)k[0];
+    uint64_t bound=0;
+    double sumlo=0,sumhi=0,largest=0,edge=0;
+    for(int i=0;i<n;i++){
+        int m=d->counts[i];const int32_t (*rows)[4]=d->tables[i];
+        if(!rows || m<3 || m>3*(nk+1))return LA_UNKNOWN;
+        int bases=0,last=-1;double sl=0,sh=0;
+        for(int j=0;j<m;j++){
+            int metric=rows[j][0],col=rows[j][1],lo=rows[j][2],hi=rows[j][3];
+            if(metric<0 || metric>2 || col< -1 || col>=nk || lo<0 || hi<lo)return LA_UNKNOWN;
+            int key=metric*65+col+1;if(key<=last)return LA_UNKNOWN;
+            last=key;if(col==-1)bases|=1<<metric;
+            uint64_t factor=col<0?1u:(k[col]>0?(uint32_t)k[col]:0u);
+            uint64_t term=factor*(uint32_t)hi;
+            if(term>count_limit-bound)return LA_UNKNOWN;
+            bound+=term;
+            double unit=metric==0?p->alu:metric==1?p->byte:p->alu;
+            sl+=factor*lo*(metric==2?0.0:unit);sh+=factor*hi*unit;
+        }
+        if(bases!=7)return LA_UNKNOWN;
+        sumlo+=sl;sumhi+=sh;if(sh>largest)largest=sh;
+        if(i+1<n)edge+=p->edge[caps[i]==1?0:caps[i]<=8?1:2];
+    }
+    double m=(double)k[0];
+    /* Parallel cannot outrun the most expensive stage. The additive sumhi
+       is a conservative fill allowance; offsets approximate startup and
+       contention for a bounded link. Require a margin before promotion. */
+    double candidate=n*p->start+m*(largest+edge)+sumhi;
+    if(m*sumlo<=1.35*candidate)return LA_SERIAL;
+    return p->admitted?LA_PARALLEL:LA_NO_PROFILE;
+}
+int32_t lf_plan_adaptive_reason(int32_t n,const int32_t *caps,int32_t nk,const int32_t *k,
+                                const LfAdaptiveDesc *d){
+    /* Platform-specific developer calibration, not a portable CPU model.
+       Admission is frozen from the separate validation corpus. No
+       environment switches, online calibration, user-data reads or IO. */
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+    static const LfPlanProfile p={567650.0,{1425.1875,887.65625,525.59375},0.403713911,0.0,0};
+#elif defined(__linux__) && defined(__x86_64__)
+    static const LfPlanProfile p={64606.25,{31657.0307,9363.5354,4693.0783},0.368126158,0.055049611,0};
+#else
+    (void)n;(void)caps;(void)nk;(void)k;(void)d;return LA_NO_PROFILE;
+#endif
+#if (defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))) || (defined(__linux__) && defined(__x86_64__))
+    return la_reason(n,caps,nk,k,d,la_cpus(),&p);
+#endif
+}
+int32_t lf_plan_run_v2_adaptive(int32_t n,const LfStepFn *f,const int32_t *c,
+    int32_t ns,const LfPlanSpanV2 *sp,int32_t nk,const int32_t *k,int32_t nr,int32_t *o,
+    const LfAdaptiveDesc *d){
+    int route=lf_plan_adaptive_reason(n,c,nk,k,d);
+    return lf_plan_v2_mode(route==LA_PARALLEL,n,f,c,ns,sp,nk,k,nr,o);
+}
