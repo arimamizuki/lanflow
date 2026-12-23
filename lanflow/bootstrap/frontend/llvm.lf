@@ -244,7 +244,8 @@ fn llInitValueSlot(g: LL, group: Text, index: Text, lf: Text, value: Text) -> Un
     else if unsignedType(lf) { code = "16" }
     if code == "" {
         let boxed = llBoxAs(g,lf,value)
-        llLine(g,"  call void @lf_init(ptr "+group+", i32 "+index+", ptr "+boxed+")")
+        mark(g.c,"ll.fresh.copy",1)
+        llLine(g,"  call void @lf_fresh_copy(ptr "+group+", i32 "+index+", ptr "+boxed+")")
         return
     }
     var word = value
@@ -490,6 +491,17 @@ fn llRuntimeIR(g: LL) -> Unit {
     llFreshInitializer(g,"i32")
     llFreshInitializer(g,"i64")
     llFreshInitializer(g,"double")
+    if number(g.c,"ll.fresh.copy") != 0 {
+        // Only a new literal or materialized row of compiler-known arity.
+        // Preserve the BV shallow copy, including the original backing pointer.
+        llLine(g,"define private void @lf_fresh_copy(ptr %g, i32 %index, ptr %x) {")
+        llLine(g,"  %ip = getelementptr %BV, ptr %g, i32 0, i32 2")
+        llLine(g,"  %items = load ptr, ptr %ip")
+        llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %index")
+        llLine(g,"  %val = load %BV, ptr %x")
+        llLine(g,"  store %BV %val, ptr %slot")
+        llLine(g,"  ret void }")
+    }
     llLine(g,"declare ptr @lf_alloc(i64)")
     llLine(g,"declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
     llLine(g,"@err_none = private constant [22 x i8] c\"unwrap called on none\\00\"")
@@ -584,13 +596,22 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  ret void }")
     if number(g.c,"ll.repeat") != 0 {
         llLine(g,"define private void @lf_repeat_items(ptr %v, i32 %width, i32 %n) {")
-        llLine(g,"entry: br label %copy")
-        llLine(g,"copy: %i = phi i32 [ %width, %entry ], [ %next, %copy ]")
-        llLine(g,"  %from = sub i32 %i, %width")
-        llLine(g,"  %src = call ptr @lf_field(ptr %v, i32 %from)")
-        llLine(g,"  call void @lf_init(ptr %v, i32 %i, ptr %src)")
-        llLine(g,"  %next = add i32 %i, 1")
-        llLine(g,"  %more = icmp ult i32 %next, %n")
+        // llArrayPrefix proved 0 < width < count and initialized the period.
+        // Copy only from the completed prefix, at most its length each time.
+        llLine(g,"entry: %ip = getelementptr %BV, ptr %v, i32 0, i32 2")
+        llLine(g,"  %items = load ptr, ptr %ip")
+        llLine(g,"  %total = zext i32 %n to i64")
+        llLine(g,"  %first = zext i32 %width to i64")
+        llLine(g,"  br label %copy")
+        llLine(g,"copy: %used = phi i64 [ %first, %entry ], [ %next, %copy ]")
+        llLine(g,"  %remaining = sub i64 %total, %used")
+        llLine(g,"  %short = icmp ult i64 %remaining, %used")
+        llLine(g,"  %take = select i1 %short, i64 %remaining, i64 %used")
+        llLine(g,"  %dst = getelementptr %BV, ptr %items, i64 %used")
+        llLine(g,"  %bytes = shl i64 %take, 4")
+        llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %items, i64 %bytes, i1 false)")
+        llLine(g,"  %next = add i64 %used, %take")
+        llLine(g,"  %more = icmp ult i64 %next, %total")
         llLine(g,"  br i1 %more, label %copy, label %done")
         llLine(g,"done: ret void }")
     }

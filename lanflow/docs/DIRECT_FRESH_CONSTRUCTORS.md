@@ -15,7 +15,7 @@ with the bootstrapped frontend using `--emit-llvm`, verify with `verify-ssa`,
 link with clang and the matching runtime at O0 and O3. The program prints 42
 and returns 0; C11 should do the same. In the user IR the constructor calls
 `@lf_fresh_i32`, `@lf_fresh_i64`, and `@lf_fresh_double`. Non-scalar cases
-still call `@lf_init`. This is an allocation/IR-shape test, not a performance
+use `@lf_fresh_copy` (same shallow BV copy, proven in-range destination). This is an allocation/IR-shape test, not a performance
 benchmark.
 
 A genuinely packed record array is a separate design: a monomorphic layout
@@ -25,3 +25,12 @@ boundary conversion with ownership and reference identity preserved. Test
 retained array aliases, field mutation via borrowed references, closure captures,
 channels and foreign calls before changing the default representation; do not
 reinterpret a packed array as the runtime's 16-byte BV slot array.
+
+For periodic array literals, the existing purity proof first initializes exactly
+one period. The runtime helper then copies up to the already initialized prefix
+length into the next slots, doubling until only a short tail remains. The
+source and destination ranges never overlap. All lengths and byte products in
+this loop use i64. Dynamic or effectful elements still evaluate independently
+in order. Unknown external descriptors keep the original checked field reads.
+Run `python bootstrap/check_fresh_copies.py --kit BUILD` for LLVM verification,
+normal native emission with locations, O0/O3, aliases, and failure cases.
