@@ -16,7 +16,7 @@ from bootstrap.check_direct import EXE, HERE, find_tool
 GROUPS = {
     "process": "alloc start finish program_args",
     "text": "concat compare text_contains text_contains_word text_slice text_split text_replace text_join int_to_text text_from_utf8 external_text external_bytes",
-    "containers": "map put at map_contains map_contains_word map_contains_i32_word map_get index_ref load store",
+    "containers": "map private_map put at map_read_into map_contains map_contains_word map_contains_i32_word map_get index_ref load store",
     "errors": "unwrap try_unwrap unwrap_result try_unwrap_result pending restore_error catch",
     "tasks": "closure invoke launch await stage parallel",
     "channels": "channel channel_spsc_i32 send try_send recv recv_i32 send_i32_word try_send_i32_word recv_i32_word close select select_case cancel_token cancel is_cancelled recv_cancel",
@@ -146,6 +146,26 @@ def inspect(build, clang, nm):
                 core=core, imports=symbols(nm, obj, "--undefined-only"), rows=rows)
 
 
+def valid_abi(row):
+    """Default: declared == defined and exported; one named C-only opt-in ABI."""
+    if not row["exported"] or not row["group"]:
+        return False
+    name = row["symbol"]
+    if name == "lf_private_map":
+        # This constructor intentionally has no default direct-LLVM caller or
+        # declaration. Never accept arbitrary undeclared platform exports.
+        return (row["group"] == "containers" and row["implementation"] == "C"
+                and row["definition"] == "ptr()" and row["declared"] is None
+                and not row["callers"] and not row["stdlib"])
+    if not row["declared"] or row["definition"] != row["declared"]:
+        return False
+    if name == "lf_map_read_into":
+        # Pin both ends even if emitter and runtime accidentally drift together.
+        return (row["group"] == "containers" and row["definition"] == "void(ptr, ptr, ptr)"
+                and bool(row["callers"]))
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", required=True, type=Path)
@@ -163,8 +183,7 @@ def main():
         writer = csv.DictWriter(out, fieldnames=rows[0].keys(), lineterminator="\n")
         writer.writeheader()
         writer.writerows(rows)
-    invalid = [r for r in rows if not r["exported"] or not r["group"] or not r["declared"]
-               or r["definition"] != r["declared"]]
+    invalid = [r for r in rows if not valid_abi(r)]
     print(len(rows), "entries,", sum(bool(r["callers"]) for r in rows), "with callers,",
           len(report["imports"]), "external symbols,", len(invalid), "ABI mismatches")
     for row in invalid:

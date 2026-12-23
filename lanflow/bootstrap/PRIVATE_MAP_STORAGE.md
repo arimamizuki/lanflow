@@ -41,3 +41,13 @@ allocations/retirements/current/peak allocation capacity of large tables of
 one private map. They measure neither total process live bytes nor RSS. No
 counter is compiled into the production hot lookup path.
 
+
+
+Runtime inventory contract: the ordinary compiler-to-host map lookup is the
+exported `void(ptr, ptr, ptr) @lf_map_read_into` (LLVM return/argument types);
+the audit checks matching declaration and definition and an observed caller in
+the built kit's IR. The distinct runtime-only C constructor `lf_private_map`
+must be exported with definition `ptr()`, without a declaration or call in
+the default compiler IR suite. This single symbol is not a blanket waiver for
+undeclared exports. A future default compiler adoption must explicitly update
+the inventory and justify its ownership proof.
