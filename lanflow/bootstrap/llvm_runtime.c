@@ -4,6 +4,7 @@
    emitted directly as LLVM IR using the 16-byte BV layout verified below.
    The direct build links the LanFlow standard library into this object.
    The standalone C path remains available for bootstrap comparisons. */
+#define LF_DIRECT_PRIVATE_MAPS 1
 #include "lf_boot.h"
 #include <stdatomic.h>
 #if defined(__linux__)
@@ -111,6 +112,63 @@ BV *lf_external_bytes(const unsigned char *data, int32_t n) {
     return box((BV){B_BYTES, n, .s=copy});
 }
 
+/* Only a compiler proving thread-private mutation for the map's whole
+   lifetime may opt in. Ordinary map ABI, BV/BD layout and old binaries stay
+   unchanged. No supported API exports a hash-slot address. Indexed loans
+   retain (map,key) and reads return shallow BV copies. The registry is
+   invocation-owned; nodes stay valid until tasks have joined. */
+typedef struct LFPrivateMap {
+    BD dict;
+    BSlot *owned;
+    struct LFPrivateMap *next;
+#ifdef LF_ARENA_STATS
+    uint64_t bytes_allocated, bytes_released, peak_bytes;
+#endif
+} LFPrivateMap;
+static _Atomic(LFPrivateMap *) lf_pm_heads[256];
+static size_t lf_pm_bucket(const BD *d) {
+    uintptr_t k=(uintptr_t)d; return ((k>>4)^(k>>12))&255u;
+}
+static inline LFPrivateMap *lf_pm_owner(BD *d) {
+    LFPrivateMap *o=atomic_load_explicit(&lf_pm_heads[lf_pm_bucket(d)],memory_order_acquire);
+    while(o && &o->dict!=d)o=o->next;
+    return o;
+}
+BV *lf_private_map(void) {
+    LFPrivateMap *o=b_alloc(1,sizeof(*o));
+    _Atomic(LFPrivateMap *) *head=&lf_pm_heads[lf_pm_bucket(&o->dict)];
+    LFPrivateMap *p=atomic_load_explicit(head,memory_order_acquire);
+    do {o->next=p;} while(!atomic_compare_exchange_weak_explicit(head,&p,o,
+                                        memory_order_acq_rel,memory_order_acquire));
+    return box((BV){B_MAP,0,.dict=&o->dict});
+}
+static inline int b_private_map_grow(BD *d,uint32_t capacity) {
+    LFPrivateMap *o=lf_pm_owner(d);
+    if(!o)return 0; /* Unknown or uncertified map: old path. */
+    if(SIZE_MAX/capacity<sizeof(BSlot))b_fail("allocation overflow");
+    BSlot *entries=calloc(capacity,sizeof(*entries));
+    if(!entries)b_fail("out of memory");
+    BD fresh={capacity,d->count,entries};
+    for(uint32_t i=0;i<d->cap;i++)if(d->entries[i].hash)
+        *b_find(&fresh,d->entries[i].key,d->entries[i].hash)=d->entries[i];
+    BSlot *retired=o->owned;
+    if(retired && retired!=d->entries)b_fail("invalid private map owner");
+#ifdef LF_ARENA_STATS
+    uint64_t before=retired?(uint64_t)d->cap*sizeof(BSlot):0;
+    uint64_t now=(uint64_t)capacity*sizeof(BSlot);
+    o->bytes_allocated+=now; o->bytes_released+=before;
+    if(before+now>o->peak_bytes)o->peak_bytes=before+now;
+#endif
+    *d=fresh; o->owned=entries;
+    /* Never free a small arena-backed array, nor any copied key/value. */
+    free(retired); return 1;
+}
+static inline void b_private_map_drain(void) {
+    for(size_t j=0;j<256;j++){
+        LFPrivateMap *o=atomic_exchange_explicit(&lf_pm_heads[j],NULL,memory_order_acq_rel);
+        while(o){free(o->owned);o=o->next;}
+    }
+}
 BV *lf_map(void) { return box(b_map()); }
 void lf_put(BV *v, BV *k, BV *x) { b_put(*v, *k, *x); }
 BV *lf_at(BV *v, BV *k) { return box(b_at(*v, *k)); }

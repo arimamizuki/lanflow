@@ -95,9 +95,15 @@ static BBlock *b_blocks, *b_idle;
 static _Thread_local BBlock *b_heap;
 static inline void b_sock_drain(void);
 static inline void b_channel_drain(void);
+#ifdef LF_DIRECT_PRIVATE_MAPS
+static inline void b_private_map_drain(void);
+#endif
 static inline void b_finish(void) {
     b_sock_drain();
     b_channel_drain();
+#ifdef LF_DIRECT_PRIVATE_MAPS
+    b_private_map_drain();
+#endif
     b_idle=NULL;
     b_heap=NULL;
     while(b_blocks){ BBlock *p=b_blocks; b_blocks=p->prev; free(p); }
@@ -1067,6 +1073,9 @@ static inline BSlot *b_find(BD *d,BV key,uint32_t h){
     while(d->entries[i].hash&&(d->entries[i].hash!=h||b_cmp(d->entries[i].key,key)))i=(i+1)&(d->cap-1);
     return d->entries+i;
 }
+#ifdef LF_DIRECT_PRIVATE_MAPS
+static inline int b_private_map_grow(BD *d,uint32_t capacity);
+#endif
 static inline void b_put(BV obj,BV key,BV val){
     if(obj.kind==B_ARRAY){if(key.i<0||key.i>=obj.len)b_fail("array bound");obj.items[key.i]=val;return;}
     BD *d=obj.dict;
@@ -1081,9 +1090,14 @@ static inline void b_put(BV obj,BV key,BV val){
     }
 #endif
     if(capacity!=d->cap){
-        uint32_t old=d->cap; BSlot *entries=d->entries;
-        d->cap=capacity;d->entries=b_alloc(d->cap,sizeof(BSlot));
-        for(uint32_t i=0;i<old;i++)if(entries[i].hash)*b_find(d,entries[i].key,entries[i].hash)=entries[i];
+#ifdef LF_DIRECT_PRIVATE_MAPS
+        if(capacity < 2048u || !b_private_map_grow(d,capacity))
+#endif
+        {
+            uint32_t old=d->cap; BSlot *entries=d->entries;
+            d->cap=capacity;d->entries=b_alloc(d->cap,sizeof(BSlot));
+            for(uint32_t i=0;i<old;i++)if(entries[i].hash)*b_find(d,entries[i].key,entries[i].hash)=entries[i];
+        }
     }
     uint32_t h=b_hash(key);BSlot *s=b_find(d,key,h);
     if(!s->hash)d->count++;
