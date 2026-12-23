@@ -114,6 +114,13 @@ BV *lf_external_bytes(const unsigned char *data, int32_t n) {
 BV *lf_map(void) { return box(b_map()); }
 void lf_put(BV *v, BV *k, BV *x) { b_put(*v, *k, *x); }
 BV *lf_at(BV *v, BV *k) { return box(b_at(*v, *k)); }
+/* Non-retaining lookup. out is a caller-owned BV slot, never an internal
+   hash-table slot. Snapshot before writing, including if out aliases an input.
+   It owns no heap data: the copied descriptor follows the ordinary BV rules. */
+void lf_map_read_into(const BV *map, const BV *key, BV *out) {
+    BV value = b_at(*map, *key);
+    *out = value;
+}
 int32_t lf_map_contains_word(BV *x, BV *k) { return b_map_contains(*x, *k).i; }
 int32_t lf_map_contains_i32_word(BV *x, int32_t k) { return b_map_contains(*x, bi(k)).i; }
 BV *lf_map_contains(BV *x, BV *k) { return box(bb(lf_map_contains_word(x,k))); }
