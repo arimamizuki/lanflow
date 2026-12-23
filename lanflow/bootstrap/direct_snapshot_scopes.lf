@@ -1,0 +1,53 @@
+record Leaf { x: Int32 }
+record Pair { v: Leaf }
+
+fn readInt(x: &Int32) -> Int32 { return *x }
+fn identity(x: Pair) -> Pair { return x }
+
+// A caller may keep a projected subrecord: it belongs to the immutable
+// payload, not to the local array-element descriptor.
+fn nested(input: Array<Pair>) -> Leaf {
+    var xs = input
+    if len(xs) > 0 {
+        let p = xs[0]
+        xs[0] = Pair { v: Leaf { x: 90 } }
+        return p.v
+    }
+    return Leaf { x: 0 }
+}
+fn iterations(input: Array<Pair>) -> Int32 {
+    var xs = input
+    var total = 0
+    var zero = 0
+    for i in 0..4 {
+        let p = xs[0]
+        xs[0] = Pair { v: Leaf { x: i + 1 } }
+        total = total + p.v.x + readInt(&zero)
+    }
+    return total
+}
+// The descriptor itself crosses the call/return boundary.
+fn passed(xs: Array<Pair>) -> Pair {
+    let whole = xs[0]
+    return identity(whole)
+}
+fn borrowed(xs: Array<Pair>) -> Int32 {
+    let whole = xs[0]
+    return readInt(&whole.v.x)
+}
+fn captured(xs: Array<Pair>) -> Fn<Int32> {
+    let whole = xs[0]
+    return fn() -> Int32 { return whole.v.x }
+}
+fn main() -> Int32 {
+    var xs = [Pair { v: Leaf { x: 36 } }]
+    if borrowed(xs) != 36 { return 3 }
+    let old = passed(xs)
+    let f = captured(xs)
+    let leaf = nested(xs)
+    xs[0] = Pair { v: Leaf { x: 36 } }
+    if iterations(xs) != 42 { return 1 }
+    if old.v.x != 36 || f() != 36 || leaf.x != 36 { return 2 }
+    print(42)
+    return 0
+}

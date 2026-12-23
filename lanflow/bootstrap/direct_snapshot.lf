@@ -4,6 +4,11 @@ fn copyFrom(xs: Array<Point>, i: Int32) -> Point {
     let old = xs[i]
     return old
 }
+// An unknown caller's array must retain its ordinary BV layout and local slot.
+fn projectBoxed(xs: Array<Point>, i: Int32) -> Int32 {
+    let p = xs[i]
+    return p.x+p.y
+}
 fn project() -> Int32 {
     var xs = [Point { x: 12, y: 30 }]
     let p = xs[0]
@@ -22,6 +27,7 @@ fn fromLoop() -> Point {
 }
 fn main() -> Int32 {
     var items = [Point { x: 42, y: 9 }]
+    if projectBoxed(items,0) != 51 { return 4 }
     let old = copyFrom(items,0)
     items[0] = Point { x: 0, y: 0 }
     if old.x != 42 || project() != 42 { return 1 }

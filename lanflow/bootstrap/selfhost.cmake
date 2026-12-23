@@ -142,10 +142,25 @@ if(DIRECT_LLVM)
   emit_stdlib(stage1 errors errors)
   run("${LL_CLANG}" -O2 -emit-llvm -c "${OUT}/stdlib.ll" -o "${OUT}/stdlib.bc")
   run("${LL_CLANG}" -O2 -emit-llvm -c "${OUT}/errors.ll" -o "${OUT}/errors.bc")
-  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} -c -DLF_STDLIB -DLF_STDLIB_MESSAGES
+  set(runtime_flags -std=c11 -Wall -Werror -O2 ${threads} -c -DLF_STDLIB -DLF_STDLIB_MESSAGES
       -Xclang -mlink-bitcode-file -Xclang "${OUT}/stdlib.bc"
-      -Xclang -mlink-bitcode-file -Xclang "${OUT}/errors.bc"
-      "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.o")
+      -Xclang -mlink-bitcode-file -Xclang "${OUT}/errors.bc")
+  run("${LL_CLANG}" ${runtime_flags} "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.o")
+  # Only explicit, certified pipeline plans link this host.
+  set(plan_flags -std=c11 -Wall -Werror -O2 ${threads} -c)
+  run("${LL_CLANG}" ${plan_flags} "${src}/experimental/plan_runtime.c" -o "${OUT}/plan_runtime.o")
+  # Optional sidecar for the native driver's explicitly requested full LTO.
+  # Keep the default runtime and platform ABI exactly as before.
+  file(REMOVE "${OUT}/runtime-lto-toolchain.txt" "${OUT}/llvm_runtime.bc" "${OUT}/plan_runtime.bc")
+  if(LTO_RUNTIME)
+    run("${LL_CLANG}" ${plan_flags} -emit-llvm "${src}/experimental/plan_runtime.c" -o "${OUT}/plan_runtime.bc")
+    run("${LL_CLANG}" ${runtime_flags} -emit-llvm "${src}/llvm_runtime.c" -o "${OUT}/llvm_runtime.bc")
+    execute_process(COMMAND "${LL_CLANG}" -dumpmachine OUTPUT_VARIABLE rt_target
+      OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${LL_CLANG}" -dumpversion OUTPUT_VARIABLE rt_version
+      OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    file(WRITE "${OUT}/runtime-lto-toolchain.txt" "${rt_target}\n${rt_version}\n")
+  endif()
   execute_process(COMMAND "${OUT}/stage1${ext}" "${src}/verify_ssa.lf" --emit-llvm
     OUTPUT_FILE "${OUT}/verify-ssa.ll" RESULT_VARIABLE rc TIMEOUT 90)
   if(NOT rc STREQUAL "0")
@@ -166,8 +181,15 @@ if(DIRECT_LLVM)
   endif()
   verify_direct(stdlib)
   verify_direct(errors)
+  # Standalone against the same C implementation, with deterministic wait hooks.
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads} "${src}/runtime_spsc_test.c" -o "${OUT}/private-spsc${ext}")
+  run("${OUT}/private-spsc${ext}")
+  # Developer-only domain gate: never included in the ordinary executable.
+  run("${LL_CLANG}" -std=c11 -Wall -Werror -O2 ${threads}
+      "${src}/experimental/runtime_step_domain_test.c" -o "${OUT}/step-domain-test${ext}")
+  run("${OUT}/step-domain-test${ext}")
   foreach(level IN ITEMS 0 3)
-    foreach(probe IN ITEMS text error policy)
+    foreach(probe IN ITEMS text error policy channel_notify channel_locking)
       run("${LL_CLANG}" -std=c11 -Wall -Werror "-O${level}" ${threads}
           "${src}/runtime_${probe}_compare.c" "${OUT}/llvm_runtime.o" -o "${OUT}/${probe}-${level}${ext}")
       run("${OUT}/${probe}-${level}${ext}")
@@ -290,8 +312,9 @@ if(DIRECT_LLVM)
   endif()
   verify_direct(tasks)
   file(READ "${OUT}/tasks.ll" task_ir)
-  foreach(pattern IN ITEMS "define i32 @g_[0-9]+_keep" "define ptr @g_[0-9]+_keep"
-                           "define ptr @lift" "call ptr @lf_launch" "call void @lf_parallel")
+  foreach(pattern IN ITEMS "define internal i32 @g_[0-9]+_keep" "define internal ptr @g_[0-9]+_keep"
+                           "define internal i32 @lf[0-9]+" "define internal ptr @lift"
+                           "define i32 @main" "call ptr @lf_launch" "call void @lf_parallel")
     if(NOT task_ir MATCHES "${pattern}")
       message(FATAL_ERROR "Missing task IR: ${pattern}")
     endif()
@@ -370,7 +393,7 @@ if(DIRECT_LLVM)
       message(FATAL_ERROR "Features check failed at O${level}: ${rc} / ${actual}")
     endif()
   endforeach()
-  foreach(probe IN ITEMS regressions rendezvous shutdown nested snapshot)
+  foreach(probe IN ITEMS regressions rendezvous channel_waits channel_locking shutdown nested snapshot guard_flow constructor_slots)
     execute_process(COMMAND "${OUT}/stage3${ext}" "${src}/direct_${probe}.lf" --emit-llvm
       OUTPUT_FILE "${OUT}/${probe}.ll" RESULT_VARIABLE rc TIMEOUT 30)
     if(NOT rc STREQUAL "0")
@@ -419,6 +442,13 @@ if(DIRECT_LLVM)
   file(WRITE "${OUT}/clang-path.txt" "${LL_CLANG}")
   file(WRITE "${OUT}/cmake-path.txt" "${CMAKE_COMMAND}")
   run("${native}" check "${OUT}/tests/demo.lf")
+  if(LTO_RUNTIME)
+    execute_process(COMMAND "${native}" "${src}/direct_scalar_float.lf" run --opt 3 --lto
+      OUTPUT_VARIABLE out RESULT_VARIABLE rc OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 90)
+    if(NOT rc STREQUAL "0" OR NOT out STREQUAL "4000000000\n4.25\n42")
+      message(FATAL_ERROR "LTO runtime roundtrip failed: ${rc}, ${out}")
+    endif()
+  endif()
   run("${native}" "${OUT}/tests/demo.lf" build -o "${OUT}/tests/driver-demo${ext}" --verbose)
   execute_process(COMMAND "${OUT}/tests/driver-demo${ext}" OUTPUT_VARIABLE output
     RESULT_VARIABLE rc OUTPUT_STRIP_TRAILING_WHITESPACE TIMEOUT 15)

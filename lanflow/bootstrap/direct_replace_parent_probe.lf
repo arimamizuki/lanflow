@@ -1,0 +1,14 @@
+// Diagnostic, not a cross-backend semantic oracle (see RECORD_UPDATE_ORDER.md).
+record Row { x:Int32, sibling:Int32 }
+fn replacement(rows:Array<Row>) -> Int32 {
+    var shared = rows
+    shared[0] = Row{x:90,sibling:91}
+    return 42
+}
+fn main() -> Int32 {
+    var rows = [Row{x:1,sibling:2}]
+    rows[0].x = replacement(rows)
+    print(rows[0].x)
+    print(rows[0].sibling)
+    return 0
+}

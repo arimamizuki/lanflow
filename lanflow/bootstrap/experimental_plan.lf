@@ -1,0 +1,19 @@
+stage gen(outq: Channel<Int32>) capacity 4 effects {concurrency} {
+    for i in 0..17 { send(outq,i+1) }
+    close(outq)
+}
+stage relay(a: Channel<Int32>, b: Channel<Int32>) capacity 3 effects {concurrency} {
+    for i in 0..17 { let x = recv(a) send(b,x*3+1) }
+}
+stage finish(q: Channel<Int32>, answer: Atomic<Int32>) capacity 2 effects {concurrency} {
+    var acc: Int32 = 0
+    for i in 0..17 { let x: Int32 = recv(q) acc = acc+x }
+    atomic_store(answer,acc)
+}
+pipeline stream { gen -> relay
+                  relay -> finish }
+fn main() -> Int32 effects {concurrency} {
+    let result = atomic(0)
+    stream(result)
+    return atomic_load(result)
+}

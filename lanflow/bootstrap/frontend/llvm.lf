@@ -79,9 +79,23 @@ fn llFloatConst(word: Text) -> Text {
     }
     return word + ".0"
 }
+// A module owns its immutable literal descriptors. A BV is at least 16 bytes
+// with kind/len at 0/4 and the pointer at 8 (llvm_runtime.c validates this ABI).
+// The spare word keeps a full 16 bytes readable even on a 32-bit pointer target;
+// typed pointer initializers preserve relocation and native byte order.
+fn llConstLine(g: LL, code: Text) -> Unit {
+    let id = number(g.c,"ll.globals")+1
+    var lines = g.lines
+    lines[-id] = code
+    mark(g.c,"ll.globals",id)
+}
+fn llConstObject(g: LL, sym: Text, kind: Int32, size: Int32, data: Text) -> Unit {
+    llConstLine(g,sym+" = private constant { i32, i32, ptr, i32 } { i32 "+int_to_text(kind)+", i32 "+int_to_text(size)+", ptr "+data+", i32 0 }, align 8")
+}
 fn llString(g: LL, word: Text) -> Text {
     mark(g.c,"ll.runtime",1)
     let c = g.c
+    if number(c,"ll.core") != 0 && number(c,"ll.messages") == 0 { return reject(c,"stdlib: unexpected literal in leaf module") }
     let key = "ll.literal:"+word
     if fact(c,key) == "" {
         let digits = "0123456789ABCDEF"
@@ -111,13 +125,12 @@ fn llString(g: LL, word: Text) -> Text {
         body = body + text_slice(word,begin,i)
         let id = number(c,"ll.globals")+1
         let symbol = "@str"+int_to_text(id)
-        var lines = g.lines
-        lines[-id] = symbol+" = private constant ["+int_to_text(size)+" x i8] c\""+body+"\\00\""
-        mark(c,"ll.globals",id)
-        save(c,key,symbol)
-        save(c,key+":len",int_to_text(size-1))
+        llConstLine(g,symbol+" = private constant ["+int_to_text(size)+" x i8] c\""+body+"\\00\"")
+        let value = symbol+".bv"
+        llConstObject(g,value,2,size-1,symbol)
+        save(c,key,value)
     }
-    return llReg(g,"call ptr @lf_text(ptr "+fact(c,key)+", i32 "+fact(c,key+":len")+")")
+    return fact(c,key)
 }
 // Keep ordinary locals in SSA. Address-taken bindings need stable storage.
 fn llCell(g: LL, name: Text, id: Int32, ty: Text, val: Text) -> Unit {
@@ -214,6 +227,48 @@ fn llArrayPrefix(c: Checker, first: Int32, count: Int32) -> Int32 {
     }
     return width
 }
+// Only constructor slots may use this path: the compiler chose the field or
+// element number from the new group's own shape. Never use for dynamic writes.
+fn llInitLiteralSlot(g: LL, group: Text, index: Text, item: Int32) -> Unit {
+    let value = llExpr(g,item)
+    llInitValueSlot(g,group,index,concrete(g.work,item),value)
+}
+// A materialized value has the same freshly allocated BV layout as a literal.
+fn llInitValueSlot(g: LL, group: Text, index: Text, lf: Text, value: Text) -> Unit {
+    var ty = llType(g.c,lf)
+    var code = ""
+    if lf == "Int32" { code = "0" }
+    else if lf == "Bool" { code = "1" }
+    else if lf == "Float64" { code = "12" }
+    else if lf == "UInt64" { code = "18" }
+    else if unsignedType(lf) { code = "16" }
+    if code == "" {
+        let boxed = llBoxAs(g,lf,value)
+        mark(g.c,"ll.fresh.copy",1)
+        llLine(g,"  call void @lf_fresh_copy(ptr "+group+", i32 "+index+", ptr "+boxed+")")
+        return
+    }
+    var word = value
+    if ty == "i1" || ty == "i8" || ty == "i16" {
+        word = llReg(g,"zext "+ty+" "+value+" to i32")
+        ty = "i32"
+    }
+    mark(g.c,"ll.fresh.init:"+ty,1)
+    llLine(g,"  call void @lf_fresh_"+ty+"(ptr "+group+", i32 "+index+", i32 "+code+", "+ty+" "+word+")")
+}
+fn llFreshInitializer(g: LL, ty: Text) -> Unit {
+    if number(g.c,"ll.fresh.init:"+ty) == 0 { return }
+    llLine(g,"define private void @lf_fresh_"+ty+"(ptr %g, i32 %index, i32 %kind, "+ty+" %value) {")
+    llLine(g,"  %ip = getelementptr %BV, ptr %g, i32 0, i32 2")
+    llLine(g,"  %items = load ptr, ptr %ip")
+    llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %index")
+    llLine(g,"  store i32 %kind, ptr %slot")
+    llLine(g,"  %len = getelementptr %BV, ptr %slot, i32 0, i32 1")
+    llLine(g,"  store i32 0, ptr %len")
+    llLine(g,"  %payload = getelementptr %BV, ptr %slot, i32 0, i32 2")
+    llLine(g,"  store "+ty+" %value, ptr %payload")
+    llLine(g,"  ret void }")
+}
 fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
     mark(g.c,"ll.runtime",1)
     let c = g.c
@@ -245,8 +300,7 @@ fn llAggregate(g: LL, n: Int32, kind: Text) -> Text {
             index = llField(g,n,tag(c,item))
             item = child(c,item,1)
         }
-        let value = llArgument(g,item)
-        llLine(g,"  call void @lf_init(ptr "+group+", i32 "+index+", ptr "+value+")")
+        llInitLiteralSlot(g,group,index,item)
     }
     if width < count {
         mark(c,"ll.repeat",1)
@@ -272,6 +326,21 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
         let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
         return llReg(g,"load i32, ptr "+lp)
     }
+    // These predicates return a native word; no heap BV is needed to transport Bool.
+    if name == "text_contains" || name == "map_contains" {
+        let obj = llExpr(g,child(c,args,0))
+        let key = child(c,args,1)
+        var target = name + "_word"
+        var arg = ""
+        if name == "map_contains" && concrete(g.work,key) == "Int32" {
+            target = "map_contains_i32_word"
+            arg = "i32 " + llExpr(g,key)
+        } else {
+            arg = "ptr " + llArgument(g,key)
+        }
+        let bit = llReg(g,"call i32 @lf_"+target+"(ptr "+obj+", "+arg+")")
+        return llReg(g,"icmp ne i32 "+bit+", 0")
+    }
     if name == "len" {
         let arg0 = child(c,args,0)
         let obj = llExpr(g,arg0)
@@ -281,13 +350,35 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
             let cp = llReg(g,"getelementptr i8, ptr "+dict+", i64 4")
             return llReg(g,"load i32, ptr "+cp)
         }
+        if n == number(c,"ll.range.bound.expr") { mark(c,"ll.range.bound.size",llArraySize(c,arg0)) }
         let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
         return llReg(g,"load i32, ptr "+lp)
     }
     if name == "text_byte_at" || name == "bytes_at" {
         let obj = llExpr(g,child(c,args,0))
         let idx = llExpr(g,child(c,args,1))
+        if n == number(c,"ll.window.fast") {
+            let ip = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 2")
+            let data = llReg(g,"load ptr, ptr "+ip)
+            let bp = llReg(g,"getelementptr i8, ptr "+data+", i32 "+idx)
+            let byte = llReg(g,"load i8, ptr "+bp)
+            return llReg(g,"zext i8 "+byte+" to i32")
+        }
         return llReg(g,"call i32 @lf_byte_at(ptr "+obj+", i32 "+idx+")")
+    }
+    // The queue copies its BV payload by value. Do not allocate a transient
+    // wrapper for a statically known Int32 on either side of that copy.
+    if name == "send" && concrete(g.work,child(c,args,1)) == "Int32" {
+        let q = llExpr(g,child(c,args,0))
+        let item = llExpr(g,child(c,args,1))
+        var target = "lf_send_i32_word"
+        if number(c,"usesCatch") != 0 { target = "lf_try_send_i32_word" }
+        llLine(g,"  call void @"+target+"(ptr "+q+", i32 "+item+")")
+        return ""
+    }
+    if name == "recv" && concrete(g.work,n) == "Int32" {
+        let q = llExpr(g,child(c,args,0))
+        return llReg(g,"call i32 @lf_recv_i32_word(ptr "+q+")")
     }
     if name == "bytes_slice" {
         let obj = llExpr(g,child(c,args,0))
@@ -306,7 +397,6 @@ fn llBuiltin(g: LL, n: Int32, name: Text, args: Int32) -> Text {
     var target = name
     if name == "unwrap" && number(c,"usesCatch") != 0 { target = "try_unwrap" }
     if name == "send" && number(c,"usesCatch") != 0 { target = "try_send" }
-    if name == "recv" && concrete(g.work,n) == "Int32" { target = "recv_i32" }
     if name == "unwrap" && baseType(concrete(g.work,child(c,args,0))) == "Result" {
         target = target + "_result"
     }
@@ -327,7 +417,91 @@ fn llByteAccess(g: LL) -> Unit {
     llLine(g,"  %r = zext i8 %b to i32")
     llLine(g,"  ret i32 %r }")
 }
+// Construct two immutable record generations in one arena block. The inner
+// header is already a field of the outer payload; only its items need storage.
+// Neither old payload is mutated. One- or odd-depth paths keep lf_with, and
+// unexpected runtime shapes retain the original inner-then-outer checks.
+fn llCowPairIR(g: LL) -> Unit {
+    if number(g.c,"ll.cow.pair") == 0 { return }
+    llLine(g,"define private void @lf_copy_siblings(ptr %dst, ptr %src, i32 %n, i32 %i) {")
+    llLine(g,"  %ix = zext i32 %i to i64")
+    llLine(g,"  %nx = zext i32 %n to i64")
+    llLine(g,"  %pre = shl i64 %ix, 4")
+    llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %pre, i1 false)")
+    llLine(g,"  %next = add i64 %ix, 1")
+    llLine(g,"  %after = sub i64 %nx, %next")
+    llLine(g,"  %bytes = shl i64 %after, 4")
+    llLine(g,"  %ds = getelementptr %BV, ptr %dst, i64 %next")
+    llLine(g,"  %ss = getelementptr %BV, ptr %src, i64 %next")
+    llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %ds, ptr %ss, i64 %bytes, i1 false)")
+    llLine(g,"  ret void }")
+    llLine(g,"define private ptr @lf_with_pair(ptr %outer, i32 %n, i32 %i, ptr %inner, i32 %m, i32 %j, ptr %x) {")
+    llLine(g,"  %olp = getelementptr %BV, ptr %outer, i32 0, i32 1")
+    llLine(g,"  %ilp = getelementptr %BV, ptr %inner, i32 0, i32 1")
+    llLine(g,"  %ol = load i32, ptr %olp")
+    llLine(g,"  %il = load i32, ptr %ilp")
+    llLine(g,"  %oc = icmp eq i32 %ol, %n")
+    llLine(g,"  %ic = icmp eq i32 %il, %m")
+    llLine(g,"  %shape = and i1 %oc, %ic")
+    llLine(g,"  %oi = icmp ult i32 %i, %n")
+    llLine(g,"  %ij = icmp ult i32 %j, %m")
+    llLine(g,"  %indices = and i1 %oi, %ij")
+    llLine(g,"  %ok = and i1 %shape, %indices")
+    llLine(g,"  br i1 %ok, label %pair, label %fallback")
+    llLine(g,"fallback: %old1 = call ptr @lf_with(ptr %inner, i32 %j, ptr %x)")
+    llLine(g,"  %old2 = call ptr @lf_with(ptr %outer, i32 %i, ptr %old1)")
+    llLine(g,"  ret ptr %old2")
+    llLine(g,"pair: %n64 = zext i32 %n to i64")
+    llLine(g,"  %m64 = zext i32 %m to i64")
+    llLine(g,"  %both = add i64 %n64, %m64")
+    llLine(g,"  %total = add i64 %both, 1")
+    llLine(g,"  %bytes = shl i64 %total, 4")
+    llLine(g,"  %new = call ptr @lf_alloc(i64 %bytes)")
+    llLine(g,"  %out = getelementptr %BV, ptr %new, i64 1")
+    llLine(g,"  %in = getelementptr %BV, ptr %out, i64 %n64")
+    llLine(g,"  %ih = getelementptr %BV, ptr %out, i32 %i")
+    llLine(g,"  %ohdr = load %BV, ptr %outer")
+    llLine(g,"  store %BV %ohdr, ptr %new")
+    llLine(g,"  %ihdr = load %BV, ptr %inner")
+    llLine(g,"  store %BV %ihdr, ptr %ih")
+    llLine(g,"  %osrcp = getelementptr %BV, ptr %outer, i32 0, i32 2")
+    llLine(g,"  %isrcp = getelementptr %BV, ptr %inner, i32 0, i32 2")
+    llLine(g,"  %osrc = load ptr, ptr %osrcp")
+    llLine(g,"  %isrc = load ptr, ptr %isrcp")
+    llLine(g,"  %op = getelementptr %BV, ptr %new, i32 0, i32 2")
+    llLine(g,"  %ip = getelementptr %BV, ptr %ih, i32 0, i32 2")
+    llLine(g,"  store ptr %out, ptr %op")
+    llLine(g,"  store ptr %in, ptr %ip")
+    llLine(g,"  call void @lf_copy_siblings(ptr %out, ptr %osrc, i32 %n, i32 %i)")
+    llLine(g,"  call void @lf_copy_siblings(ptr %in, ptr %isrc, i32 %m, i32 %j)")
+    llLine(g,"  %dst = getelementptr %BV, ptr %in, i32 %j")
+    llLine(g,"  %leaf = load %BV, ptr %x")
+    llLine(g,"  store %BV %leaf, ptr %dst")
+    llLine(g,"  ret ptr %new }")
+}
 fn llRuntimeIR(g: LL) -> Unit {
+    llSoaInitializer(g,"i1")
+    llSoaInitializer(g,"i8")
+    llSoaInitializer(g,"i16")
+    llSoaInitializer(g,"i32")
+    llSoaInitializer(g,"i64")
+    llSoaInitializer(g,"double")
+
+    llCowPairIR(g)
+    llFreshInitializer(g,"i32")
+    llFreshInitializer(g,"i64")
+    llFreshInitializer(g,"double")
+    if number(g.c,"ll.fresh.copy") != 0 {
+        // Only a new literal or materialized row of compiler-known arity.
+        // Preserve the BV shallow copy, including the original backing pointer.
+        llLine(g,"define private void @lf_fresh_copy(ptr %g, i32 %index, ptr %x) {")
+        llLine(g,"  %ip = getelementptr %BV, ptr %g, i32 0, i32 2")
+        llLine(g,"  %items = load ptr, ptr %ip")
+        llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %index")
+        llLine(g,"  %val = load %BV, ptr %x")
+        llLine(g,"  store %BV %val, ptr %slot")
+        llLine(g,"  ret void }")
+    }
     llLine(g,"declare ptr @lf_alloc(i64)")
     llLine(g,"declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)")
     llLine(g,"@err_none = private constant [22 x i8] c\"unwrap called on none\\00\"")
@@ -384,10 +558,16 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  %v = getelementptr %BV, ptr %p, i32 0, i32 2")
     llLine(g,"  store ptr %s, ptr %v")
     llLine(g,"  ret ptr %p }")
-    llLine(g,"define private ptr @lf_group(i32 %k, i32 %n) { %p = call ptr @lf_alloc(i64 16)")
+    // Header and fixed-size slots share the invocation arena lifetime. Keep
+    // a distinct address inside the allocation even for an empty group.
+    llLine(g,"define private ptr @lf_group(i32 %k, i32 %n) {")
     llLine(g,"  %n64 = zext i32 %n to i64")
     llLine(g,"  %bytes = shl i64 %n64, 4")
-    llLine(g,"  %items = call ptr @lf_alloc(i64 %bytes)")
+    llLine(g,"  %total = add i64 %bytes, 16")
+    llLine(g,"  %empty = icmp eq i32 %n, 0")
+    llLine(g,"  %size = select i1 %empty, i64 17, i64 %total")
+    llLine(g,"  %p = call ptr @lf_alloc(i64 %size)")
+    llLine(g,"  %items = getelementptr %BV, ptr %p, i32 1")
     llLine(g,"  store i32 %k, ptr %p")
     llLine(g,"  %l = getelementptr %BV, ptr %p, i32 0, i32 1")
     llLine(g,"  store i32 %n, ptr %l")
@@ -416,13 +596,22 @@ fn llRuntimeIR(g: LL) -> Unit {
     llLine(g,"  ret void }")
     if number(g.c,"ll.repeat") != 0 {
         llLine(g,"define private void @lf_repeat_items(ptr %v, i32 %width, i32 %n) {")
-        llLine(g,"entry: br label %copy")
-        llLine(g,"copy: %i = phi i32 [ %width, %entry ], [ %next, %copy ]")
-        llLine(g,"  %from = sub i32 %i, %width")
-        llLine(g,"  %src = call ptr @lf_field(ptr %v, i32 %from)")
-        llLine(g,"  call void @lf_init(ptr %v, i32 %i, ptr %src)")
-        llLine(g,"  %next = add i32 %i, 1")
-        llLine(g,"  %more = icmp ult i32 %next, %n")
+        // llArrayPrefix proved 0 < width < count and initialized the period.
+        // Copy only from the completed prefix, at most its length each time.
+        llLine(g,"entry: %ip = getelementptr %BV, ptr %v, i32 0, i32 2")
+        llLine(g,"  %items = load ptr, ptr %ip")
+        llLine(g,"  %total = zext i32 %n to i64")
+        llLine(g,"  %first = zext i32 %width to i64")
+        llLine(g,"  br label %copy")
+        llLine(g,"copy: %used = phi i64 [ %first, %entry ], [ %next, %copy ]")
+        llLine(g,"  %remaining = sub i64 %total, %used")
+        llLine(g,"  %short = icmp ult i64 %remaining, %used")
+        llLine(g,"  %take = select i1 %short, i64 %remaining, i64 %used")
+        llLine(g,"  %dst = getelementptr %BV, ptr %items, i64 %used")
+        llLine(g,"  %bytes = shl i64 %take, 4")
+        llLine(g,"  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %items, i64 %bytes, i1 false)")
+        llLine(g,"  %next = add i64 %used, %take")
+        llLine(g,"  %more = icmp ult i64 %next, %total")
         llLine(g,"  br i1 %more, label %copy, label %done")
         llLine(g,"done: ret void }")
     }
@@ -524,10 +713,12 @@ fn llDeclarations(g: LL) -> Unit {
     llRuntimeIR(g)
     llLine(g,"declare void @lf_start(i32, ptr)")
     llLine(g,"declare void @lf_finish()")
-    llLine(g,"declare ptr @lf_program_args()")
+    // Address of a static BV, not a read of the BV or a promise about its contents.
+    llLine(g,"declare ptr @lf_program_args() nounwind willreturn memory(none)")
     llLine(g,"declare ptr @lf_concat(ptr, ptr)")
     llLine(g,"declare i32 @lf_compare(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_contains(ptr, ptr)")
+    llLine(g,"declare i32 @lf_text_contains_word(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_slice(ptr, ptr, ptr)")
     llLine(g,"declare ptr @lf_text_split(ptr, ptr)")
     llLine(g,"declare ptr @lf_text_replace(ptr, ptr, ptr)")
@@ -542,6 +733,32 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  %items = load ptr, ptr %ip")
     llLine(g,"  %slot = getelementptr %BV, ptr %items, i32 %i")
     llLine(g,"  ret ptr %slot }")
+    // Reached only after an actual Array<Int32-indexed T> failed the unsigned
+    // comparison. b_at on an Array calls b_field, which exits on precisely
+    // that condition (array lengths are nonnegative signed Int32). Retain the
+    // old key boxing, allocator behavior, error message and exit code. Unlike
+    // this *typed failure edge*, lf_at itself can return and may touch memory.
+    llLine(g,"define private void @lf_array_oob(ptr %v, i32 %i) cold noinline noreturn {")
+    llLine(g,"  %key = call ptr @lf_int(i32 %i)")
+    llLine(g,"  %unused = call ptr @lf_at(ptr %v, ptr %key)")
+    llLine(g,"  unreachable }")
+    if number(g.c,"ll.soa.bounds") != 0 {
+        // Reuse lf_at's exact read failure (field-assignment also reads its
+        // parent before the RHS). Do not reinterpret a native lane as a BV.
+        llLine(g,"@lf.soa.empty = private constant %BV { i32 6, i32 0, i64 0 }")
+        llLine(g,"define private void @lf_soa_bounds(i32 %idx, i32 %count) {")
+        llLine(g,"  %ok = icmp ult i32 %idx, %count")
+        llLine(g,"  br i1 %ok, label %good, label %bad")
+        llLine(g,"bad: call void @lf_array_oob(ptr @lf.soa.empty, i32 %idx)")
+        llLine(g,"  unreachable")
+        llLine(g,"good: ret void }")
+        llLine(g,"define private void @lf_soa_write_bounds(i32 %idx, i32 %count) {")
+        llLine(g,"  %ok = icmp ult i32 %idx, %count")
+        llLine(g,"  br i1 %ok, label %good, label %bad")
+        llLine(g,"bad: %unused = call ptr @lf_array_write_slot(ptr @lf.soa.empty, i32 %idx)")
+        llLine(g,"  unreachable")
+        llLine(g,"good: ret void }")
+    }
     // Keep the runtime's precise failure and exit status on the cold path.
     // A successful scalar read can unbox the element without either allocation.
     llLine(g,"define private ptr @lf_array_slot(ptr %v, i32 %i) {")
@@ -549,16 +766,41 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"  %len = load i32, ptr %lp")
     llLine(g,"  %ok = icmp ult i32 %i, %len")
     llLine(g,"  br i1 %ok, label %good, label %bad")
+    llLine(g,"bad: call void @lf_array_oob(ptr %v, i32 %i)")
+    llLine(g,"  unreachable")
+    llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
+    llLine(g,"  ret ptr %slot }")
+    // The RHS has already been evaluated when this helper is entered. Writes
+    // use b_put's "array bound" diagnostic, distinct from the read diagnostic.
+    let widths = ["i32","i64","double"]
+    for f in 0..3 {
+        let width = widths[f]
+        llLine(g,"define private void @lf_write_"+width+"(ptr %dst, i32 %tag, "+width+" %x) {")
+        llLine(g,"  store %BV zeroinitializer, ptr %dst")
+        llLine(g,"  store i32 %tag, ptr %dst")
+        llLine(g,"  %p = getelementptr %BV, ptr %dst, i32 0, i32 2")
+        llLine(g,"  store "+width+" %x, ptr %p")
+        llLine(g,"  ret void }")
+    }
+    llLine(g,"define private ptr @lf_array_write_slot(ptr %v, i32 %i) {")
+    llLine(g,"  %lp = getelementptr %BV, ptr %v, i32 0, i32 1")
+    llLine(g,"  %len = load i32, ptr %lp")
+    llLine(g,"  %ok = icmp ult i32 %i, %len")
+    llLine(g,"  br i1 %ok, label %good, label %bad")
     llLine(g,"bad: %key = call ptr @lf_int(i32 %i)")
-    llLine(g,"  %error = call ptr @lf_at(ptr %v, ptr %key)")
-    llLine(g,"  ret ptr %error")
-    llLine(g,"good: %slot = call ptr @lf_field(ptr %v, i32 %i)")
+    // b_put fails before inspecting the value for an out-of-range array index.
+    // Pass an initialized BV (the key) rather than allocating a dummy value.
+    llLine(g,"  call void @lf_put(ptr %v, ptr %key, ptr %key)")
+    llLine(g,"  unreachable")
+    llLine(g,"good: %slot = call ptr @lf_proven_slot(ptr %v, i32 %i)")
     llLine(g,"  ret ptr %slot }")
     llLine(g,"define private ptr @lf_snapshot(ptr %src, ptr %dst) {")
     llLine(g,"  %v = load %BV, ptr %src")
     llLine(g,"  store %BV %v, ptr %dst")
     llLine(g,"  ret ptr %dst }")
     llLine(g,"declare ptr @lf_map_contains(ptr, ptr)")
+    llLine(g,"declare i32 @lf_map_contains_word(ptr, ptr)")
+    llLine(g,"declare i32 @lf_map_contains_i32_word(ptr, i32)")
     llLine(g,"declare ptr @lf_map_get(ptr, ptr)")
     llLine(g,"declare ptr @lf_index_ref(ptr, ptr, i32)")
     llLine(g,"declare ptr @lf_load(ptr)")
@@ -567,7 +809,8 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_try_unwrap(ptr)")
     llLine(g,"declare ptr @lf_unwrap_result(ptr)")
     llLine(g,"declare ptr @lf_try_unwrap_result(ptr)")
-    llLine(g,"declare i32 @lf_pending()")
+    // The runtime only tests its TLS error slot. Catch/restore and opaque calls may change it.
+    llLine(g,"declare i32 @lf_pending() nounwind willreturn memory(read)")
     llLine(g,"declare ptr @lf_catch()")
     llLine(g,"declare void @lf_restore_error(ptr)")
     llLine(g,"declare ptr @lf_closure(ptr, ptr)")
@@ -577,9 +820,13 @@ fn llDeclarations(g: LL) -> Unit {
     llLine(g,"declare ptr @lf_stage(ptr, ptr, i32, i32)")
     llLine(g,"declare void @lf_parallel(ptr, i32, i32, i32)")
     llLine(g,"declare ptr @lf_channel(ptr)")
+    llLine(g,"declare ptr @lf_channel_spsc_i32(ptr)")
     llLine(g,"declare ptr @lf_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_recv(ptr)")
     llLine(g,"declare ptr @lf_recv_i32(ptr)")
+    llLine(g,"declare void @lf_send_i32_word(ptr, i32)")
+    llLine(g,"declare void @lf_try_send_i32_word(ptr, i32)")
+    llLine(g,"declare i32 @lf_recv_i32_word(ptr)")
     llLine(g,"declare ptr @lf_try_send(ptr, ptr)")
     llLine(g,"declare ptr @lf_close(ptr)")
     llLine(g,"declare ptr @lf_select(ptr)")
@@ -628,35 +875,244 @@ fn llType(c: Checker, ty: Text) -> Text {
     }
     return reject(c, "direct LLVM: unsupported type " + ty)
 }
-// Fixed-size array literals with an immutable binding have a known length.
-// Only accept an exact decimal index. Never infer a bound from a prior read.
-fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
-    if tag(c,key) != "IntLiteral" { return false }
-    var size = 0
+// Only literals and aliases of immutable, fixed-size array values carry a
+// shape. No inference from a previous successful read, type name, or workload.
+fn llArraySize(c: Checker, obj: Int32) -> Int32 {
+    if tag(c,obj) == "ArrayLiteral" { return arity(c,child(c,obj,1)) }
     if tag(c,obj) == "NameExpr" {
         let id = number(c,"ll.name:"+atom(c,obj,1))
-        size = number(c,llKey(id)+"array.length")
-    } else if tag(c,obj) == "ArrayLiteral" {
-        size = arity(c,child(c,obj,1))
+        return number(c,llKey(id)+"array.length")
     }
-    if size <= 0 { return false }
-    let literal = atom(c,key,1)
-    let hi = size-1
-    var index = 0
+    return 0
+}
+// A signed Int32 decimal constant; reject anything we cannot represent
+// without wrapping. An unknown upper bound never licenses an unchecked GEP.
+fn llNatural(c: Checker, n: Int32) -> Int32 {
+    if tag(c,n) != "IntLiteral" { return -1 }
+    let literal = atom(c,n,1)
+    if text_len(literal) == 0 { return -1 }
+    var v = 0
     for i in 0..text_len(literal) {
-        let digit = text_byte_at(literal,i)-48
-        if digit < 0 || digit > 9 { return false }
-        if index > hi/10 || (index == hi/10 && digit > hi%10) { return false }
-        index = index*10+digit
+        let d = text_byte_at(literal,i)-48
+        if d < 0 || d > 9 || v > 214748364 || (v == 214748364 && d > 7) { return -1 }
+        v = v*10+d
     }
-    return text_len(literal) > 0
+    return v
+}
+fn llKnownSlot(c: Checker, obj: Int32, key: Int32) -> Bool {
+    let size = llArraySize(c,obj)
+    if size <= 0 { return false }
+    if tag(c,key) == "NameExpr" {
+        let id = number(c,"ll.name:"+atom(c,key,1))
+        let upper = number(c,llKey(id)+"range.end")
+        return upper > 0 && upper <= size
+    }
+    let value = llNatural(c,key)
+    return value >= 0 && value < size
+}
+// Only the representation proof in the constructor may mark a binding. Never
+// infer an unboxed layout from the source type or name alone; external Arrays
+// and aliases have the normal BV ABI even if their declared types match.
+fn llSoaItem(c: Checker, node: Int32) -> Int32 {
+    var n = node
+    while tag(c,n) == "FieldExpr" { n = child(c,n,1) }
+    if tag(c,n) == "IndexExpr" { return n }
+    return 0
+}
+fn llSoaOwner(c: Checker, node: Int32) -> Int32 {
+    let item = llSoaItem(c,node)
+    if item == 0 { return 0 }
+    let arr = child(c,item,1)
+    if tag(c,arr) != "NameExpr" { return 0 }
+    let id = number(c,"ll.name:"+atom(c,arr,1))
+    if number(c,llKey(id)+"soa.count") == 0 { return 0 }
+    return id
+}
+fn llLaneChild(path: Text, name: Text) -> Text {
+    if path == "" { return name }
+    return path+"."+name
+}
+fn llSoaPath(c: Checker, n: Int32, base: Int32) -> Text {
+    if n == base { return "" }
+    return llLaneChild(llSoaPath(c,child(c,n,1),base),atom(c,n,2))
+}
+fn llSoaCheck(g: LL, key: Text, idx: Text, writingRow: Bool) -> Unit {
+    mark(g.c,"ll.soa.bounds",1)
+    var fnName = "@lf_soa_bounds"
+    if writingRow { fnName = "@lf_soa_write_bounds" }
+    llLine(g,"  call void "+fnName+"(i32 "+idx+", i32 "+int_to_text(number(g.c,key+"soa.count"))+")")
+}
+fn llLaneLoad(g: LL, key: Text, path: Text, lang: Text, idx: Text) -> Text {
+    let lane = fact(g.c,key+"soa.base:"+path)
+    if lane == "" || fact(g.c,key+"soa.type:"+path) != lang { return reject(g.c,"direct LLVM: invalid local record column") }
+    let ty = llType(g.c,lang)
+    let p = llReg(g,"getelementptr "+ty+", ptr "+lane+", i32 "+idx)
+    return llReg(g,"load "+ty+", ptr "+p)
+}
+// Materialize a normal, independent value at an aggregate boundary. Every
+// nested descriptor points to fresh arena storage, never to the mutable lanes.
+fn llGatherRow(g: LL, key: Text, path: Text, lang: Text, idx: Text) -> Text {
+    let c = g.c
+    let decl = number(c,"record:"+baseType(lang))
+    if decl == 0 { return llLaneLoad(g,key,path,lang,idx) }
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    let size = arity(c,members)
+    let row = llReg(g,"call ptr @lf_record(i32 "+int_to_text(size)+")")
+    for i in 0..size {
+        let member = child(c,members,i)
+        let t = subst(typeAt(c,member,2),mapping)
+        let val = llGatherRow(g,key,llLaneChild(path,atom(c,member,1)),t,idx)
+        llInitValueSlot(g,row,int_to_text(i),t,val)
+    }
+    return row
+}
+fn llSoaAccess(g: LL, field: Int32, id: Int32, rhs: Int32) -> Text {
+    let c = g.c
+    let item = llSoaItem(c,field)
+    let path = llSoaPath(c,field,item)
+    let key = llKey(id)
+    let lang = concrete(g.work,field)
+    if c.trace { visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    llSoaCheck(g,key,idx,false)
+    if rhs == 0 { return llGatherRow(g,key,path,lang,idx) }
+    let lane = fact(c,key+"soa.base:"+path)
+    if lane == "" || fact(c,key+"soa.type:"+path) != lang { return reject(c,"direct LLVM: unproven column write") }
+    let value = llStored(g,lang,rhs)
+    let ty = llType(c,lang)
+    llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+idx+", "+ty+" "+value+")")
+    return ""
+}
+// Only exact checked literal trees bypass the ordinary RHS representation.
+// Scalar initializers need not be pure: they are still evaluated once, in
+// source order, before validation of the assignment index and before stores.
+fn llLaneExactLiteral(g: LL, n: Int32, lang: Text) -> Bool {
+    let c = g.c
+    if concrete(g.work,n) != lang { return false }
+    let decl = number(c,"record:"+baseType(lang))
+    if decl == 0 { return llSoaWidth(lang) > 0 }
+    if tag(c,n) != "RecordLiteral" { return false }
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var e = child(c,child(c,n,2),0)
+    while e != 0 {
+        let m = findItem(c,members,tag(c,e))
+        if m == 0 || !llLaneExactLiteral(g,child(c,e,1),subst(typeAt(c,m,2),mapping)) { return false }
+        e = sibling(c,e)
+    }
+    return true
+}
+fn llLaneEvalLiteral(g: LL, n: Int32, path: Text, vals: Map<Text,Text>) -> Unit {
+    let c = g.c
+    if tag(c,n) != "RecordLiteral" {
+        var v = vals
+        v[path] = llExpr(g,n)
+        return
+    }
+    if c.trace { visitSite(c,n) }
+    var e = child(c,child(c,n,2),0)
+    while e != 0 {
+        llLaneEvalLiteral(g,child(c,e,1),llLaneChild(path,tag(c,e)),vals)
+        e = sibling(c,e)
+    }
+}
+// Decompose boxed RHS values entirely before publishing any lane.
+fn llRowFields(g: LL, key: Text, path: Text, lang: Text, obj: Text, idx: Text, vals: Map<Text,Text>, commit: Bool) -> Unit {
+    let c = g.c
+    let decl = number(c,"record:"+baseType(lang))
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var v = vals
+    for i in 0..arity(c,members) {
+        let m = child(c,members,i)
+        let p = llLaneChild(path,atom(c,m,1))
+        let t = subst(typeAt(c,m,2),mapping)
+        let ty = llType(c,t)
+        var value = ""
+        if !commit { value = llReg(g,"call ptr @lf_field(ptr "+obj+", i32 "+int_to_text(i)+")") }
+        if ty == "ptr" { llRowFields(g,key,p,t,value,idx,vals,commit) }
+        else if !commit { v[p] = llUnbox(g,ty,value) }
+        else {
+            let lane = fact(c,key+"soa.base:"+p)
+            if lane == "" || t != fact(c,key+"soa.type:"+p) || !map_contains(v,p) { reject(c,"direct LLVM: incomplete row write") return }
+            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+idx+", "+ty+" "+v[p]+")")
+        }
+    }
+}
+fn llSoaRowWrite(g: LL, item: Int32, rhs: Int32, id: Int32) -> Unit {
+    let c = g.c
+    let key = llKey(id)
+    let lang = fact(c,key+"soa.row")
+    if lang == "" || concrete(g.work,item) != lang { reject(c,"direct LLVM: invalid column row") return }
+    if c.trace { visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    let literal = llLaneExactLiteral(g,rhs,lang)
+    var obj = ""
+    let vals = Map{"#":""}
+    if literal { llLaneEvalLiteral(g,rhs,"",vals) }
+    else { obj = llStored(g,lang,rhs) }
+    llSoaCheck(g,key,idx,true)
+    if !literal { llRowFields(g,key,"",lang,obj,idx,vals,false) }
+    llRowFields(g,key,"",lang,"",idx,vals,true)
+}
+fn llReadArraySlot(g: LL, obj: Int32, target: Text, key: Int32) -> Text {
+    let index = llExpr(g,key)
+    var slot = "@lf_array_slot"
+    if llKnownSlot(g.c,obj,key) { slot = "@lf_proven_slot" }
+    return llReg(g,"call ptr "+slot+"(ptr "+target+", i32 "+index+")")
+}
+// Identify *only* non-effectful scalar leaves: a[k] and a[k].field,
+// where a is an ordinary array binding and k is a literal or SSA binding.
+// These rules are deliberately local; never reuse across calls, statements,
+// short-circuit edges, dereferences or mutation of any kind.
+fn llScalarIndexLeaf(g: LL, n: Int32) -> Int32 {
+    let c = g.c
+    if llSoaOwner(c,n) != 0 { return 0 }
+    var idx = n
+    if tag(c,n) == "FieldExpr" { idx = child(c,n,1) }
+    if tag(c,idx) != "IndexExpr" { return 0 }
+    let obj = child(c,idx,1)
+    let key = child(c,idx,2)
+    if tag(c,obj) != "NameExpr" || baseType(concrete(g.work,obj)) != "Array" || needsCell(g.work,atom(c,obj,1)) { return 0 }
+    if tag(c,key) != "IntLiteral" && (tag(c,key) != "NameExpr" || needsCell(g.work,atom(c,key,1))) { return 0 }
+    if idx != n && number(c,"record:"+baseType(concrete(g.work,idx))) == 0 { return 0 }
+    let ty = llType(c,concrete(g.work,n))
+    if ty == "ptr" || ty == "void" { return 0 }
+    return idx
+}
+fn llScalarAtSlot(g: LL, n: Int32, idx: Int32, slot: Text) -> Text {
+    var item = slot
+    if n != idx {
+        let field = llField(g,idx,atom(g.c,n,2))
+        item = llReg(g,"call ptr @lf_field(ptr "+slot+", i32 "+field+")")
+    }
+    return llUnbox(g,llType(g.c,concrete(g.work,n)),item)
 }
 fn llBinary(g: LL, n: Int32) -> Text {
     let c = g.c
     let a = child(c,n,1)
     let op = atom(c,n,2)
     let b = child(c,n,3)
-    let left = llExpr(g,a)
+    var left = ""
+    var right = ""
+    if op != "&&" && op != "||" {
+        let lhs = llScalarIndexLeaf(g,a)
+        if lhs != 0 {
+            let rhs = llScalarIndexLeaf(g,b)
+            if rhs != 0 {
+                let obj = child(c,lhs,1)
+                let key = child(c,lhs,2)
+                let key2 = child(c,rhs,2)
+                if atom(c,obj,1) == atom(c,child(c,rhs,1),1) && tag(c,key) == tag(c,key2) && atom(c,key,1) == atom(c,key2,1) {
+                    let slot = llReadArraySlot(g,obj,llObject(g,obj),key)
+                    left = llScalarAtSlot(g,a,lhs,slot)
+                    right = llScalarAtSlot(g,b,rhs,slot)
+                }
+            }
+        }
+    }
+    if left == "" { left = llExpr(g,a) }
     if op == "&&" || op == "||" {
         let rhs = llId(c)
         let join = llId(c)
@@ -672,7 +1128,7 @@ fn llBinary(g: LL, n: Int32) -> Text {
         llStart(g,join)
         return llRead(c,join,tmp)
     }
-    let right = llExpr(g,b)
+    if right == "" { right = llExpr(g,b) }
     let lfA = concrete(g.work,a)
     let isUint = unsignedType(lfA)
     let ty = llType(c,lfA)
@@ -772,13 +1228,16 @@ fn llEntryValue(g: LL, source: Text, i: Int32, name: Text, ty: Text, lfTy: Text)
 fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     let c = g.c
     mark(c,"ll.runtime",1)
-    prepareCells(g.work,n)
+    prepareCellsFor(g.work,n,true)
     mark(c,"ll.lifted",1)
     let prevFnDefer = number(c,"ll.defer.fn")
     let deferBase = number(c,"ll.defer.top")
     mark(c,"ll.defer.fn",deferBase)
-    llLine(g,"define ptr "+symbol+"(ptr %env, ptr %args) {")
-    llStart(g,llId(c))
+    // Lifted callbacks cross the runtime boundary by address, never by linker name.
+    llLine(g,"define internal ptr "+symbol+"(ptr %env, ptr %args) {")
+    let entry = llId(c)
+    llStart(g,entry)
+    mark(c,"ll.snapshot.entry",number(c,llKey(entry)+"slot"))
     let kind = tag(c,n)
     var body = child(c,n,1)
     var params = 0
@@ -820,6 +1279,7 @@ fn llLift(g: LL, n: Int32, symbol: Text) -> Unit {
     llLine(g,"}")
     mark(c,"ll.defer.fn",prevFnDefer)
     mark(c,"ll.lifted",0)
+    mark(c,"ll.snapshot.entry",0)
 }
 fn llInvoke(g: LL, n: Int32, fnValue: Text, delayed: Bool, receiver: Text) -> Text {
     let c = g.c
@@ -849,6 +1309,19 @@ fn llVariant(g: LL, callee: Int32, args: Int32) -> Text {
     let variant = fieldIndex(c,child(c,decl,2),atom(c,callee,2))
     var count = 0
     if args != 0 { count = arity(c,args) }
+    if count == 0 {
+        if number(c,"ll.core") != 0 && number(c,"ll.messages") == 0 { return reject(c,"stdlib: unexpected literal in leaf module") }
+        // No payload means there is no mutable source-level field. Borrowed
+        // bindings have their own cell; assignment replaces the cell value.
+        let sym = "@lf.enum."+int_to_text(decl)+"."+int_to_text(variant)
+        if number(c,sym) == 0 {
+            let data = sym+".code"
+            llConstLine(g,data+" = private constant { i32, i32, i32, i32 } { i32 0, i32 0, i32 "+int_to_text(variant)+", i32 0 }, align 8")
+            llConstObject(g,sym,4,1,data)
+            mark(c,sym,1)
+        }
+        return sym
+    }
     let obj = llReg(g,"call ptr @lf_record(i32 "+int_to_text(count+1)+")")
     let code = llBox(g,"i32",int_to_text(variant))
     llLine(g,"  call void @lf_init(ptr "+obj+", i32 0, ptr "+code+")")
@@ -944,6 +1417,31 @@ fn llResultValue(g: LL, n: Int32, arg: Int32) -> Text {
     let payload = llReg(g,"call ptr @lf_unwrap(ptr "+res+")")
     return llUnbox(g,llType(c,concrete(g.work,n)),payload)
 }
+// A guard already has two destinations. Wire lazy operators directly into
+// them rather than materializing their value and branching on its phi.
+// Leaf expressions retain normal evaluation, diagnostics and error propagation.
+fn llGuard(g: LL, n: Int32, yes: Int32, no: Int32) -> Unit {
+    let c = g.c
+    let kind = tag(c,n)
+    if kind == "UnaryExpr" && atom(c,n,1) == "!" {
+        if c.trace { visitSite(c,n) }
+        llGuard(g,child(c,n,2),no,yes)
+        return
+    }
+    if kind == "BinaryExpr" {
+        let op = atom(c,n,2)
+        if op == "&&" || op == "||" {
+            if c.trace { visitSite(c,n) }
+            let rhs = llId(c)
+            if op == "&&" { llGuard(g,child(c,n,1),rhs,no) }
+            else { llGuard(g,child(c,n,1),yes,rhs) }
+            llStart(g,rhs)
+            llGuard(g,child(c,n,3),yes,no)
+            return
+        }
+    }
+    llBranch(g,llExpr(g,n),yes,no)
+}
 fn llExpr(g: LL, n: Int32) -> Text {
     if g.c.trace { visitSite(g.c,n) }
     let v = llValue(g,n)
@@ -952,8 +1450,95 @@ fn llExpr(g: LL, n: Int32) -> Text {
 }
 
 
+// A graph edge has one assigned endpoint at each end, but a channel parameter
+// may still escape or be used in both directions. Deny every use of its name
+// except a direct typed builtin in the stage thread. Scanning raw atoms also
+// rejects shadowing, assignments, shorthand names and future unknown uses.
+fn llPortUses(c: Checker, n: Int32, port: Text, producer: Bool) -> Bool {
+    if c.words[n] != "(" {
+        let w = c.words[n]
+        return w != port && w != "send" && w != "recv" && w != "close"
+    }
+    let kind = tag(c,n)
+    // Effects are checked PER PORT. A nested task, deferred block or select
+    // can do unrelated work without acquiring this edge. Any mention there
+    // (including a shadowing binder) blocks specialization. Capturing an
+    // alias is already excluded at the point the alias would be created.
+    // Keep traversing unrelated subtrees to reject builtin-name shadowing.
+    // A synchronous try/catch runs both paths on this stage's thread. Its
+    // send/recv still use the existing catch-aware ABI and failure cleanup.
+    let sync = " ( Block ExprStmt LetStmt AssignStmt IfStmt WhileStmt ForStmt DoWhileStmt TryCatchStmt ReturnStmt BinaryExpr UnaryExpr RangeExpr CallExpr "
+    if !text_contains(sync," "+kind+" ") && llMentionsSnapshot(c,n,port) { return false }
+    if kind == "CallExpr" {
+        let callee = child(c,n,1)
+        let op = atom(c,callee,1)
+        if tag(c,callee) == "NameExpr" && (op == "send" || op == "recv" || op == "close") {
+            let args = child(c,n,2)
+            let a = child(c,args,0)
+            if tag(c,a) == "NameExpr" && atom(c,a,1) == port {
+                if number(c,"fn:"+op) != 0 || number(c,"pipeline:"+op) != 0 || baseType(inferred(c,callee)) == "Fn" { return false }
+                if op == "recv" { return !producer && arity(c,args) == 1 && inferred(c,n) == "Int32" }
+                if op == "close" { return producer && arity(c,args) == 1 }
+                let payload = child(c,args,1)
+                return producer && arity(c,args) == 2 && inferred(c,payload) == "Int32" && llPortUses(c,payload,port,producer)
+            }
+            return llPortUses(c,args,port,producer)
+        }
+    }
+    var k = child(c,n,0)
+    while k != 0 {
+        if !llPortUses(c,k,port,producer) { return false }
+        k = sibling(c,k)
+    }
+    return true
+}
+// Use the same input-then-output edge order that llPipeline uses to bind argv.
+fn llEdgeEnd(c: Checker, edges: Int32, edge: Int32, side: Int32) -> Bool {
+    let title = atom(c,edge,side)
+    let stageId = number(c,"stage:"+title)
+    let params = child(c,stageId,2)
+    for i in 0..arity(c,params) {
+        let name = atom(c,child(c,params,i),1)
+        if name == "send" || name == "recv" || name == "close" { return false }
+    }
+    var slot = 0
+    for pass in 0..2 {
+        var e = child(c,edges,0)
+        while e != 0 {
+            if atom(c,e,1-pass) == title {
+                if edge == e && 1-pass == side {
+                    let p = child(c,params,slot)
+                    return typeAt(c,p,2) == "Channel<Int32>" && llPortUses(c,child(c,stageId,5),atom(c,p,1),side == 0)
+                }
+                slot = slot+1
+            }
+            e = sibling(c,e)
+        }
+    }
+    return false
+}
+fn llPrivateEdge(c: Checker, edges: Int32, e: Int32, capWord: Text) -> Bool {
+    // Restrict the first version to positive decimal capacities fitting i32.
+    let n = text_len(capWord)
+    if n == 0 || n > 9 || text_byte_at(capWord,0) == 48 { return false }
+    for i in 0..n {
+        let d = text_byte_at(capWord,i)
+        if d < 48 || d > 57 { return false }
+    }
+    return llEdgeEnd(c,edges,e,0) && llEdgeEnd(c,edges,e,1)
+}
 fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     let c = g.c
+    if number(c,"v2.graph:"+int_to_text(n)) != 0 && number(c,"plan.site:"+int_to_text(args)) != 0 { return v2Call(g,n,args) }
+    if number(c,"ll.bytes.plan") == n {
+        // The other count arguments are proven to be the very same local;
+        // the entire argument list consists of immutable local names.
+        let raw = llExpr(g,child(c,args,0))
+        let count = llExpr(g,child(c,args,1))
+        let result = llExpr(g,child(c,args,arity(c,args)-1))
+        llLine(g,"  call void @lf_bytes_invoke(ptr "+raw+", i32 "+count+", ptr "+result+")")
+        return ""
+    }
     let edges = child(c,n,2)
     var inputs = Map{0:""}
     for i in 0..arity(c,args) { inputs[i] = llArgument(g,child(c,args,i)) }
@@ -962,7 +1547,9 @@ fn llPipeline(g: LL, n: Int32, args: Int32) -> Text {
     while e != 0 {
         let target = number(c,"stage:"+atom(c,e,1))
         let cap = llBox(g,"i32",atom(c,target,3))
-        channels[e] = llReg(g,"call ptr @lf_channel(ptr "+cap+")")
+        var ctor = "lf_channel"
+        if llPrivateEdge(c,edges,e,atom(c,target,3)) { ctor = "lf_channel_spsc_i32" }
+        channels[e] = llReg(g,"call ptr @"+ctor+"(ptr "+cap+")")
         e = sibling(c,e)
     }
     var seen = Map{"":true}
@@ -1177,24 +1764,40 @@ fn llValue(g: LL, n: Int32) -> Text {
     if kind == "TupleLiteral" || kind == "RecordLiteral" || kind == "MapLiteral" || kind == "ArrayLiteral" { return llAggregate(g,n,kind) }
     if kind == "IndexExpr" || kind == "FieldExpr" {
         let obj = child(c,n,1)
+        let soa = llSoaOwner(c,n)
+        if soa != 0 { return llSoaAccess(g,n,soa,0) }
         if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && number(c,"enum:"+atom(c,obj,1)) != 0 {
             return llVariant(g,n,0)
         }
-        let target = llObject(g,obj)
+        if kind == "FieldExpr" && tag(c,obj) == "NameExpr" {
+            let id = number(c,"ll.name:"+atom(c,obj,1))
+            if number(c,llKey(id)+"split") != 0 {
+                if c.trace { visitSite(c,obj) }
+                let val = fact(c,llKey(id)+"ssa.field:"+atom(c,n,2))
+                if val == "" { return reject(c,"direct LLVM: missing scalarized field") }
+                return val
+            }
+        }
+        var target = ""
+        let nested = child(c,obj,1)
+        // The immediate record field lookup has a compile-time key: no user
+        // code can run between selecting its array slot and loading the field.
+        // Never apply this to an escaping value, a reference or an outer index
+        // with a possibly effectful key.
+        if kind == "FieldExpr" && tag(c,obj) == "IndexExpr" && !isRef(concrete(g.work,obj)) && number(c,"record:"+baseType(concrete(g.work,obj))) != 0 && baseType(targetType(concrete(g.work,nested))) == "Array" {
+            target = llReadArraySlot(g,nested,llObject(g,nested),child(c,obj,2))
+        } else { target = llObject(g,obj) }
         let key = child(c,n,2)
         var result = ""
         if kind == "FieldExpr" {
             let field = llField(g,obj,c.words[key])
             result = llReg(g,"call ptr @lf_field(ptr "+target+", i32 "+field+")")
         } else if baseType(targetType(concrete(g.work,obj))) == "Array" {
-            let index = llExpr(g,key)
-            var slot = "@lf_array_slot"
-            if llKnownSlot(c,obj,key) { slot = "@lf_proven_slot" }
-            result = llReg(g,"call ptr "+slot+"(ptr "+target+", i32 "+index+")")
+            result = llReadArraySlot(g,obj,target,key)
             // A pointer to a mutable slot must never escape as a value.
             if llType(c,concrete(g.work,n)) == "ptr" {
                 var dst = ""
-                if n == number(c,"ll.local.snapshot") { dst = llReg(g,"alloca %BV") }
+                if n == number(c,"ll.local.snapshot") { dst = llSnapshotSlot(g) }
                 else { dst = llReg(g,"call ptr @lf_alloc(i64 16)") }
                 result = llReg(g,"call ptr @lf_snapshot(ptr "+result+", ptr "+dst+")")
             }
@@ -1220,7 +1823,7 @@ fn llValue(g: LL, n: Int32) -> Text {
         let join = llId(c)
         let result = llId(c)
         save(c,llKey(result)+"ty",llType(c,concrete(g.work,n)))
-        llBranch(g,llExpr(g,child(c,n,1)),yes,no)
+        llGuard(g,child(c,n,1),yes,no)
         llStart(g,yes)
         let onTrue = llExpr(g,child(c,n,2))
         llWrite(c,result,onTrue)
@@ -1316,7 +1919,109 @@ fn llBind(c: Checker, name: Text, ty: Text, value: Text) -> Int32 {
     llWrite(c,id,value)
     return id
 }
+// Collect one actual builtin byte read in an otherwise pure Int32 expression.
+// -1 means opaque/effectful and 0 means a permitted expression with no read.
+fn llWindowExpr(g: LL, n: Int32, induction: Text) -> Int32 {
+    let c = g.c
+    let k = tag(c,n)
+    if concrete(g.work,n) != "Int32" { return -1 }
+    if k == "IntLiteral" { return 0 }
+    if k == "NameExpr" {
+        let nm = atom(c,n,1)
+        if nm == induction { return 0 }
+        let id = number(c,"ll.name:"+nm)
+        if id == 0 || fact(c,llKey(id)+"cell") != "" { return -1 }
+        return 0
+    }
+    if k == "UnaryExpr" && atom(c,n,1) == "-" { return llWindowExpr(g,child(c,n,2),induction) }
+    if k == "BinaryExpr" {
+        let op = atom(c,n,2)
+        if op != "+" && op != "-" && op != "*" && op != "&" && op != "|" && op != "^" && op != "<<" && op != ">>" { return -1 }
+        let a = llWindowExpr(g,child(c,n,1),induction)
+        if a < 0 { return -1 }
+        let b = llWindowExpr(g,child(c,n,3),induction)
+        if b < 0 || (a != 0 && b != 0) { return -1 }
+        return a+b
+    }
+    if k != "CallExpr" { return -1 }
+    let fnName = child(c,n,1)
+    let op = atom(c,fnName,1)
+    if tag(c,fnName) != "NameExpr" || (op != "bytes_at" && op != "text_byte_at") || number(c,"fn:"+op) != 0 || number(c,"pipeline:"+op) != 0 || baseType(concrete(g.work,fnName)) == "Fn" { return -1 }
+    let args = child(c,n,2)
+    let src = child(c,args,0)
+    let nm = atom(c,src,1)
+    let id = number(c,"ll.name:"+nm)
+    var want = "Bytes"
+    if op == "text_byte_at" { want = "Text" }
+    if arity(c,args) != 2 || tag(c,src) != "NameExpr" || nm == induction || id == 0 || concrete(g.work,src) != want || fact(c,llKey(id)+"fixed") == "" || fact(c,llKey(id)+"cell") != "" { return -1 }
+    return n
+}
+// For a short fixed trip count choose the ordinary sentinel loop or a fast
+// loop with one dominating whole-window proof. No cloning arbitrary control
+// flow, user helpers, mutable backing or address-taken locals. This bounds
+// compiler/code-size growth; longer/dynamic loops keep their normal lowering.
+fn llByteWindow(g: LL, loop: Int32) -> Bool {
+    let c = g.c
+    let rng = child(c,loop,2)
+    if tag(c,rng) != "RangeExpr" || llNatural(c,child(c,rng,1)) != 0 { return false }
+    let span = llNatural(c,child(c,rng,2))
+    if span < 2 || span > 64 { return false }
+    let seq = child(c,child(c,loop,3),1)
+    let stmt = child(c,seq,0)
+    if arity(c,seq) != 1 || tag(c,stmt) != "AssignStmt" { return false }
+    let idxName = atom(c,loop,1)
+    let dest = number(c,"ll.name:"+atom(c,stmt,1))
+    if dest == 0 || fact(c,llKey(dest)+"lf") != "Int32" || fact(c,llKey(dest)+"cell") != "" { return false }
+    if number(c,"usesCatch") != 0 || arity(c,child(c,1,11)) != 0 || arity(c,child(c,1,12)) != 0 { return false }
+    let rhs = child(c,stmt,2)
+    if c.jump[rhs]-rhs > 128 { return false }
+    let site = llWindowExpr(g,rhs,idxName)
+    if site <= 0 { return false }
+    let args = child(c,site,2)
+    let pos = child(c,args,1)
+    let raw = child(c,args,0)
+    var first = "0"
+    if tag(c,pos) == "BinaryExpr" && atom(c,pos,2) == "+" {
+        var off = child(c,pos,1)
+        var iv = child(c,pos,3)
+        if (tag(c,off) == "NameExpr" && atom(c,off,1) == idxName) { iv = off off = child(c,pos,3) }
+        if (tag(c,iv) != "NameExpr" || atom(c,iv,1) != idxName) || concrete(g.work,off) != "Int32" { return false }
+        if tag(c,off) == "IntLiteral" && llNatural(c,off) >= 0 { first = atom(c,off,1) }
+        else if tag(c,off) == "NameExpr" && atom(c,off,1) != idxName {
+            let id = number(c,"ll.name:"+atom(c,off,1))
+            if id == 0 || id == dest || fact(c,llKey(id)+"fixed") == "" || fact(c,llKey(id)+"cell") != "" { return false }
+            first = fact(c,llKey(id)+"fixed")
+        } else { return false }
+    } else if (tag(c,pos) != "NameExpr" || atom(c,pos,1) != idxName) { return false }
+    let obj = fact(c,llKey(number(c,"ll.name:"+atom(c,raw,1)))+"fixed")
+    // Upper endpoint in i64: an already wrapped Int32 base is its REAL value.
+    // Negative base fails even for a window which re-enters the real span.
+    let lp = llReg(g,"getelementptr %BV, ptr "+obj+", i32 0, i32 1")
+    let len = llReg(g,"load i32, ptr "+lp)
+    let wide = llReg(g,"zext i32 "+first+" to i64")
+    let end = llReg(g,"add i64 "+wide+", "+int_to_text(span))
+    let bound = llReg(g,"sext i32 "+len+" to i64")
+    let fast = llId(c)
+    let slow = llId(c)
+    let join = llId(c)
+    llLine(g,"  ; lf.byte.window: checked whole span, unchanged sentinel fallback")
+    llBranch(g,llReg(g,"icmp sle i64 "+end+", "+bound),fast,slow)
+    mark(c,"ll.window.busy",1)
+    llStart(g,fast)
+    mark(c,"ll.window.fast",site)
+    llLoop(g,loop,false)
+    llJump(g,join)
+    mark(c,"ll.window.fast",0)
+    llStart(g,slow)
+    llLoop(g,loop,false)
+    llJump(g,join)
+    mark(c,"ll.window.busy",0)
+    llStart(g,join)
+    return true
+}
+
 fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
+    if !partitioned && tag(g.c,n) == "ForStmt" && number(g.c,"ll.window.busy") == 0 && llByteWindow(g,n) { return }
     let c = g.c
     let kind = tag(c,n)
     let head = llId(c)
@@ -1346,8 +2051,20 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
             bound = llUnbox(g,"i32",high)
         } else if tag(c,content) == "RangeExpr" {
             let start = llExpr(g,child(c,content,1))
-            bound = llExpr(g,child(c,content,2))
+            let end = child(c,content,2)
+            let prevExpr = number(c,"ll.range.bound.expr")
+            let prevSize = number(c,"ll.range.bound.size")
+            mark(c,"ll.range.bound.expr",end)
+            mark(c,"ll.range.bound.size",0)
+            bound = llExpr(g,end)
+            var upper = number(c,"ll.range.bound.size")
+            mark(c,"ll.range.bound.expr",prevExpr)
+            mark(c,"ll.range.bound.size",prevSize)
+            if upper == 0 { upper = llNatural(c,end) }
             index = llBind(c,name,"i32",start)
+            // The checker binds for-induction names immutably. A signed
+            // half-open loop increments at most to its upper endpoint.
+            if upper > 0 && llNatural(c,child(c,content,1)) >= 0 { mark(c,llKey(index)+"range.end",upper) }
         } else {
             arrayValue = llExpr(g,content)
             elementLf = typeArg(concrete(g.work,content),0)
@@ -1366,10 +2083,8 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
     } else {
         llJump(g,head)
         llStart(g,head)
-        var cond = ""
-        if index != 0 { cond = llReg(g,"icmp slt i32 "+llRead(c,head,index)+", "+bound) }
-        else { cond = llExpr(g,test) }
-        llBranch(g,cond,body,done)
+        if index != 0 { llBranch(g,llReg(g,"icmp slt i32 "+llRead(c,head,index)+", "+bound),body,done) }
+        else { llGuard(g,test,body,done) }
     }
     llStart(g,body)
     if arrayValue != "" {
@@ -1391,7 +2106,7 @@ fn llLoop(g: LL, n: Int32, partitioned: Bool) -> Unit {
     }
     if kind == "DoWhileStmt" && number(c,llKey(head)+"pred") > 0 {
         llStart(g,head)
-        llBranch(g,llExpr(g,test),body,done)
+        llGuard(g,test,body,done)
     }
     mark(c,"ll.break",outerBreak)
     mark(c,"ll.next",outerNext)
@@ -1416,8 +2131,41 @@ fn llStored(g: LL, ty: Text, n: Int32) -> Text {
     if ty == "UInt64" { return llReg(g,"zext i32 "+value+" to i64") }
     return llReg(g,"trunc i32 "+value+" to "+llType(g.c,ty))
 }
+// Evaluate the subscript and RHS once, in source order, including any implicit
+// conversion checks. Only then may we validate the index or mutate the array.
+fn llArrayWrite(g: LL, obj: Text, key: Int32, a: Int32, b: Int32) -> Unit {
+    let c = g.c
+    let idx = llExpr(g,key)
+    let lfTy = concrete(g.work,a)
+    let ty = llType(c,lfTy)
+    let val = llStored(g,lfTy,b)
+    let slot = llReg(g,"call ptr @lf_array_write_slot(ptr "+obj+", i32 "+idx+")")
+    if ty == "ptr" {
+        llReg(g,"call ptr @lf_snapshot(ptr "+val+", ptr "+slot+")")
+        return
+    }
+    llStoreScalarSlot(g,slot,lfTy,ty,val)
+}
+fn llStoreScalarSlot(g: LL, slot: Text, lfTy: Text, ty: Text, val: Text) -> Unit {
+    // Use the same native-endian member width/tag as llBoxAs. Clear every
+    // byte before initializing, including the upper half of narrow payloads.
+    var tagValue = "0"
+    var stored = val
+    var width = ty
+    if unsignedType(lfTy) { tagValue = "16" }
+    if ty == "i64" { tagValue = "18" }
+    if ty == "double" { tagValue = "12" }
+    if ty == "i1" { tagValue = "1" }
+    if ty == "i1" || ty == "i8" || ty == "i16" {
+        stored = llReg(g,"zext "+ty+" "+val+" to i32")
+        width = "i32"
+    }
+    llLine(g,"  call void @lf_write_"+width+"(ptr "+slot+", i32 "+tagValue+", "+width+" "+stored+")")
+}
 fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     let c = g.c
+    let soa = llSoaOwner(c,a)
+    if soa != 0 { llSoaAccess(g,a,soa,b) return }
     var nodes: Map<Int32, Int32> = Map{0: 0}
     var depth = 0
     var cur = a
@@ -1433,6 +2181,7 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
     var refPtr = ""
     var collPtr = ""
     var keyPtr = ""
+    var arraySlot = ""
     var rootObj = ""
     if tag(c,cur) == "DerefExpr" {
         mode = 1
@@ -1444,9 +2193,21 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
         rootObj = llReg(g,"call ptr @lf_load(ptr "+refPtr+")")
     } else if tag(c,cur) == "IndexExpr" {
         mode = 2
-        collPtr = llObject(g,child(c,cur,1))
-        keyPtr = llArgument(g,child(c,cur,2))
-        rootObj = llReg(g,"call ptr @lf_at(ptr "+collPtr+", ptr "+keyPtr+")")
+        let source = child(c,cur,1)
+        let key = child(c,cur,2)
+        collPtr = llObject(g,source)
+        // Array storage is fixed for the arena lifetime; a map slot is not.
+        // Select the actual array once. Copy its OLD descriptor before the RHS,
+        // which may itself replace that element (or recursively call us).
+        if number(c,"ll.snapshot.entry") != 0 && baseType(targetType(concrete(g.work,source))) == "Array" && concrete(g.work,key) == "Int32" {
+            mode = 3
+            arraySlot = llReadArraySlot(g,source,collPtr,key)
+            let snapshot = llSnapshotSlot(g)
+            rootObj = llReg(g,"call ptr @lf_snapshot(ptr "+arraySlot+", ptr "+snapshot+")")
+        } else {
+            keyPtr = llArgument(g,key)
+            rootObj = llReg(g,"call ptr @lf_at(ptr "+collPtr+", ptr "+keyPtr+")")
+        }
     } else if tag(c,cur) == "NameExpr" {
         baseId = number(c,"ll.name:"+atom(c,cur,1))
         rootObj = llLocal(g,baseId)
@@ -1459,14 +2220,37 @@ fn llFieldAssign(g: LL, a: Int32, b: Int32) -> Unit {
         fields[i] = fidx
         if i + 1 < depth { objs[i + 1] = llReg(g,"call ptr @lf_field(ptr "+objs[i]+", i32 "+fidx+")") }
     }
-    var updated = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
+    let leaf = concrete(g.work,a)
+    let raw = llStored(g,leaf,b)
+    let ty = llType(c,leaf)
+    var updated = ""
+    if ty != "ptr" && ty != "void" && number(c,"ll.snapshot.entry") != 0 {
+        // lf_with copies the leaf immediately. No call retains this descriptor.
+        updated = llSnapshotSlot(g)
+        llStoreScalarSlot(g,updated,leaf,ty,raw)
+    } else { updated = llBoxAs(g,leaf,raw) }
     var j = depth - 1
     while j >= 0 {
+        if j > 0 {
+            let outer = child(c,nodes[depth-j],1)
+            let inner = child(c,nodes[depth-1-j],1)
+            let od = number(c,"record:"+baseType(targetType(concrete(g.work,outer))))
+            let id = number(c,"record:"+baseType(targetType(concrete(g.work,inner))))
+            if od != 0 && id != 0 {
+                let on = int_to_text(arity(c,child(c,od,2)))
+                let inn = int_to_text(arity(c,child(c,id,2)))
+                mark(c,"ll.cow.pair",1)
+                updated = llReg(g,"call ptr @lf_with_pair(ptr "+objs[j-1]+", i32 "+on+", i32 "+fields[j-1]+", ptr "+objs[j]+", i32 "+inn+", i32 "+fields[j]+", ptr "+updated+")")
+                j = j-2
+                continue
+            }
+        }
         updated = llReg(g,"call ptr @lf_with(ptr "+objs[j]+", i32 "+fields[j]+", ptr "+updated+")")
         j = j - 1
     }
     if mode == 0 { llUpdate(g,baseId,updated) }
     else if mode == 1 { llLine(g,"  call void @lf_store(ptr "+refPtr+", ptr "+updated+")") }
+    else if mode == 3 { llReg(g,"call ptr @lf_snapshot(ptr "+updated+", ptr "+arraySlot+")") }
     else { llLine(g,"  call void @lf_put(ptr "+collPtr+", ptr "+keyPtr+", ptr "+updated+")") }
 }
 fn llSelect(g: LL, cases: Int32, fallback: Int32) -> Unit {
@@ -1593,6 +2377,54 @@ fn llRunDefers(g: LL, targetBase: Int32) -> Unit {
     mark(c,"ll.defer.loop",loopBase)
     mark(c,"ll.defer.top",saved)
 }
+// A lexical binding gets one descriptor per invocation (not per iteration).
+// Use the entry block's reserved instruction line: entry has no incoming edge
+// and never needs a phi. Repeated/deferred emissions get distinct slots.
+fn llSnapshotSlot(g: LL) -> Text {
+    let c = g.c
+    let slot = number(c,"ll.snapshot.entry")
+    let reg = "%v"+int_to_text(llId(c))
+    var lines = g.lines
+    lines[slot] = lines[slot]+"  "+reg+" = alloca %BV\n"
+    return reg
+}
+// A closure, implicit receiver or address can carry an entire descriptor.
+// Ignore unrelated constructs, but do not try to resolve shadowed names here.
+fn llMentionsSnapshot(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" { return c.words[n] == name }
+    for i in n..c.jump[n] {
+        if c.words[i] == name { return true }
+    }
+    return false
+}
+// Find the unique indexed argument that produces this value without escaping
+// through the callee. This is a proof on the checked declaration, never a
+// name-based intrinsic. Keep the real call and all argument evaluations.
+fn llForwardedSnapshot(g: LL, expr: Int32) -> Int32 {
+    let c = g.c
+    if tag(c,expr) == "IndexExpr" { return expr }
+    if tag(c,expr) != "CallExpr" { return 0 }
+    let callee = child(c,expr,1)
+    if tag(c,callee) != "NameExpr" || baseType(concrete(g.work,callee)) == "Fn" { return 0 }
+    let name = atom(c,callee,1)
+    let fnId = number(c,"fn:"+name)
+    if fnId == 0 || tag(c,fnId) != "FunctionDecl" || atom(c,fnId,8) == "true" || number(c,"pipeline:"+name) != 0 { return 0 }
+    let block = child(c,child(c,fnId,4),1)
+    if arity(c,block) != 1 { return 0 }
+    let cmd = child(c,block,0)
+    let ret = child(c,cmd,1)
+    if tag(c,cmd) != "ReturnStmt" || tag(c,ret) != "NameExpr" { return 0 }
+    let params = child(c,fnId,2)
+    let args = child(c,expr,2)
+    if arity(c,args) != arity(c,params) { return 0 }
+    for i in 0..arity(c,params) {
+        if atom(c,child(c,params,i),1) == atom(c,ret,1) {
+            let arg = child(c,args,i)
+            if tag(c,arg) == "IndexExpr" && concrete(g.work,arg) == concrete(g.work,expr) && baseType(concrete(g.work,child(c,arg,1))) == "Array" { return arg }
+        }
+    }
+    return 0
+}
 // A projected field points into the immutable record's arena-owned payload.
 // The descriptor itself must stay in the arena if it can be passed, returned,
 // captured or borrowed. Reject uncertain uses including implicit receivers.
@@ -1600,15 +2432,315 @@ fn llOnlyFields(c: Checker, n: Int32, name: Text) -> Bool {
     if c.words[n] != "(" { return true }
     let kind = tag(c,n)
     if kind == "NameExpr" { return atom(c,n,1) != name }
-    if kind == "BorrowExpr" || kind == "LambdaExpr" || kind == "AsyncExpr" || kind == "SpawnStmt" || kind == "ParallelForStmt" || kind == "FieldAssignStmt" { return false }
+    if kind == "BorrowExpr" || kind == "LambdaExpr" || kind == "AsyncExpr" || kind == "SpawnStmt" || kind == "ParallelForStmt" || kind == "FieldAssignStmt" { return !llMentionsSnapshot(c,n,name) }
     let obj = child(c,n,1)
-    if kind == "CallExpr" && tag(c,obj) == "FieldExpr" { return false }
+    if kind == "CallExpr" && tag(c,obj) == "FieldExpr" && llMentionsSnapshot(c,obj,name) { return false }
     if kind == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == name { return true }
     var k = child(c,n,0)
     while k != 0 {
         if !llOnlyFields(c,k,name) { return false }
         k = sibling(c,k)
     }
+    return true
+}
+// Admissible occurrences of the binding are exact r.field reads, not
+// receivers, lvalues, captures, borrows, or delayed evaluation. Unrecognized
+// raw identifier occurrences (including shadow declarations) reject the split.
+fn llSplitUse(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" { return c.words[n] != name }
+    let k = tag(c,n)
+    let obj = child(c,n,1)
+    if k == "BorrowExpr" || k == "LambdaExpr" || k == "AsyncExpr" || k == "SpawnStmt" || k == "ParallelForStmt" || k == "DeferStmt" || k == "FieldAssignStmt" {
+        return !llMentionsSnapshot(c,n,name)
+    }
+    if k == "CallExpr" && tag(c,obj) == "FieldExpr" && llMentionsSnapshot(c,obj,name) { return false }
+    if k == "FieldExpr" && tag(c,obj) == "NameExpr" && atom(c,obj,1) == name { return true }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if !llSplitUse(c,ch,name) { return false }
+        ch = sibling(c,ch)
+    }
+    return true
+}
+// A packed array is a private local storage class, never an ABI-visible BV.
+// Reject whole-array occurrences, including raw identifiers in
+// binders. A field access nested inside a borrow/closure/receiver is not a read.
+// A consumed row is a record value, not a reference to the array's lanes.
+// The access emitter must materialize a stable independent BV for it.
+fn llSoaIndexedValue(c: Checker, row: Int32, name: Text) -> Bool {
+    if tag(c,row) != "IndexExpr" { return false }
+    let obj = child(c,row,1)
+    return tag(c,obj) == "NameExpr" && atom(c,obj,1) == name && !llMentionsSnapshot(c,child(c,row,2),name)
+}
+fn llSoaProjection(c: Checker, n: Int32, name: Text) -> Bool {
+    if tag(c,n) != "FieldExpr" { return false }
+    let parent = child(c,n,1)
+    if llSoaIndexedValue(c,parent,name) { return true }
+    return tag(c,parent) == "FieldExpr" && llSoaIndexedValue(c,child(c,parent,1),name)
+}
+// A nested statement-style write (if admitted by an expression form) must
+// not change the parent value captured by the outer update before its RHS.
+fn llSoaRhsWrites(c: Checker, n: Int32, name: Text) -> Bool {
+    if c.words[n] != "(" || !llMentionsSnapshot(c,n,name) { return false }
+    let k = tag(c,n)
+    if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" || k == "AssignStmt" {
+        if llMentionsSnapshot(c,child(c,n,1),name) { return true }
+    }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if llSoaRhsWrites(c,ch,name) { return true }
+        ch = sibling(c,ch)
+    }
+    return false
+}
+fn llSoaUses(g: LL, n: Int32, name: Text) -> Bool {
+    let c = g.c
+    if !llMentionsSnapshot(c,n,name) { return true }
+    if c.words[n] != "(" { return false }
+    let k = tag(c,n)
+    if k == "BorrowExpr" || k == "LambdaExpr" || k == "AsyncExpr" || k == "SpawnStmt" || k == "ParallelForStmt" || k == "DeferStmt" { return false }
+    let lhs = child(c,n,1)
+    if k == "CallExpr" && llMentionsSnapshot(c,lhs,name) { return false }
+    if k == "FieldAssignStmt" || k == "IndexAssignStmt" || k == "DerefAssignStmt" {
+        if llMentionsSnapshot(c,lhs,name) {
+            let whole = k == "IndexAssignStmt" && llSoaIndexedValue(c,lhs,name)
+            let field = k == "FieldAssignStmt" && llSoaProjection(c,lhs,name) && llSoaWidth(concrete(g.work,lhs)) != 0
+            if !whole && !field { return false }
+        }
+        let rhs = child(c,n,2)
+        if llSoaProjection(c,lhs,name) && llSoaRhsWrites(c,rhs,name) { return false }
+        return llSoaUses(g,rhs,name)
+    }
+    if llSoaProjection(c,n,name) || llSoaIndexedValue(c,n,name) { return true }
+    var ch = child(c,n,0)
+    while ch != 0 {
+        if !llSoaUses(g,ch,name) { return false }
+        ch = sibling(c,ch)
+    }
+    return true
+}
+fn llSoaWidth(t: Text) -> Int32 {
+    if t == "Bool" || t == "UInt8" { return 1 }
+    if t == "UInt16" { return 2 }
+    if t == "Int32" || t == "UInt32" { return 4 }
+    if t == "UInt64" || t == "Float64" { return 8 }
+    return 0
+}
+fn llSoaInitializer(g: LL, ty: Text) -> Unit {
+    if number(g.c,"ll.soa.init:"+ty) == 0 { return }
+    llLine(g,"define private void @lf_soa_init_"+ty+"(ptr %lane, i32 %i, "+ty+" %v) {")
+    llLine(g,"  %slot = getelementptr "+ty+", ptr %lane, i32 %i")
+    llLine(g,"  store "+ty+" %v, ptr %slot")
+    llLine(g,"  ret void }")
+}
+// Enumerate leaves in nominal declaration order, retaining exact types
+// for both the child records and scalar leaves. Only one record nesting
+// level is admitted; recursive, opaque, reference or deeper shapes decline.
+fn llSoaPlan(c: Checker, ty: Text, prefix: Text, depth: Int32, first: Int32, paths: Map<Int32,Text>, layout: Map<Text,Text>) -> Int32 {
+    let decl = number(c,"record:"+baseType(ty))
+    if decl == 0 || depth > 1 { return -1 }
+    let fields = child(c,decl,2)
+    var field = child(c,fields,0)
+    if field == 0 { return -1 }
+    let mapping = specialize(c,decl,ty)
+    var ordered = paths
+    var types = layout
+    var next = first
+    while field != 0 {
+        let path = prefix+atom(c,field,1)
+        let member = subst(typeAt(c,field,2),mapping)
+        types[path] = member
+        if llSoaWidth(member) != 0 {
+            if next == 2147483647 { return -1 }
+            ordered[next] = path
+            next = next+1
+        } else {
+            next = llSoaPlan(c,member,path+".",depth+1,next,ordered,types)
+            if next < 0 { return -1 }
+        }
+        field = sibling(c,field)
+    }
+    return next
+}
+fn llSoaExactLiteral(g: LL, expr: Int32, ty: Text, prefix: Text, types: Map<Text,Text>) -> Bool {
+    let c = g.c
+    if tag(c,expr) != "RecordLiteral" || concrete(g.work,expr) != ty { return false }
+    var e = child(c,child(c,expr,2),0)
+    while e != 0 {
+        let path = prefix+tag(c,e)
+        let v = child(c,e,1)
+        if !map_contains(types,path) || types[path] != concrete(g.work,v) { return false }
+        if llSoaWidth(types[path]) == 0 && !llSoaExactLiteral(g,v,types[path],path+".",types) { return false }
+        e = sibling(c,e)
+    }
+    return true
+}
+// Visit initializers in written order, recursively at each nested literal.
+fn llSoaInitTree(g: LL, row: Int32, index: Int32, key: Text, prefix: Text, types: Map<Text,Text>) -> Unit {
+    let c = g.c
+    if c.trace { visitSite(c,row) }
+    var e = child(c,child(c,row,2),0)
+    while e != 0 {
+        let path = prefix+tag(c,e)
+        let v = child(c,e,1)
+        if llSoaWidth(types[path]) == 0 { llSoaInitTree(g,v,index,key,path+".",types) }
+        else {
+            let ty = llType(c,types[path])
+            let lane = fact(c,key+"base:"+path)
+            let value = llExpr(g,v)
+            mark(c,"ll.soa.init:"+ty,1)
+            llLine(g,"  call void @lf_soa_init_"+ty+"(ptr "+lane+", i32 "+int_to_text(index)+", "+ty+" "+value+")")
+        }
+        e = sibling(c,e)
+    }
+}
+fn llSoaLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
+    let c = g.c
+    if tag(c,literal) != "ArrayLiteral" || number(c,"ll.core") != 0 || needsCell(g.work,name) { return false }
+    if baseType(lfTy) != "Array" || concrete(g.work,literal) != lfTy { return false }
+    let rows = child(c,literal,1)
+    let n = arity(c,rows)
+    let rowTy = typeArg(lfTy,0)
+    let decl = number(c,"record:"+baseType(rowTy))
+    if n == 0 || decl == 0 { return false }
+    let types = Map{"#":""}
+    let paths = Map{0:""}
+    let leaves = llSoaPlan(c,rowTy,"",0,0,paths,types)
+    if leaves <= 0 { return false }
+    var bytes = 0
+    for k in 0..leaves {
+        let w = llSoaWidth(types[paths[k]])
+        if w == 0 || n > (2147483647-bytes)/w { return false }
+        bytes = bytes+n*w
+    }
+    var row = child(c,rows,0)
+    while row != 0 {
+        if !llSoaExactLiteral(g,row,rowTy,"",types) { return false }
+        row = sibling(c,row)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSoaUses(g,use,name) { return false }
+        use = sibling(c,use)
+    }
+    mark(c,"ll.runtime",1)
+    if c.trace { visitSite(c,literal) }
+    let id = llId(c)
+    let key = llKey(id)+"soa."
+    let raw = llReg(g,"call ptr @lf_alloc(i64 "+int_to_text(bytes)+")")
+    // Descending native lane widths ensure alignment without padding. The
+    // invocation arena already supplies alignment for BV, double and u64.
+    var width = 8
+    var off = 0
+    while width > 0 {
+        for k in 0..leaves {
+            let path = paths[k]
+            let t = types[path]
+            if llSoaWidth(t) == width {
+                var lane = raw
+                if off != 0 { lane = llReg(g,"getelementptr i8, ptr "+raw+", i64 "+int_to_text(off)) }
+                save(c,key+"base:"+path,lane)
+                save(c,key+"type:"+path,t)
+                off = off+n*width
+            }
+        }
+        width = width/2
+    }
+    row = child(c,rows,0)
+    var i = 0
+    while row != 0 {
+        llSoaInitTree(g,row,i,key,"",types)
+        i = i+1
+        row = sibling(c,row)
+    }
+    mark(c,key+"count",n)
+    save(c,key+"row",rowTy)
+    mark(c,"ll.name:"+name,id)
+    save(c,llKey(id)+"lf",lfTy)
+    return true
+}
+// Complete eligibility before emitting any initializer. The field map stores
+// SSA operands, indexed by binding ID and field name; there is no BV object,
+// byte offset, target padding or alignment to reproduce inside this region.
+fn llSplitLiteral(g: LL, stmt: Int32, literal: Int32, name: Text, lfTy: Text) -> Bool {
+    let c = g.c
+    if tag(c,literal) != "RecordLiteral" || number(c,"ll.core") != 0 || atom(c,stmt,4) != "false" || needsCell(g.work,name) { return false }
+    if concrete(g.work,literal) != lfTy || number(c,"record:"+baseType(lfTy)) == 0 { return false }
+    let decl = number(c,"record:"+baseType(lfTy))
+    let mapping = specialize(c,decl,lfTy)
+    let entries = child(c,literal,2)
+    var e = child(c,entries,0)
+    if e == 0 { return false }
+    while e != 0 {
+        let t = concrete(g.work,child(c,e,1))
+        let member = findItem(c,child(c,decl,2),tag(c,e))
+        if member == 0 || t != subst(typeAt(c,member,2),mapping) { return false }
+        if t != "Int32" && t != "Bool" && t != "Float64" && !unsignedType(t) { return false }
+        e = sibling(c,e)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSplitUse(c,use,name) { return false }
+        use = sibling(c,use)
+    }
+    // Initializers see the outer binding if a let shadows it. Preserve
+    // source order, including calls with side effects and exception edges.
+    let id = llId(c)
+    if c.trace { visitSite(c,literal) }
+    let key = llKey(id)+"ssa.field:"
+    e = child(c,entries,0)
+    while e != 0 {
+        let val = llExpr(g,child(c,e,1))
+        save(c,key+tag(c,e),val)
+        e = sibling(c,e)
+    }
+    mark(c,"ll.name:"+name,id)
+    mark(c,llKey(id)+"split",1)
+    save(c,llKey(id)+"lf",lfTy)
+    return true
+}
+// A single-argument pure identity can introduce no extra evaluation, capture,
+// mutation or error edge. For immutable, projection-only flat bindings, keep
+// the fields sampled now, not a live view into a possibly overwritten array.
+fn llSplitColumnRow(g: LL, stmt: Int32, expr: Int32, name: Text, lang: Text) -> Bool {
+    let c = g.c
+    if atom(c,stmt,4) != "false" || needsCell(g.work,name) || number(c,"record:"+baseType(lang)) == 0 { return false }
+    var item = expr
+    if tag(c,expr) == "CallExpr" {
+        if arity(c,child(c,expr,2)) != 1 || number(c,"usesCatch") != 0 { return false }
+        item = llForwardedSnapshot(g,expr)
+    }
+    if item == 0 || tag(c,item) != "IndexExpr" || concrete(g.work,item) != lang { return false }
+    let owner = llSoaOwner(c,item)
+    if owner == 0 { return false }
+    let key = llKey(owner)
+    let decl = number(c,"record:"+baseType(lang))
+    let members = child(c,decl,2)
+    let mapping = specialize(c,decl,lang)
+    var m = child(c,members,0)
+    while m != 0 {
+        if llSoaWidth(subst(typeAt(c,m,2),mapping)) == 0 { return false }
+        m = sibling(c,m)
+    }
+    var use = sibling(c,stmt)
+    while use != 0 {
+        if !llSplitUse(c,use,name) { return false }
+        use = sibling(c,use)
+    }
+    if c.trace { visitSite(c,expr) visitSite(c,item) visitSite(c,child(c,item,1)) }
+    let idx = llExpr(g,child(c,item,2))
+    llSoaCheck(g,key,idx,false)
+    let id = llId(c)
+    m = child(c,members,0)
+    while m != 0 {
+        let f = atom(c,m,1)
+        let val = llLaneLoad(g,key,f,subst(typeAt(c,m,2),mapping),idx)
+        save(c,llKey(id)+"ssa.field:"+f,val)
+        m = sibling(c,m)
+    }
+    mark(c,"ll.name:"+name,id)
+    mark(c,llKey(id)+"split",1)
+    save(c,llKey(id)+"lf",lang)
     return true
 }
 fn llBlock(g: LL, block: Int32) -> Unit {
@@ -1631,25 +2763,37 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             var lfTy = typeAt(c,item,2)
             if lfTy == "" { lfTy = concrete(g.work,d) }
             else { lfTy = subst(lfTy,g.work.types) }
-            // Top-level locals only. Never emit a growing alloca in a loop.
+            if llSoaLiteral(g,item,d,name,lfTy) { continue }
+            if llSplitLiteral(g,item,d,name,lfTy) { continue }
+            if llSplitColumnRow(g,item,d,name,lfTy) { continue }
+            // A replacement of xs[i] must not change the earlier value.
+            // A scoped, field-only binding can keep its descriptor on the stack.
             let oldSnapshot = number(c,"ll.local.snapshot")
-            if block == number(c,"ll.function.body") && tag(c,d) == "IndexExpr" && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) && llOnlyFields(c,block,name) {
-                mark(c,"ll.local.snapshot",d)
+            if number(c,"ll.snapshot.entry") != 0 && atom(c,item,4) == "false" && number(c,"record:"+baseType(lfTy)) != 0 && !needsCell(g.work,name) {
+                let origin = llForwardedSnapshot(g,d)
+                if origin != 0 && llOnlyFields(c,block,name) { mark(c,"ll.local.snapshot",origin) }
             }
+            // Resolve the RHS before binding a same-named local (shadowing).
+            var shape = 0
+            if baseType(lfTy) == "Array" && atom(c,item,4) == "false" && !needsCell(g.work,name) { shape = llArraySize(c,d) }
             let val = llStored(g,lfTy,d)
             mark(c,"ll.local.snapshot",oldSnapshot)
             let id = llBind(c,name,llType(c,lfTy),val)
             save(c,llKey(id)+"lf",lfTy)
             llCell(g,name,id,fact(c,llKey(id)+"ty"),val)
             if atom(c,item,4) == "false" { save(c,llKey(id)+"fixed",val) }
-            if tag(c,d) == "ArrayLiteral" && atom(c,item,4) == "false" && !needsCell(g.work,name) {
-                mark(c,llKey(id)+"array.length",arity(c,child(c,d,1)))
-            }
+            if shape > 0 { mark(c,llKey(id)+"array.length",shape) }
         } else if kind == "IndexAssignStmt" {
+            let soa = llSoaOwner(c,a)
+            if soa != 0 { llSoaRowWrite(g,a,b,soa) continue }
             let obj = llObject(g,child(c,a,1))
-            let key = llArgument(g,child(c,a,2))
-            let value = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
-            llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            if baseType(targetType(concrete(g.work,child(c,a,1)))) == "Array" && concrete(g.work,child(c,a,2)) == "Int32" && concrete(g.work,a) != "Unit" {
+                llArrayWrite(g,obj,child(c,a,2),a,b)
+            } else {
+                let key = llArgument(g,child(c,a,2))
+                let value = llBoxAs(g,concrete(g.work,a),llStored(g,concrete(g.work,a),b))
+                llLine(g,"  call void @lf_put(ptr "+obj+", ptr "+key+", ptr "+value+")")
+            }
         } else if kind == "DerefAssignStmt" {
             let refValue = llExpr(g,a)
             let value = llBoxAs(g,typeArg(concrete(g.work,a),0),llExpr(g,b))
@@ -1691,15 +2835,18 @@ fn llBlock(g: LL, block: Int32) -> Unit {
             }
         } else if kind == "IfStmt" {
             let yes = llId(c)
-            let no = llId(c)
             let join = llId(c)
-            llBranch(g,llExpr(g,a),yes,no)
+            var no = join
+            if tag(c,d) == "Block" { no = llId(c) }
+            llGuard(g,a,yes,no)
             llStart(g,yes)
             llBlock(g,b)
             llJump(g,join)
-            llStart(g,no)
-            if tag(c,d) == "Block" { llBlock(g,d) }
-            llJump(g,join)
+            if no != join {
+                llStart(g,no)
+                llBlock(g,d)
+                llJump(g,join)
+            }
             if number(c,llKey(join)+"pred") > 0 { llStart(g,join) }
         } else if kind == "MatchStmt" { llMatch(g,item,false) }
         else if kind == "TryCatchStmt" {
@@ -1772,17 +2919,21 @@ fn llFunction(g: LL, n: Int32) -> Unit {
         save(c,llKey(id)+"fixed",val)
         signature = appendType(signature,t+" "+val)
     }
-    llLine(g,"define "+ty+" "+symbol+"("+signature+") {")
+    // Source modules and generic instances are lowered into this IR module.
+    // Only the standalone stdlib entry points have an external symbol contract.
+    var linkage = "internal "
+    if number(c,"ll.core") != 0 { linkage = "" }
+    llLine(g,"define "+linkage+ty+" "+symbol+"("+signature+") {")
     llStart(g,entry)
-    prepareCells(g.work,n)
+    prepareCellsFor(g.work,n,true)
     for i in 0..arity(c,params) {
         let name = atom(c,child(c,params,i),1)
         let paramId = number(c,"ll.name:"+name)
         llCell(g,name,paramId,fact(c,llKey(paramId)+"ty"),"%arg"+int_to_text(i))
     }
-    mark(c,"ll.function.body",child(c,n,4))
+    mark(c,"ll.snapshot.entry",number(c,llKey(entry)+"slot"))
     llBlock(g,child(c,n,4))
-    mark(c,"ll.function.body",0)
+    mark(c,"ll.snapshot.entry",0)
     if llHere(c) != 0 {
         if ty == "void" { llLine(g,"  ret void") }
         else { reject(c,"direct LLVM: missing return") }
@@ -1903,11 +3054,27 @@ fn llProgram(c: Checker) -> Int32 effects {io} {
             break
         }
     }
-    let stages = child(c,1,9)
-    for i in 0..arity(c,stages) {
-        let decl = child(c,stages,i)
-        llLift(g,decl,"@stage"+int_to_text(decl))
+    if number(c,"ll.bytes.plan") != 0 && !planGraph(g) {
+        return planIneligible(c)
     }
+    if number(c,"ll.v2.plan") != 0 {
+        let graphs = child(c,1,10)
+        var extra = ""
+        if number(c,"ll.plan.adaptive") != 0 { extra = ",ptr" }
+        llLine(g,"declare i32 "+planV2Symbol(c)+"(i32,ptr,ptr,i32,ptr,i32,ptr,i32,ptr"+extra+")")
+        for i in 0..arity(c,graphs) {
+            let graph = child(c,graphs,i)
+            if number(c,"v2.graph:"+int_to_text(graph)) != 0 && !v2Graph(g,graph) { return planIneligible(c) }
+        }
+        mark(c,"ll.runtime",1)
+    }
+    if number(c,"ll.bytes.plan") == 0 {
+        let stages = child(c,1,9)
+        for i in 0..arity(c,stages) {
+            let decl = child(c,stages,i)
+            llLift(g,decl,"@stage"+int_to_text(decl))
+        }
+    } else { mark(c,"ll.runtime",1) }
     let impls = child(c,1,8)
     for i in 0..arity(c,impls) {
         let methods = child(c,child(c,impls,i),3)

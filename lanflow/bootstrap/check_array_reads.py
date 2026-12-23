@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import json
+import re
 import tempfile
 
 from bootstrap.check_direct import EXE, HERE, find_tool
@@ -51,11 +52,18 @@ def main():
                 lf.write_bytes(source.encode())
                 command(row,"emit",[build/("lanflow-native"+EXE),lf,"emit-llvm","-o",ir],work)
                 data = ir.read_text(encoding="utf8")
-                row["local_slots"] = data.count(" = alloca %BV")
-                if not args.reference and ("call ptr @lf_array_slot(" not in data or row["local_slots"]!=slots):
+                # Count user-code accesses, not implementations of private helpers.
+                # lf_array_slot itself may delegate after its dominating bounds test.
+                bodies = re.findall(r"^define [^\n]*@(?:lf\d+|lift\d+|main)\([^\n]*\) [^\n]*\{.*?^\}",
+                                    data, flags=re.MULTILINE | re.DOTALL)
+                if not bodies:
+                    raise RuntimeError("no generated user functions found")
+                user_ir = "\n".join(bodies)
+                row["local_slots"] = user_ir.count(" = alloca %BV")
+                if not args.reference and ("call ptr @lf_array_slot(" not in user_ir or row["local_slots"]!=slots):
                     raise RuntimeError("unexpected descriptor lifetime or boxed index")
                 if not args.reference:
-                    proven = data.count("call ptr @lf_proven_slot(")
+                    proven = user_ir.count("call ptr @lf_proven_slot(")
                     if proven != int(name == "passes"):
                         raise RuntimeError(f"unexpected number of eliminated checks: {proven}")
                 for opt in ("0","3"):

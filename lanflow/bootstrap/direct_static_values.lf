@@ -1,0 +1,37 @@
+// The same immutable descriptors escape via generic functions and containers;
+// assignment changes a binding, not its shared text/enum constant.
+enum State { Idle, Busy, Count(Int32) }
+fn keep<T>(x: T) -> T { return x }
+fn set_text(x: &mut Text) -> Unit { *x = "changed" }
+fn set_state(x: &mut State) -> Unit { *x = State.Busy }
+fn sample(which: Bool) -> State {
+    if which { return State.Idle }
+    return State.Busy
+}
+fn main() -> Int32 {
+    var t = keep("a\tb")
+    let saved = t
+    set_text(&mut t)
+    if t != "changed" || saved != "a\tb" { return 1 }
+    if text_len(saved) != 3 || text_byte_at(saved,1) != 9 { return 2 }
+    let bytes = bytes_from_text(saved)
+    if bytes_at(bytes,2) != 98 || saved != "a\tb" { return 3 }
+    if text_len(keep("")) != 0 || keep('z') != 'z' { return 4 }
+    var s = keep(State.Idle)
+    let earlier = [s,State.Busy,State.Count(9)]
+    set_state(&mut s)
+    if s != State.Busy || earlier[0] != State.Idle { return 5 }
+    if earlier[2] != State.Count(9) || earlier[2] == State.Count(1) { return 6 }
+    var n = 0
+    for i in 0..4 {
+        let st = sample(i % 2 == 0)
+        match st {
+            State.Idle => { n = n + 1 }
+            State.Busy => { n = n + 2 }
+            State.Count(x) => { n = n + x }
+        }
+    }
+    if n != 6 { return 7 }
+    print(42)
+    return 0
+}

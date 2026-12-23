@@ -1,0 +1,20 @@
+[
+  {
+    "name": "pipeline_observable_progress",
+    "source": "stage source(q: Channel<Int32>, ready: Atomic<Int32>) capacity 1 effects {concurrency} {\n    send(q, 19)\n    while atomic_load(ready) == 0 { }\n    send(q, 23)\n}\nstage sink(q: Channel<Int32>, ready: Atomic<Int32>, answer: Atomic<Int32>) capacity 1 effects {concurrency} {\n    let first = recv(q)\n    atomic_store(ready, 1)\n    let next = recv(q)\n    atomic_store(answer, first+next)\n}\npipeline stream { source -> sink }\nfn main() -> Int32 effects {concurrency} {\n    let ready = atomic(0)\n    let answer = atomic(0)\n    stream(ready, ready, answer)\n    return atomic_load(answer)\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "pipeline_unrelated_task_and_defer",
+    "source": "stage source(q: Channel<Int32>, count: Atomic<Int32>) capacity 2 effects {concurrency} {\n    let job = async { atomic_add(count,1) return 40 }\n    defer { atomic_add(count,1) }\n    send(q,await job)\n}\nstage sink(q: Channel<Int32>, answer: Atomic<Int32>) capacity 1 effects {concurrency} {\n    atomic_store(answer,recv(q))\n}\npipeline go { source -> sink }\nfn main() -> Int32 effects {concurrency} {\n    let count = atomic(0)\n    let answer = atomic(0)\n    go(count,answer)\n    return atomic_load(count)+atomic_load(answer)\n}\n",
+    "status": 42,
+    "stdout": ""
+  },
+  {
+    "name": "pipeline_typed_error_close",
+    "source": "stage source(q: Channel<Int32>) capacity 1 effects {concurrency} {\n    for i in 0..100 { send(q,i) }\n}\nstage sink(q: Channel<Int32>) capacity 1 effects {concurrency} {\n    let absent: Option<Int32> = none()\n    let got = recv(q)\n    let bad = unwrap(absent)\n}\npipeline go { source -> sink }\nfn main() -> Int32 effects {concurrency,io} {\n    try { go() } catch e { print(e) return 42 }\n    return 1\n}\n",
+    "status": 42,
+    "stdout": "unwrap called on none\n"
+  }
+]

@@ -9,6 +9,7 @@
 extern void lf_start(int argc, char **argv);
 extern void lf_finish(void);
 extern BV *lf_text_contains(BV *, BV *);
+extern int32_t lf_text_contains_word(BV *, BV *);
 extern BV *lf_text_from_utf8(BV *);
 #endif
 
@@ -38,7 +39,7 @@ static void contains(const char *text, const char *pattern) {
     BV x = bt(text), y = bt(pattern);
     BV old = b_text_contains(x,y);
     BV *out = lf_text_contains(&x,&y);
-    if (!out || out->kind != B_BOOL || out->i != old.i) {
+    if (!out || out->kind != B_BOOL || out->i != old.i || lf_text_contains_word(&x,&y) != old.i) {
         fprintf(stderr,"search %d: [%s] in [%s]\n",searches,pattern,text);
         exit(1);
     }

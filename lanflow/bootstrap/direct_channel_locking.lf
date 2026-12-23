@@ -1,0 +1,31 @@
+// Crossed channel sets and duplicate cases must compose with ordinary recv.
+// Use an initial plain receive before starting selectors so termination does
+// not depend on which receive kind wins a scheduling race.
+fn collect(a: Channel<Int32>, b: Channel<Int32>) -> Int32 {
+    var total = 0
+    for i in 0..31 {
+        select {
+            case x = recv(a) => { total = total + x }
+            case y = recv(b) => { total = total + y }
+            case z = recv(a) => { total = total + z }
+        }
+    }
+    return total
+}
+fn main() -> Int32 {
+    let a: Channel<Int32> = channel(0)
+    let b: Channel<Int32> = channel(1)
+    let p = async { for i in 0..32 { send(a,1+i) } return 0 }
+    let q = async { for i in 0..32 { send(b,33+i) } return 0 }
+    let first = recv(a)+recv(b)
+    let x = async { return collect(a,b) }
+    let y = collect(b,a)
+    let z = await x
+    if await p != 0 { return 1 }
+    if await q != 0 { return 2 }
+    close(a)
+    close(b)
+    if first+y+z != 2080 { return 3 }
+    print(42)
+    return 0
+}

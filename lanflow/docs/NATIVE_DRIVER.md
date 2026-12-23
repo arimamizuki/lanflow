@@ -66,3 +66,97 @@ python -m bootstrap.check_projects --build build/native --output build/proof/pro
 ```
 
 前一条只依赖本机工具。末两条用 Python 作对照测试。后续双代重建另见[引导链和复验](BOOTSTRAP_REPRODUCTION.md)。
+
+Optional: [cross-module optimization with runtime bitcode (--lto)](NATIVE_RUNTIME_LTO.md).
+
+### Explicit pipeline plan (experimental)
+
+Use the same native frontend, driver and source as for the ordinary threaded
+build. Without the switch, none of these commands selects a plan:
+
+```sh
+lanflow-native graph.lf emit-llvm --pipeline-plan --locations -o graph.ll
+lanflow-native graph.lf build --pipeline-plan --opt 3 -o app
+lanflow-native graph.lf run --pipeline-plan --opt 3 -- input
+```
+
+This is **require a proved plan**, not an automatic retry. The frontend must
+certify the whole eligible domain. If it rejects the source, no output file is
+installed; omit the switch to request the ordinary threaded backend. The driver
+never replays a partially executed program on a different runtime. Plans use
+the real LLVM module verifier via Clang, including emit-only. The normal
+backend retains its own verifier. The build uses the existing runtime plus
+`plan_runtime.o` from the same direct selfhost build; normal links exclude it.
+For `--lto`, build the kit with `-DLTO_RUNTIME=ON`; both runtime modules are
+linked as bitcode with the existing Clang target/version checks. The existing
+LTO optimization-level restrictions are unchanged. Custom runtime/link inputs
+and build caching are not supported for explicit plans. When moving a minimal
+kit, include these additional host artifacts if plans are needed. Use
+`--verbose` to see both the exact frontend mode and link inputs. POSIX process
+exit status still exposes only the low byte of a program's Int32 return.
+
+Alternatively, request `--pipeline-auto` rather than `--pipeline-plan`. This
+is a compile-time choice, not a global default. Only the frontend's dedicated
+checked-but-not-applicable result selects the ordinary compiler in a fresh
+process. Syntax, type, borrow, verifier, tool, link, and runtime failures never
+cause replay. Use `--verbose` to inspect selection and actual link arguments.
+A supported plan still requires the plan host; an ordinary fallback does not.
+
+### Explicit serial/parallel scheduling for proven pipeline plans
+
+For a module with a supported v2 region, run the same source and arguments:
+
+```sh
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule serial -- input
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule parallel -- input
+```
+
+A schedule requires exactly one of `--pipeline-plan` (strict) or
+`--pipeline-auto` (fallback allowed). With no schedule the driver retains the
+existing serial plan behavior; with neither option it retains ordinary threads.
+Parallel targets only certified v2 regions; legacy-only/unproved programs cannot
+be compiled as parallel plans. In auto mode, only frontend status 3 (checked,
+not supported) causes a fresh ordinary-thread compilation. It does not choose a
+schedule by workload name or estimated speed. A compiler/link failure or a
+return from the application never triggers replay. The host may use the serial
+executor if worker resources are unavailable before any callback has run.
+
+Use `emit-llvm` to distinguish actual calls to `lf_plan_run_v2` and
+`lf_plan_run_v2_parallel`; these are separate functions in the same bundled
+host object (bitcode for LTO). A symbol declaration, or presence of an object
+in a link line, does not establish how many workers actually ran. The existing
+cache, custom runtime and LTO restrictions on explicit plan modes still apply.
+
+### Experimental adaptive scheduling for v2 regions
+
+```sh
+lanflow-native program.lf run --pipeline-plan --pipeline-schedule adaptive -- input
+```
+
+This selects the adaptive ABI, not a guarantee of concurrency or higher speed.
+The two decisions happen at different times:
+
+1. At compile time, the frontend proves the region eligible. On a legacy-only
+   or ineligible module, strict mode refuses to build; `--pipeline-auto` may
+   use ordinary threads on the dedicated not-applicable status. It never retries
+   a compiler, linker, or application failure.
+2. For an eligible invocation, the emitted code calls `lf_plan_run_v2_adaptive`
+   with the compiler's work descriptor. The bundled host chooses from certified
+   executors before starting any callbacks. It does **not** time or replay the
+   application to make this decision. In the absence of applicable calibration
+   or sufficient evidence, the conservative executor is serial. This choice is
+   inside the proved region; it is not the ordinary-thread compilation above.
+
+In the current v1 host, **no platform profile is approved for automatic
+parallel execution**. The Windows x86-64 and Linux x86-64 candidates did
+not clear independent held-out validation, and other targets have no
+profile. An eligible adaptive region therefore executes serially once.
+This is a correctness-preserving fallback, not a guarantee of performance
+parity with explicit serial or parallel mode. To request parallel execution
+of a certified v2 region, use `--pipeline-schedule parallel` explicitly.
+
+For a reproducible comparison, record the input, host/platform, compiler and
+`plan_runtime.o` (or `.bc`) hashes. `--verbose` shows the compiler mode and
+link inputs; `emit-llvm` exposes the actual adaptive call and its descriptor.
+These static observations do not tell you how many workers ran. The driver
+contains no workload names, machine thresholds, timing history, or user profile.

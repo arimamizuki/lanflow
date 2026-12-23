@@ -1,0 +1,123 @@
+// Whole-main ownership and observation proof for a synchronous byte-input plan.
+// The normal LLVM emitter still executes every accepted pre/post expression:
+// this module does not open files, decode argv, or rebuild the main procedure.
+fn inputOp(c: Checker, n: Int32, name: Text, count: Int32) -> Bool {
+    if tag(c,n) != "CallExpr" { return false }
+    let callee = child(c,n,1)
+    return tag(c,callee) == "NameExpr" && atom(c,callee,1) == name && arity(c,child(c,n,2)) == count
+}
+fn inputNamed(c: Checker, n: Int32, name: Text) -> Bool {
+    return tag(c,n) == "NameExpr" && atom(c,n,1) == name
+}
+// Only direct builtins and immutable bindings previously accepted in this
+// main. In particular no write_file, extern, reference, function value,
+// task, aliasable result cell, shared mutable Bytes source or user helper.
+fn inputDataExpr(c: Checker, n: Int32, locals: Map<Text,Text>) -> Bool {
+    let kind = tag(c,n)
+    if kind == "NameExpr" { return map_contains(locals,"v:"+atom(c,n,1)) }
+    if kind == "IntLiteral" || kind == "StringLiteral" { return true }
+    if kind == "IndexExpr" {
+        let base = child(c,n,1)
+        let idx = child(c,n,2)
+        return inferred(c,base) == "Array<Text>" && inferred(c,idx) == "Int32" && inputDataExpr(c,base,locals) && inputDataExpr(c,idx,locals)
+    }
+    if kind != "CallExpr" { return false }
+    let op = child(c,n,1)
+    if tag(c,op) != "NameExpr" { return false }
+    let name = atom(c,op,1)
+    let args = child(c,n,2)
+    let cnt = arity(c,args)
+    if name == "program_args" || name == "file_cap" { return cnt == 0 }
+    if name == "read_file" { if cnt != 2 { return false } }
+    else if name == "bytes_slice" { if cnt != 3 { return false } }
+    else if name == "unwrap" || name == "bytes_from_text" || name == "bytes_len" || name == "len" {
+        if cnt != 1 { return false }
+    } else { return false }
+    for i in 0..cnt {
+        if !inputDataExpr(c,child(c,args,i),locals) { return false }
+    }
+    return true
+}
+// Optional CLI usage guard, with no hidden control flow or side effects
+// beyond a literal diagnostic and immediate return.
+fn inputGuard(c: Checker, s: Int32, locals: Map<Text,Text>) -> Bool {
+    if tag(c,s) != "IfStmt" || tag(c,child(c,s,3)) == "Block" { return false }
+    let test = child(c,s,1)
+    if tag(c,test) != "BinaryExpr" || atom(c,test,2) != "<" { return false }
+    let lenCall = child(c,test,1)
+    if !inputOp(c,lenCall,"len",1) || !inputDataExpr(c,lenCall,locals) || tag(c,child(c,test,3)) != "IntLiteral" { return false }
+    let seq = child(c,child(c,s,2),1)
+    var ret = child(c,seq,0)
+    if arity(c,seq) == 2 {
+        let printCall = child(c,ret,1)
+        if tag(c,ret) != "ExprStmt" || !inputOp(c,printCall,"print",1) || tag(c,child(c,child(c,printCall,2),0)) != "StringLiteral" { return false }
+        ret = sibling(c,ret)
+    } else if arity(c,seq) != 1 { return false }
+    return tag(c,ret) == "ReturnStmt" && tag(c,child(c,ret,1)) == "IntLiteral"
+}
+fn inputResult(c: Checker, n: Int32, sink: Text) -> Bool {
+    return inputOp(c,n,"atomic_load",1) && inputNamed(c,child(c,child(c,n,2),0),sink)
+}
+fn planInputMain(c: Checker, graph: Int32) -> Bool {
+    let fs = child(c,1,1)
+    let f = child(c,fs,0)
+    if arity(c,fs) != 1 || atom(c,f,1) != "main" || typeAt(c,f,3) != "Int32" || atom(c,f,8) != "false" || arity(c,child(c,f,2)) != 0 || arity(c,child(c,f,5)) != 0 { return false }
+    // Disallow user declarations capable of shadowing the builtin calls
+    // above or introducing an unmodelled observer in the input program.
+    for k in 2..13 {
+        if k == 4 { if atom(c,1,k) != "~" { return false } }
+        else if k != 9 && k != 10 && arity(c,child(c,1,k)) != 0 { return false }
+    }
+    let stages = arity(c,child(c,1,9))
+    if stages < 2 || arity(c,child(c,1,10)) != 1 { return false }
+    let seq = child(c,child(c,f,4),1)
+    let pipe = atom(c,graph,1)
+    var locals = Map{"#":""}
+    var sink = ""
+    var s = child(c,seq,0)
+    while s != 0 {
+        let k = tag(c,s)
+        if k == "IfStmt" {
+            if !inputGuard(c,s,locals) { return false }
+        } else if k == "LetStmt" {
+            if atom(c,s,4) != "false" { return false }
+            let name = atom(c,s,1)
+            let init = child(c,s,3)
+            // A declared width can introduce a checked narrowing on storage.
+            // Treat it as a different provenance, even when the RHS is a length.
+            if atom(c,s,2) != "~" && typeAt(c,s,2) != inferred(c,init) { return false }
+            if sink == name || map_contains(locals,"v:"+name) { return false }
+            if inputOp(c,init,"atomic",1) {
+                if sink != "" || inferred(c,init) != "Atomic<Int32>" || llNatural(c,child(c,child(c,init,2),0)) != 0 { return false }
+                sink = name
+            } else {
+                if !inputDataExpr(c,init,locals) { return false }
+                locals["v:"+name] = inferred(c,init)
+                if inputOp(c,init,"bytes_len",1) {
+                    let raw = child(c,child(c,init,2),0)
+                    if tag(c,raw) == "NameExpr" { locals["extent:"+name] = atom(c,raw,1) }
+                }
+            }
+        } else { break }
+        s = sibling(c,s)
+    }
+    if sink == "" || tag(c,s) != "ExprStmt" { return false }
+    let invoke = child(c,s,1)
+    if !inputOp(c,invoke,pipe,stages+2) { return false }
+    let args = child(c,invoke,2)
+    let raw = child(c,args,0)
+    let n = child(c,args,1)
+    if tag(c,raw) != "NameExpr" || inferred(c,raw) != "Bytes" || tag(c,n) != "NameExpr" || inferred(c,n) != "Int32" { return false }
+    let data = atom(c,raw,1)
+    let extent = atom(c,n,1)
+    if !map_contains(locals,"v:"+data) || locals["v:"+data] != "Bytes" || !map_contains(locals,"extent:"+extent) || locals["extent:"+extent] != data { return false }
+    for i in 1..stages+1 {
+        if !inputNamed(c,child(c,args,i),extent) || inferred(c,child(c,args,i)) != "Int32" { return false }
+    }
+    if !inputNamed(c,child(c,args,stages+1),sink) || inferred(c,child(c,args,stages+1)) != "Atomic<Int32>" { return false }
+    let post = sibling(c,s)
+    if tag(c,post) == "ReturnStmt" && sibling(c,post) == 0 { return inputResult(c,child(c,post,1),sink) }
+    let ret = sibling(c,post)
+    let printCall = child(c,post,1)
+    return tag(c,post) == "ExprStmt" && inputOp(c,printCall,"print",1) && inputResult(c,child(c,child(c,printCall,2),0),sink) && tag(c,ret) == "ReturnStmt" && llNatural(c,child(c,ret,1)) == 0 && sibling(c,ret) == 0
+}

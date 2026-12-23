@@ -1,0 +1,56 @@
+// Exercise all receive wait kinds against the same queue. Unique producers
+// contribute disjoint values; each consumer commits exactly 64 receives.
+fn produce(q: Channel<Int32>, base: Int32) -> Int32 {
+    for i in 0..96 { send(q,base+i) }
+    return 0
+}
+fn runQueues(capN: Int32) -> Int32 {
+    let q: Channel<Int32> = channel(capN)
+    let unused: Channel<Int32> = channel(1)
+    let token = cancel_token()
+    let a = async { return produce(q,1) }
+    let b = async { return produce(q,97) }
+    let plain = async {
+        var v = 0
+        for i in 0..64 { v = v + recv(q) }
+        return v
+    }
+    let selectable = async {
+        var v = 0
+        for i in 0..64 {
+            select {
+                case x = recv(q) => { v = v + x }
+                case y = recv(unused) => { return -1 }
+            }
+        }
+        return v
+    }
+    var total = 0
+    for i in 0..64 { total = total + unwrap(recv_cancel(q,token)) }
+    let aResult = await a
+    let bResult = await b
+    let plainSum = await plain
+    let selectSum = await selectable
+    close(q)
+    close(unused)
+    if aResult != 0 || bResult != 0 { return 1 }
+    if total+plainSum+selectSum != 18528 { return 2 }
+    return 0
+}
+fn main() -> Int32 {
+    if runQueues(0) != 0 { return 1 }
+    if runQueues(1) != 0 { return 2 }
+    if runQueues(8) != 0 { return 3 }
+    let q: Channel<Int32> = channel(1)
+    let token = cancel_token()
+    let stopped = async { return is_some(recv_cancel(q,token)) }
+    cancel(token)
+    if await stopped { return 4 }
+    send(q,11)
+    close(q)
+    // A buffered value wins over both cancellation and close; draining ends it.
+    if unwrap(recv_cancel(q,token)) != 11 { return 5 }
+    if is_some(recv_cancel(q,token)) { return 6 }
+    print(42)
+    return 0
+}

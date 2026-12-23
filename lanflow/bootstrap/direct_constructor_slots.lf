@@ -1,0 +1,23 @@
+record Values { a: Int32, b: Int32, flag: Bool, byte: UInt8, half: UInt16, word: UInt32, wide: UInt64, f: Float64, label: Text }
+fn tick(x: &mut Int32) -> Int32 { *x = *x + 1 return *x }
+fn pack<T>(a: T, b: T) -> Array<T> { return [a,b] }
+fn main() -> Int32 {
+    var count = 0
+    let u8: UInt8 = 253
+    let u16: UInt16 = 65533
+    let u32: UInt32 = 4294967295
+    let u64: UInt64 = 0xFEDCBA9876543210
+    let row = Values { b: tick(&mut count), a: tick(&mut count), flag: true, byte: u8, half: u16, word: u32, wide: u64, f: -1.25, label: "ok" }
+    if count != 2 || row.b != 1 || row.a != 2 { return 1 }
+    if !row.flag || row.byte != u8 || row.half != u16 || row.word != u32 || row.wide != u64 || row.f != -1.25 || row.label != "ok" { return 2 }
+    var wide = pack(u64,u64)
+    if wide[1] != u64 { return 3 }
+    var orig = pack(row,row)
+    let before = orig[0]
+    orig[0].a = 41
+    if before.a != 2 || orig[1].a != 2 || orig[0].a != 41 { return 4 }
+    let marks = pack(true,false)
+    if !marks[0] || marks[1] { return 5 }
+    print(42)
+    return 0
+}
